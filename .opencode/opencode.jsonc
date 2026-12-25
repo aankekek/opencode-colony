@@ -3,7 +3,7 @@
   "plugins": [
     {
       // Local plugin directory (resolved relative to this config file).
-      "package": "../tools/opencode-colony",
+      "package": "../",
       "options": {
         // Watchdog timing
         "stallTimeoutMs": 180000,
