@@ -365,12 +365,21 @@
     const labelOf = r => r.state!=='waiting' ? LABEL[r.state] : r.waiters.size===1 ? waitOn([...r.waiters][0]) : r.waiters.size>1 ? `Waiting on ${r.waiters.size}` : 'Waiting';
     const ICON = {done:'✓', running:'', blocked:'', queued:''};
     const goalCopy = TM.goal || {};
-    const goalTitle = goalCopy.title || clipWords(sc.headline, 9);
-    const g = goalTitle ? `<section class="o2-goal">
+    const goalTitle = (goalCopy.title || clipWords(sc.headline, 9) || '').trim();
+    const goalLine = (goalCopy.line || '').trim();
+    const titleRedundant = !goalTitle || /^colony$/i.test(goalTitle) || Boolean(sc.colonyTitle && goalTitle.toLowerCase() === sc.colonyTitle.toLowerCase());
+    const lineRedundant = !goalLine || (sc.fromPlan && /^\d+\s+(?:tasks?|workers?)\s*·/i.test(goalLine));
+    const g = (titleRedundant && lineRedundant && rows.length > 0)
+      ? ''
+      : (titleRedundant && goalLine)
+        ? `<section class="o2-goal"><div class="o2-glbl">${ui('goal')}</div><p>${esc(goalLine)}</p></section>`
+        : goalTitle
+          ? `<section class="o2-goal">
       <div class="o2-glbl">${ui('goal')}</div>
       <b>${esc(goalTitle)}</b>
-      ${goalCopy.line ? `<p>${esc(goalCopy.line)}</p>` : ''}
-    </section>` : '';
+      ${goalLine ? `<p>${esc(goalLine)}</p>` : ''}
+    </section>`
+          : '';
     const threadSummaryFallback = rows.filter(r=>r.state!=='done' && r.t.now).map(r=>r.t.now).slice(0,2).join(' · ');
     const openThreads = rows.filter(r=>r.state!=='done').length;
     const openAsks = rows.reduce((acc,r)=>acc+r.asks.filter(openYou).length, 0);
@@ -394,10 +403,13 @@
       const head = `<span class="o2-thd ${r.state}" aria-hidden="true"></span>
           <span class="o2-tht"><b>${esc(r.t.title)}</b>${labelOf(r) !== r.t.title ? `<em>${esc(labelOf(r))}</em>` : ''}</span>
           <span class="o2-thc">${sum ? `${miniBar(r.n)}<span>${r.n.done}/${sum}</span>` : `<span>${r.asks.length + r.issues.length}</span>`}</span>`;
+      const gNorm = (r.t.goal || '').trim().toLowerCase();
+      const tNorm = (r.t.title || '').trim().toLowerCase();
+      const showGoal = Boolean(gNorm) && gNorm !== tNorm && !(tNorm && !tNorm.endsWith('…') && gNorm.startsWith(tNorm));
       // Only the task list folds, so a thread without tasks gets no toggle.
       return `<section class="o2-th ${r.state} ${open?'open':''}">
         ${hasItems ? `<button class="o2-thh" data-o2t="${esc(id)}" aria-expanded="${open}">${head}<span class="o2-chev" aria-hidden="true"></span></button>` : `<div class="o2-thh">${head}</div>`}
-        ${r.t.goal ? `<p class="o2-thg">${esc(r.t.goal)}</p>` : ''}
+        ${showGoal ? `<p class="o2-thg">${esc(r.t.goal)}</p>` : ''}
         ${r.t.now && r.state!=='done' ? `<p class="o2-thn"><span>${ui('now')}</span>${esc(r.t.now)}</p>` : (r.t.now ? `<p class="o2-thn done">${esc(r.t.now)}</p>` : '')}
         ${asks}
         ${open ? `<ul class="o2-tasks">${tasks}</ul>` : ''}
@@ -1146,6 +1158,7 @@
       return {id:String(t.id||t.title).slice(0,48), title:String(t.title).slice(0,40), goal:String(t.goal||'').slice(0,100), outcome, now:String(rawNow||'').slice(0,120), state:String(t.state||''), workstreams:t.workstreams.map(String), attention:(Array.isArray(t.attention)?t.attention:[]).map(String)};
     };
     return { title: snap.title||'Untitled colony',
+      colonyTitle: String(snap.title || '').trim(),
       headline: vj.headline ? String(vj.headline).slice(0,220) : (plan && vj.goal && vj.goal.line) ? String(vj.goal.line).slice(0,220) : '',
       phase: vj.phase && vj.phase.label ? {label:String(vj.phase.label).slice(0,40), index:Number(vj.phase.index)||1, total:Number(vj.phase.total)||1} : {label: finished?'Done':'In progress', index:1, total:1},
       done, total: workstreams.length||1, as_of: head, board_head: head, now: nowIso, started: P.length?P[0].t:nowIso, narrator_seq: Number(vj.as_of_seq)||head, finished, stall,

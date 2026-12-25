@@ -11,9 +11,10 @@ const { computeCounts, shortModelLabel } = require("./state.js");
  * @param {string} colonyId
  * @param {string} sessionId
  * @param {number} nonce
+ * @param {boolean} [embedded]
  * @returns {string}
  */
-function buildBoardUrl(base, colonyId, sessionId, nonce) {
+function buildBoardUrl(base, colonyId, sessionId, nonce, embedded) {
   if (!base) return "";
 
   const hashIdx = base.indexOf("#");
@@ -39,7 +40,12 @@ function buildBoardUrl(base, colonyId, sessionId, nonce) {
       } catch {
         // Keep raw key if malformed percent encoding
       }
-      if (decodedKey === "colonyId" || decodedKey === "conversationId" || decodedKey === "_r") {
+      if (
+        decodedKey === "colonyId" ||
+        decodedKey === "conversationId" ||
+        decodedKey === "_r" ||
+        decodedKey === "embedded"
+      ) {
         continue;
       }
       params.push({ key: decodedKey, encoded: part });
@@ -62,6 +68,12 @@ function buildBoardUrl(base, colonyId, sessionId, nonce) {
     params.push({
       key: "_r",
       encoded: "_r=" + encodeURIComponent(String(nonce)),
+    });
+  }
+  if (embedded === true) {
+    params.push({
+      key: "embedded",
+      encoded: "embedded=1",
     });
   }
 
@@ -781,18 +793,21 @@ function registerColonyPanel(deps) {
       const colonies = Array.isArray(st.colonies) ? st.colonies : [];
       const activeColonyId = st.selectedColonyId != null ? st.selectedColonyId : snap ? snap.colonyId : "";
       const baseBoardUrl = (snap && snap.boardUrl) || st.boardUrl || "";
-      const targetUrl = baseBoardUrl
-        ? buildBoardUrl(baseBoardUrl, activeColonyId, st.sessionId || "", reloadNonce)
+      const embedUrl = baseBoardUrl
+        ? buildBoardUrl(baseBoardUrl, activeColonyId, st.sessionId || "", reloadNonce, true)
+        : "";
+      const externalUrl = baseBoardUrl
+        ? buildBoardUrl(baseBoardUrl, activeColonyId, st.sessionId || "", reloadNonce, false)
         : "";
 
-      if (targetUrl && !preferNative) {
-        ensureEmbed(targetUrl);
+      if (embedUrl && !preferNative) {
+        ensureEmbed(embedUrl);
       }
 
       let embedReady = false;
       /** @type {string | null} */
       let fallbackReason = embedError;
-      if (targetUrl && !preferNative && embedId && Embeds) {
+      if (embedUrl && !preferNative && embedId && Embeds) {
         try {
           const est = Embeds.State(embedId);
           if (est && est.status !== "error" && est.status !== "unavailable" && est.status !== "closed") {
@@ -804,42 +819,49 @@ function registerColonyPanel(deps) {
         } catch {
           embedReady = false;
         }
-      } else if (targetUrl && !preferNative && creating && !fallbackReason) {
+      } else if (embedUrl && !preferNative && creating && !fallbackReason) {
         fallbackReason = "Starting embedded Colony Board view...";
       }
 
-      /** @type {UiSelectOption[]} */
-      const selectOptions =
-        colonies.length > 0
-          ? colonies.map((s) => ({
-              value: s.id,
-              label: (s.title || s.id) + " (" + s.status + ")",
-            }))
-          : [
-              {
-                value: snap ? snap.colonyId : "",
-                label: snap ? snap.title || snap.colonyId : "No active colony",
-              },
-            ];
+      const singleTitle =
+        (snap && snap.title) ||
+        (colonies[0] && (colonies[0].title || colonies[0].id)) ||
+        (snap && snap.colonyId) ||
+        "Colony";
 
       /** @type {Array<UiNode | false | null | undefined>} */
       const headerChildren = [
-        ui.select({
-          key: "colony-select",
-          grow: 1,
-          minW: 120,
-          value: activeColonyId,
-          placeholder: "No active colony",
-          options: selectOptions,
-          onChange: (ev) => {
-            if (ev && typeof ev.value === "string") {
-              onSelectColony(ev.value);
-            }
-          },
-        }),
+        colonies.length > 1
+          ? ui.select({
+              key: "colony-select",
+              grow: 1,
+              minW: 120,
+              value: activeColonyId,
+              placeholder: "No active colony",
+              options: colonies.map((s) => ({
+                value: s.id,
+                label: (s.title || s.id) + " (" + s.status + ")",
+              })),
+              onChange: (ev) => {
+                if (ev && typeof ev.value === "string") {
+                  onSelectColony(ev.value);
+                }
+              },
+            })
+          : ui.text(singleTitle, {
+              key: "colony-title-label",
+              size: 13,
+              weight: "semibold",
+              color: "text-strong",
+              truncate: true,
+              grow: 1,
+              minW: 0,
+            }),
         ui.button({
           key: "colony-refresh",
-          text: "Refresh",
+          icon: "refresh",
+          label: "Refresh",
+          help: "Refresh Colony Board",
           size: "small",
           variant: "ghost",
           onPress: () => {
@@ -852,7 +874,7 @@ function registerColonyPanel(deps) {
         }),
       ];
 
-      if (targetUrl) {
+      if (embedUrl) {
         headerChildren.push(
           ui.button({
             key: "colony-view-toggle",
@@ -915,7 +937,8 @@ function registerColonyPanel(deps) {
         headerChildren.push(
           ui.button({
             key: "colony-exit",
-            text: "Exit Colony",
+            text: "Exit",
+            label: "Exit Colony",
             help: isNotRunning
               ? "Remove Colony UI from this session"
               : "Stop colony and remove Colony UI from this session",
@@ -932,7 +955,9 @@ function registerColonyPanel(deps) {
         headerChildren.push(
           ui.button({
             key: "colony-settings",
-            text: "Settings",
+            icon: "settings-gear",
+            label: "Settings",
+            help: "Colony Board settings",
             size: "small",
             variant: "ghost",
             onPress: () => {
@@ -944,7 +969,7 @@ function registerColonyPanel(deps) {
 
       /** @type {UiNode} */
       let body;
-      if (!targetUrl && !snap) {
+      if (!embedUrl && !snap) {
         body = ui.col(
           {
             key: "colony-empty",
@@ -961,14 +986,14 @@ function registerColonyPanel(deps) {
             ),
           ],
         );
-      } else if (targetUrl && !preferNative && embedReady && embedId) {
+      } else if (embedUrl && !preferNative && embedReady && embedId) {
         body = ui.embed({
           key: "colony-board-embed",
           embed: embedId,
           w: "full",
           grow: 1,
         });
-      } else if (targetUrl && !preferNative && creating && !embedError) {
+      } else if (embedUrl && !preferNative && creating && !embedError) {
         body = ui.col(
           {
             key: "colony-embed-loading",
@@ -1012,7 +1037,7 @@ function registerColonyPanel(deps) {
                 variant: "outline",
                 onPress: () => {
                   if (System && typeof System.OpenExternal === "function") {
-                    System.OpenExternal(targetUrl);
+                    System.OpenExternal(externalUrl);
                   }
                 },
               }),
@@ -1020,7 +1045,7 @@ function registerColonyPanel(deps) {
           ],
         );
       } else {
-        body = renderNativeBoard(view, st, targetUrl, preferNative ? null : fallbackReason);
+        body = renderNativeBoard(view, st, externalUrl, preferNative ? null : fallbackReason);
       }
 
       return ui.col({ key: "colony-panel-root", w: "full", h: "full", fill: "bg-base" }, [

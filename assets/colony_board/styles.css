@@ -195,6 +195,18 @@ pre code { padding: 0; background: none; }
 }
 .tab-count:empty { display: none; }
 
+:root.embedded .header {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+:root.embedded .header-row { display: contents; }
+:root.embedded .colony-title { display: none; }
+:root.embedded .tabs { order: 1; flex: 1 1 auto; margin-top: 0; }
+:root.embedded .live { order: 2; margin-left: auto; }
+:root.embedded .skel-header { display: none; }
+
 .main { padding: 12px var(--inline) 32px; }
 .tab-body { display: none; }
 .tab-body.active { display: block; animation: fade-in 0.16s ease-out; }

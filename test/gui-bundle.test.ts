@@ -1935,14 +1935,15 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
         ),
       ).toBe(false);
 
-      // 2. Completed panel header exit button renders "Exit Colony" (not "Dismiss")
+      // 2. Completed panel header exit button renders concise "Exit" (with "Exit Colony" label)
       const panelTree = harness.panels[0]!.render(mockView);
       const exitBtn = findUiNode(
         panelTree,
         (node, props) => node.type === "button" && props.key === "colony-exit",
       );
       expect(exitBtn).toBeDefined();
-      expect(getNodeProps(exitBtn!).text).toBe("Exit Colony");
+      expect(getNodeProps(exitBtn!).text).toBe("Exit");
+      expect(getNodeProps(exitBtn!).label).toBe("Exit Colony");
 
       // 3. Toggling preferSplitPane while panel is visible closes & reopens with new pane
       const settingsTree = harness.settingsPages[0]!.render(mockView);
@@ -2656,6 +2657,167 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       const rendered = titlebarSlot.render(mockView);
       expect(rendered).toBeDefined();
       expect(getNodeProps(rendered).text).toBe("Colony: Idle");
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("minimalist panel header: embedded=1 on embed URL vs omitted on external URL, single-colony title label, icon-only controls, and multi-colony switcher", async () => {
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => {
+        panelContrib: ReturnType<typeof createMockContribution>;
+        resetEmbed: () => void;
+      };
+    };
+
+    const openedExternalUrls: string[] = [];
+    const harness = createMockWindowContext({
+      session: { id: "ses_min", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+    });
+    const sysService = harness.ctx.GetService("System") as { OpenExternal: (url: string) => void };
+    sysService.OpenExternal = (url: string) => {
+      openedExternalUrls.push(url);
+    };
+
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_1",
+        title: "Alpha Colony",
+        status: "running",
+        boardUrl: "http://127.0.0.1:43123/?embedded=0&keep=1",
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [{ id: "sw_1", title: "Alpha Colony", status: "running" }],
+      selectedColonyId: "sw_1",
+      boardUrl: "http://127.0.0.1:43123/?embedded=0&keep=1",
+      sessionId: "ses_min",
+      serverId: "local",
+    };
+
+    const changed = createSignal<[]>();
+    const { panelContrib } = registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: sysService,
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed,
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+
+    const mockView = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+
+    try {
+      const panel = harness.panels[0]!;
+
+      // a) Single colony: title label (no select), icon-only refresh & settings, concise Exit
+      const singleTree = panel.render(mockView);
+      const titleLabel = findUiNode(
+        singleTree,
+        (node, props) => node.type === "text" && props.key === "colony-title-label",
+      );
+      expect(titleLabel).toBeDefined();
+      expect(titleLabel!.args[0]).toBe("Alpha Colony");
+      expect(
+        findUiNode(singleTree, (node, props) => node.type === "select" && props.key === "colony-select"),
+      ).toBeUndefined();
+
+      const refreshBtn = findUiNode(
+        singleTree,
+        (node, props) => node.type === "button" && props.key === "colony-refresh",
+      );
+      expect(refreshBtn).toBeDefined();
+      expect(getNodeProps(refreshBtn!).icon).toBe("refresh");
+      expect(getNodeProps(refreshBtn!).text).toBeUndefined();
+
+      const settingsBtn = findUiNode(
+        singleTree,
+        (node, props) => node.type === "button" && props.key === "colony-settings",
+      );
+      expect(settingsBtn).toBeDefined();
+      expect(getNodeProps(settingsBtn!).icon).toBe("settings-gear");
+      expect(getNodeProps(settingsBtn!).text).toBeUndefined();
+
+      const exitBtn = findUiNode(
+        singleTree,
+        (node, props) => node.type === "button" && props.key === "colony-exit",
+      );
+      expect(exitBtn).toBeDefined();
+      expect(getNodeProps(exitBtn!).text).toBe("Exit");
+      expect(getNodeProps(exitBtn!).label).toBe("Exit Colony");
+
+      // Embedded URL passed to CreateAsync contains embedded=1 (and strips prior embedded=0)
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      const createdUrl = (harness.embedCreateCalls[0] as { url: string }).url;
+      expect(createdUrl).toContain("embedded=1");
+      expect(createdUrl).not.toContain("embedded=0");
+      expect(createdUrl).toContain("keep=1");
+
+      // External "Open in Browser" URL omits embedded=1
+      const openBrowserBtn = findUiNode(
+        singleTree,
+        (node, props) => node.type === "button" && props.key === "colony-loading-open-browser",
+      );
+      expect(openBrowserBtn).toBeDefined();
+      (getNodeProps(openBrowserBtn!).onPress as () => void)();
+      expect(openedExternalUrls).toHaveLength(1);
+      expect(openedExternalUrls[0]).not.toContain("embedded=");
+      expect(openedExternalUrls[0]).toContain("keep=1");
+
+      await flushMicrotasks();
+
+      // Navigate URL on refresh also contains embedded=1
+      (getNodeProps(refreshBtn!).onPress as () => void)();
+      panel.render(mockView);
+      expect(harness.embedNavigateCalls.length).toBeGreaterThanOrEqual(1);
+      const navigatedUrl = String(harness.embedNavigateCalls[harness.embedNavigateCalls.length - 1]![1]);
+      expect(navigatedUrl).toContain("embedded=1");
+      expect(navigatedUrl).not.toContain("embedded=0");
+
+      // Native fallback "Open in Browser" URL also omits embedded=1
+      harness.setEmbedsAvailable(false);
+      const nativeBtn = findUiNode(
+        panel.render(mockView),
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      (getNodeProps(nativeBtn!).onPress as () => void)();
+      // Toggle back to web mode while embeds unavailable to trigger reason + colony-open-external
+      const webBtn = findUiNode(
+        panel.render(mockView),
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      (getNodeProps(webBtn!).onPress as () => void)();
+      expect(panelContrib._refreshes()).toBeGreaterThan(0);
+
+      // c) Multi-colony: renders colony-select switcher dropdown (and no colony-title-label)
+      state.colonies = [
+        { id: "sw_1", title: "Alpha Colony", status: "running" },
+        { id: "sw_2", title: "Beta Colony", status: "paused" },
+      ];
+      const multiTree = panel.render(mockView);
+      expect(
+        findUiNode(multiTree, (node, props) => node.type === "select" && props.key === "colony-select"),
+      ).toBeDefined();
+      expect(
+        findUiNode(multiTree, (node, props) => node.type === "text" && props.key === "colony-title-label"),
+      ).toBeUndefined();
     } finally {
       harness.disposing.Fire();
     }

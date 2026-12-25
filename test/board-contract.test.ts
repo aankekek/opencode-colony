@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { startBoardServer, synthesizeColonyPlan, TOKEN_COOKIE } from "../src/board/server.js";
+import { shortenDisplayPaths } from "../src/board/plan-synthesis.js";
 import {
   extractScreenshotFrames,
   MAX_FRAMES,
@@ -553,6 +554,58 @@ describe("synthesizeColonyPlan", () => {
     expect(plan.threads[0].outcome).toBe("Stabilized timeout tests");
     expect(plan.threads[1].title).toBe("Independent verification");
   });
+
+  test("strips [done] @coordinator @verifier in outcome, shortens absolute paths without mangling URLs, and omits redundant thread goal", () => {
+    expect(shortenDisplayPaths("https://example.com/a/b/c/d colony://room/x/y/z")).toBe(
+      "https://example.com/a/b/c/d colony://room/x/y/z",
+    );
+    expect(shortenDisplayPaths("Check C:/Users/Hafidh/Desktop/opencode-colony-icm/colony-smoke-linux.txt")).toBe(
+      "Check …/opencode-colony-icm/colony-smoke-linux.txt",
+    );
+    expect(shortenDisplayPaths("Edit /home/ubuntu/workspace/opencode-colony/src/index.ts.")).toBe(
+      "Edit …/src/index.ts.",
+    );
+
+    const plan = synthesizeColonyPlan({
+      colony: { title: "Colony", objective: "", status: "running" },
+      members: [
+        { id: "m-w1", name: "w1", role: "worker", state: "waiting", brief: "Smoke test" },
+        { id: "m-w2", name: "w2", role: "worker", state: "working", brief: "Docs" },
+      ],
+      dbTasks: [
+        {
+          id: 1,
+          label: "Verify C:/Users/Hafidh/Desktop/opencode-colony-icm/colony-smoke-linux.txt",
+          status: "done",
+          assignee_member_id: "m-w1",
+          assignee_name: "w1",
+        },
+        {
+          id: 2,
+          label: "Short label",
+          status: "assigned",
+          assignee_member_id: "m-w2",
+          assignee_name: "w2",
+        },
+      ],
+      posts: [
+        {
+          colony_seq: 1,
+          author_name: "w1",
+          body: "[done] @coordinator @verifier created /home/ubuntu/repo/out/colony-smoke-linux.txt",
+        },
+      ],
+    });
+
+    const t1 = plan.threads.find((t) => t.id === "task-thread-1")!;
+    expect(t1.title).toBe("Verify …/opencode-colony-icm/colony-smoke-linux…");
+    expect(t1.goal).toBe("Verify …/opencode-colony-icm/colony-smoke-linux.txt");
+    expect(t1.outcome).toBe("created …/out/colony-smoke-linux.txt");
+
+    const t2 = plan.threads.find((t) => t.id === "task-thread-2")!;
+    expect(t2.title).toBe("Short label");
+    expect(t2.goal).toBe("");
+  });
 });
 
 describe("board token exchange", () => {
@@ -657,6 +710,28 @@ describe("board token exchange", () => {
     expect(appJs).toContain("Showing final state (colony stopped)");
     expect(stylesCss).toContain(".pill-btn.completed.on .live-dot { background: var(--sw-fg-muted); }");
     expect(stylesCss).toContain(".pill-btn.completed.on .live-dot::after { display: none; animation: none; }");
+  });
+
+  test("embedded mode uses single-row sticky header and hive.js suppresses redundant GOAL cards and thread subtitles", () => {
+    const assetsDir = join(dirname(fileURLToPath(import.meta.url)), "..", "assets", "colony_board");
+    const appJs = readFileSync(join(assetsDir, "app.js"), "utf8");
+    const stylesCss = readFileSync(join(assetsDir, "styles.css"), "utf8");
+    const hiveJs = readFileSync(join(assetsDir, "hive.js"), "utf8");
+
+    expect(appJs).toContain("const isEmbedded = params.get('embedded') === '1';");
+    expect(appJs).toContain("document.documentElement.classList.toggle('embedded', isEmbedded);");
+
+    expect(stylesCss).toContain(":root.embedded .header {");
+    expect(stylesCss).toContain(":root.embedded .header-row { display: contents; }");
+    expect(stylesCss).toContain(":root.embedded .colony-title { display: none; }");
+    expect(stylesCss).toContain(":root.embedded .tabs { order: 1; flex: 1 1 auto; margin-top: 0; }");
+    expect(stylesCss).toContain(":root.embedded .live { order: 2; margin-left: auto; }");
+    expect(stylesCss).toContain(":root.embedded .skel-header { display: none; }");
+
+    expect(hiveJs).toContain("colonyTitle: String(snap.title || '').trim()");
+    expect(hiveJs).toContain("const titleRedundant = !goalTitle || /^colony$/i.test(goalTitle)");
+    expect(hiveJs).toContain("const lineRedundant = !goalLine || (sc.fromPlan && /^\\d+\\s+(?:tasks?|workers?)\\s*·/i.test(goalLine));");
+    expect(hiveJs).toContain("const showGoal = Boolean(gNorm) && gNorm !== tNorm && !(tNorm && !tNorm.endsWith('…') && gNorm.startsWith(tNorm));");
   });
 
   test("extractScreenshotFrames deduplicates, ignores fenced blocks, and caps at MAX_FRAMES", () => {

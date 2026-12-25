@@ -19,6 +19,24 @@ export interface SynthesizedColonyPlan {
   tasks: Record<string, string>;
 }
 
+export function shortenDisplayPaths(text: string): string {
+  const input = String(text ?? "");
+  if (!input) return "";
+  const shortenSegments = (match: string): string => {
+    const trailMatch = match.match(/[.,;:!?]+$/);
+    const trail = trailMatch ? trailMatch[0] : "";
+    const core = trail ? match.slice(0, -trail.length) : match;
+    const segs = core.split(/[\\/]+/).filter(Boolean);
+    const isWin = /^[A-Za-z]:$/.test(segs[0] ?? "");
+    const pathSegs = isWin ? segs.slice(1) : segs;
+    if (pathSegs.length < 3) return match;
+    return `…/${pathSegs.slice(-2).join("/")}${trail}`;
+  };
+  return input
+    .replace(/(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s"'`<>|),;]+/g, shortenSegments)
+    .replace(/(?<![A-Za-z0-9_:/])\/(?:[^\s"'`<>|),;/]+\/){2,}[^\s"'`<>|),;/]+/g, shortenSegments);
+}
+
 function clipText(text: string, maxLen: number): string {
   const clean = String(text ?? "").replace(/\s+/g, " ").trim();
   if (clean.length <= maxLen) return clean;
@@ -73,16 +91,22 @@ function extractThreadOutcome(
       ? /\b(?:PASS(?:ED)?|VERIFIED)\b/i.test(body)
       : /^(?:@[#A-Za-z0-9_-]+[\s,:–—-]*)*(?:\*\*|\*|`|_)*(?:PASS(?:ED)?|VERIFIED)\b/.test(body);
     if (!hasDone && !hasPass) continue;
-    const cleaned = body
-      .replace(/^\s*(?:@[#A-Za-z0-9_-]+[\s,:–—-]*)+/, "")
-      .replace(/^(?:\*\*|\*|`|_)*\[(?:done|verify)\](?:\*\*|\*|`|_)*[\s:,.\-–—]*/i, "")
+    let cleaned = body;
+    let prev: string;
+    do {
+      prev = cleaned;
+      cleaned = cleaned
+        .replace(/^\s*(?:@[#A-Za-z0-9_-]+[\s,:–—-]*)+/, "")
+        .replace(/^\s*(?:\*\*|\*|`|_)*\[(?:done|verify)\](?:\*\*|\*|`|_)*[\s:,.\-–—]*/i, "");
+    } while (cleaned !== prev);
+    cleaned = cleaned
       .replace(/^\s*(?:[-*]|#+)\s+/gm, "")
       .replace(/\*\*([^*]+)\*\*/g, "$1")
       .replace(/__([^_]+)__/g, "$1")
       .replace(/`([^`]+)`/g, "$1")
       .replace(/\s+/g, " ")
       .trim();
-    if (cleaned) return clipText(cleaned, 120);
+    if (cleaned) return clipText(shortenDisplayPaths(cleaned), 120);
   }
   return "";
 }
@@ -101,7 +125,7 @@ export function synthesizeColonyPlan(args: SynthesizePlanArgs): SynthesizedColon
   if (objective && objective.toLowerCase() !== title.toLowerCase()) {
     goalLine = clipText(objective, 140);
   } else if (dbTasks.length > 0) {
-    const labels = dbTasks.slice(0, 3).map((t) => shortTitle(t.label, 36));
+    const labels = dbTasks.slice(0, 3).map((t) => shortTitle(shortenDisplayPaths(t.label), 36));
     const more = dbTasks.length > 3 ? `, +${dbTasks.length - 3} more` : "";
     goalLine = clipText(`${dbTasks.length} ${dbTasks.length === 1 ? "task" : "tasks"} · ${labels.join(", ")}${more}`, 140);
   } else if (teamWorkers.length > 0) {
@@ -119,7 +143,7 @@ export function synthesizeColonyPlan(args: SynthesizePlanArgs): SynthesizedColon
       (t) => t.assignee_member_id === m.id || (t.assignee_name != null && t.assignee_name === m.name),
     );
     const taskTitle = assigned.length > 0
-      ? shortTitle(assigned[0].label, 80)
+      ? shortTitle(shortenDisplayPaths(assigned[0].label), 80)
       : cleanBriefTitle(m.brief, m.name) || (m.role === "verifier" ? "Independent verification" : "");
     if (taskTitle) tasksMap[m.name] = taskTitle;
   }
@@ -139,10 +163,14 @@ export function synthesizeColonyPlan(args: SynthesizePlanArgs): SynthesizedColon
     for (const t of dbTasks.slice(0, 6)) {
       const assignee = resolveTaskAssignee(t);
       const authorSet = new Set<string>(assignee ? [assignee] : []);
+      const displayLabel = shortenDisplayPaths(t.label);
+      const title = shortTitle(displayLabel, 48);
+      const fullClip = clipText(displayLabel, 110);
+      const goal = fullClip.toLowerCase() !== title.toLowerCase() && displayLabel.length > 48 ? fullClip : "";
       threads.push({
         id: `task-thread-${t.id}`,
-        title: shortTitle(t.label, 40),
-        goal: clipText(t.label, 100),
+        title,
+        goal,
         outcome: extractThreadOutcome(posts, authorSet, verifierNames),
         tasks: [`task-${t.id}`],
       });
@@ -158,7 +186,7 @@ export function synthesizeColonyPlan(args: SynthesizePlanArgs): SynthesizedColon
       threads.push({
         id: "task-thread-more",
         title: `Remaining tasks (${overflow.length})`,
-        goal: clipText(overflow.map((t) => t.label).slice(0, 3).join(", "), 100),
+        goal: clipText(overflow.map((t) => shortenDisplayPaths(t.label)).slice(0, 3).join(", "), 100),
         outcome: extractThreadOutcome(posts, overflowAuthors, verifierNames),
         tasks: overflow.map((t) => `task-${t.id}`),
       });

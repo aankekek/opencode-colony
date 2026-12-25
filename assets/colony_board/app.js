@@ -64,6 +64,8 @@
   if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
 
   const params = new URLSearchParams(location.search);
+  const isEmbedded = params.get('embedded') === '1';
+  document.documentElement.classList.toggle('embedded', isEmbedded);
   let initialTab = params.get('tab');
   let urlTabChosen = !!(initialTab && document.querySelector(`.tab[data-tab="${CSS.escape(initialTab)}"]`));
   const currentConv = () => window.sidecar?.conversationId || params.get('conversationId') || '';

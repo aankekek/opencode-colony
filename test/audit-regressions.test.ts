@@ -3161,4 +3161,62 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       } catch {}
     }
   });
+
+  test("ensureCoordinator inherits coordinator session title when default title is used, and explicit title overrides it", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-session-title-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools } = createHarness(repoDir, dbPath);
+    const origGet = ctx.session.get.bind(ctx.session);
+    ctx.session.get = async (input: { sessionID: string }) => {
+      const info = await origGet(input);
+      if (input.sessionID === "sess_coord" && info) {
+        return { ...info, title: "Colony GUI smoke test" };
+      }
+      return info;
+    };
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+
+    try {
+      const colonyTool = tools.get("colony");
+      const planRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "plan", tasks: ["Unit A"] },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(planRes.ok).toBe(true);
+
+      const statusBefore = JSON.parse(
+        (await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(statusBefore.ok).toBe(true);
+      expect(statusBefore.colony?.title).toBe("Colony GUI smoke test");
+
+      const titleRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "title", title: "Custom Title" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(titleRes.ok).toBe(true);
+
+      const statusAfter = JSON.parse(
+        (await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(statusAfter.ok).toBe(true);
+      expect(statusAfter.colony?.title).toBe("Custom Title");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
 });

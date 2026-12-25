@@ -536,15 +536,37 @@ export const colonyRuntimePlugin = Plugin.define({
           );
         }
       }
+      let resolvedTitle = (title ?? "").trim();
+      if (!resolvedTitle || resolvedTitle === "Colony") {
+        resolvedTitle = "Colony";
+        try {
+          const info = (await ctx.session.get?.({ sessionID: sessionId })) as
+            | { title?: unknown; data?: { title?: unknown } }
+            | undefined;
+          const rawTitle =
+            typeof info?.data?.title === "string"
+              ? info.data.title
+              : typeof info?.title === "string"
+                ? info.title
+                : "";
+          const normalized = rawTitle.replace(/\s+/g, " ").trim();
+          const lower = normalized.toLowerCase();
+          if (normalized && lower !== "new session" && lower !== "colony") {
+            resolvedTitle = normalized.length > 60 ? `${normalized.slice(0, 59)}…` : normalized;
+          }
+        } catch {
+          // Ignore if session title cannot be fetched
+        }
+      }
       const created = db.createColonyWithCoordinator({
-        title,
-        objective: (objective && objective.trim()) || title,
+        title: resolvedTitle,
+        objective: (objective && objective.trim()) || resolvedTitle,
         coordinatorSessionId: sessionId,
         workspaceDir: canonicalWorkspaceRoot,
         model,
         ownerInstance: instanceId,
       });
-      emitColonyChanged({ colonyId: created.colony.id, reason: "colony_created", summary: title });
+      emitColonyChanged({ colonyId: created.colony.id, reason: "colony_created", summary: resolvedTitle });
       const changedModel =
         !!model &&
         !!sessionModel &&
