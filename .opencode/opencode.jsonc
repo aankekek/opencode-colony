@@ -3,7 +3,7 @@
   "plugins": [
     {
       // Local plugin directory (resolved relative to this config file).
-      "package": "../tools/opencode-swarm",
+      "package": "../tools/opencode-colony",
       "options": {
         // Watchdog timing
         "stallTimeoutMs": 180000,
@@ -15,7 +15,7 @@
         "workerShellPolicy": "allow",
         "verifierShellPolicy": "allow",
 
-        // Realtime Swarm Board Web UI on 127.0.0.1 (port 0 = ephemeral)
+        // Realtime Colony Board Web UI on 127.0.0.1 (port 0 = ephemeral)
         "boardServer": true,
         "boardPort": 0,
 

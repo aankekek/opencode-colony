@@ -1,4 +1,4 @@
-# Installing OpenCode Swarm
+# Installing OpenCode Colony
 
 Long form of the install options in the [root README](../README.md). Pick one option, then run the checks at the end.
 
@@ -7,7 +7,7 @@ Long form of the install options in the [root README](../README.md). Pick one op
 - **OpenCode v2** using `@opencode/plugin@2.3.2`.
 - **Bun** on your `PATH` (`bun --version`).
 - **Git** if you want isolated workspaces (`share` or `branch`).
-- A checkout of this repo. The plugin lives in `tools/opencode-swarm`.
+- A checkout of this repo. The plugin lives in `tools/opencode-colony`.
 
 Config file locations:
 
@@ -23,7 +23,7 @@ The `plugins` array accepts either a plain string path or an object with `packag
 ## Option A — global, one command
 
 ```bash
-cd tools/opencode-swarm
+cd tools/opencode-colony
 bun run install:plugin
 ```
 
@@ -34,7 +34,7 @@ What the script does:
 3. Adds or updates one entry in the global config, pointing `package` at this folder's absolute path.
 4. Prints the config path it touched.
 
-If an existing opencode-swarm entry is found, it is replaced in place and its `options` are preserved. If none exists, a new entry with `{ "overrideShellAllow": true, "boardServer": true }` is appended. The file is created if missing.
+If an existing opencode-colony entry is found, it is replaced in place and its `options` are preserved. If none exists, a new entry with `{ "overrideShellAllow": true, "boardServer": true }` is appended. The file is created if missing.
 
 Then **fully quit and reopen OpenCode Desktop**. Use Quit, not "reload window".
 
@@ -43,7 +43,7 @@ Then **fully quit and reopen OpenCode Desktop**. Use Quit, not "reload window".
 Build once:
 
 ```bash
-cd tools/opencode-swarm
+cd tools/opencode-colony
 bun install
 bun run build:gui
 ```
@@ -57,7 +57,7 @@ Edit the global config (create it if absent):
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "C:/Users/you/Desktop/Swarm for opencode/tools/opencode-swarm",
+      "package": "C:/Users/you/Desktop/opencode-colony/tools/opencode-colony",
       "options": {
         "stallTimeoutMs": 180000,
         "monitorIntervalMs": 30000,
@@ -79,7 +79,7 @@ Edit the global config (create it if absent):
 {
   "plugins": [
     {
-      "package": "../tools/opencode-swarm",
+      "package": "../tools/opencode-colony",
       "options": { "overrideShellAllow": true, "boardServer": true }
     }
   ]
@@ -100,7 +100,7 @@ Copy or clone the repo anywhere, then point both paths at that location:
 {
   "plugins": [
     {
-      "package": "/absolute/path/to/clone/tools/opencode-swarm",
+      "package": "/absolute/path/to/clone/tools/opencode-colony",
       "options": { "boardServer": true }
     }
   ]
@@ -113,13 +113,13 @@ Run `bun install && bun run build:gui` inside that folder once. Nothing is publi
 
 - The global entry loads the plugin and the desktop GUI for every workspace.
 - A project entry adds the plugin for that repo and its `options` override the global ones for that repo.
-- Avoid registering the same folder twice with different paths; the installer collapses matching opencode-swarm entries into one.
+- Avoid registering the same folder twice with different paths; the installer collapses matching opencode-colony entries into one.
 
 ## Verify each layer
 
-1. **Plugin loaded.** In the coordinator session, `/swarm-models` returns a model list. Or open **Settings → Swarm Board**; the runtime row says it is connected to `local.opencode-swarm` with a swarm count.
-2. **GUI loaded.** **Settings → Swarm Board** exists, and after `/swarm` a **Swarm** side tab and composer pill appear. Before any swarm, no pill is expected — that is per-session on purpose.
-3. **Board up.** The `open_board` value returned by `swarm{action:"status"}` (also `add`/`title`) looks like `http://127.0.0.1:<port>/?token=<hex>`. Open that exact URL. Without the token you get 403, by design.
+1. **Plugin loaded.** In the coordinator session, `/colony-models` returns a model list. Or open **Settings → Colony Board**; the runtime row says it is connected to `local.opencode-colony` with a colony count.
+2. **GUI loaded.** **Settings → Colony Board** exists, and after `/colony` a **Colony** side tab and composer pill appear. Before any colony, no pill is expected — that is per-session on purpose.
+3. **Board up.** The `open_board` value returned by `colony{action:"status"}` (also `add`/`title`) looks like `http://127.0.0.1:<port>/?token=<hex>`. Open that exact URL. Without the token you get 403, by design.
 
 If a layer fails, restart the app first; a built GUI bundle is only read at startup.
 
@@ -127,7 +127,7 @@ If a layer fails, restart the app first; a built GUI bundle is only read at star
 
 ```bash
 git pull
-cd tools/opencode-swarm
+cd tools/opencode-colony
 bun install
 bun run build:gui
 ```
@@ -137,13 +137,13 @@ Restart OpenCode Desktop. If you use the installer, `bun run install:plugin` als
 ## Uninstalling
 
 ```bash
-cd tools/opencode-swarm
+cd tools/opencode-colony
 bun run uninstall:dry-run   # list exact paths
 bun run uninstall           # confirm and remove
 ```
 
-The script removes the plugin registration, swarm worktrees/branches, runtime data under `~/.opencode-swarm`, build artifacts, and temp files. Use `--yes` to skip prompts and `--skip-*` flags (`--skip-config`, `--skip-git`, `--skip-runtime`, `--skip-build`, `--skip-temp`) to keep categories.
+The script removes the plugin registration, colony worktrees/branches, runtime data under `~/.opencode-colony`, build artifacts, and temp files. Use `--yes` to skip prompts and `--skip-*` flags (`--skip-config`, `--skip-git`, `--skip-runtime`, `--skip-build`, `--skip-temp`) to keep categories.
 
-In the GUI: **Settings → Swarm Board → Uninstall...** or Command Palette → `Uninstall Swarm Plugin`.
+In the GUI: **Settings → Colony Board → Uninstall...** or Command Palette → `Uninstall Colony Plugin`.
 
-Manual steps and recovery: [../tools/opencode-swarm/docs/UNINSTALL.md](../tools/opencode-swarm/docs/UNINSTALL.md).
+Manual steps and recovery: [../tools/opencode-colony/docs/UNINSTALL.md](../tools/opencode-colony/docs/UNINSTALL.md).

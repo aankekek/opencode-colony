@@ -1,0 +1,710 @@
+import type { Plugin } from "@opencode/plugin";
+import { randomBytes } from "node:crypto";
+import { KILL_LOCK_GRACE_MS, type ColonyBoardDB } from "./db.js";
+import { formatModelSpec, listAvailableModels, resolveAndValidateModel } from "./models.js";
+import type { ColonyChangedEvent, UninstallResult, UninstallSelection } from "./rpc.js";
+import type { MemberRole, ModelSelection, PendingKillCleanupEntry } from "./types.js";
+import { buildUninstallPlan, executeUninstallPlan } from "./uninstall.js";
+import { cleanupMemberWorkspace } from "./workspace.js";
+
+type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0];
+
+const UNINSTALL_CONFIRMATION_TTL_MS = 5 * 60_000;
+
+function withColonyId(boardUrl: string, colonyId: string): string {
+  if (!boardUrl || !colonyId) return boardUrl;
+  try {
+    const parsed = new URL(boardUrl);
+    parsed.searchParams.set("colonyId", colonyId);
+    return parsed.toString();
+  } catch {
+    return boardUrl;
+  }
+}
+
+function safeParseStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+export interface RpcHandlerDeps {
+  ctx: PluginContext;
+  db: ColonyBoardDB;
+  isDbClosed: () => boolean;
+  getBoardUrl: () => string;
+  getBoardToken: () => string;
+  canonicalWorkspaceRoot: string;
+  roleModels: Partial<Record<MemberRole, string>>;
+  persistRoleModels: () => void;
+  getAutoSpawnVerifier: () => boolean;
+  setAutoSpawnVerifier: (enabled: boolean) => void;
+  emitColonyChanged: (event: ColonyChangedEvent) => void;
+  resolveWaiterAborted: (memberId: string) => void;
+  waitForQuiesce: (sessionId: string, timeoutMs?: number) => Promise<boolean>;
+  pendingKillCleanup: Map<string, PendingKillCleanupEntry>;
+  switchMemberModelInPlace: (
+    colonyId: string,
+    memberName: string,
+    modelSpec?: string,
+    variantArg?: string,
+    opts?: { interruptAndRerunIfWorking?: boolean },
+  ) => Promise<{
+    name: string;
+    model: string;
+    preserved_history: boolean;
+    rerun: boolean;
+  }>;
+  beforeUninstallRuntimeDataDelete: () => Promise<void>;
+  markSessionColonyExited?: (sessionId: string, colonyId: string) => void;
+  isSessionColonyExited?: (sessionId: string, colonyId: string) => boolean;
+}
+
+export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: Record<string, unknown>) => Promise<unknown>> {
+  const { ctx, db } = deps;
+  let uninstallConfirmation: { nonce: string; expiresAt: number } | undefined;
+
+  const uninstallRejected = (error: string): UninstallResult => ({
+    ok: false,
+    removed: [],
+    edited: [],
+    skipped: [],
+    errors: [error],
+    verification: [],
+    nextSteps: [],
+  });
+
+  return {
+    getBoardInfo: async () => {
+      if (deps.isDbClosed()) {
+        return { url: "", token: "", colonyId: "", title: "Colony Board", status: "idle", activeCount: 0 };
+      }
+      const active = db.getActiveColonies()[0];
+      const members = active ? db.listMembers(active.id, false) : [];
+      return {
+        url: withColonyId(deps.getBoardUrl(), active?.id ?? ""),
+        token: deps.getBoardToken(),
+        colonyId: active?.id ?? "",
+        title: active?.title ?? "Colony Board",
+        status: active?.status ?? "idle",
+        activeCount: members.length,
+      };
+    },
+    getColonySnapshot: async (args?: Record<string, unknown>) => {
+      if (deps.isDbClosed()) {
+        return { colony: null, boardUrl: "", head: 0, stalled: false, members: [], board_posts: [], file_locks: [] };
+      }
+      const colonyIdArg = typeof args?.colonyId === "string" ? args.colonyId : undefined;
+      const sessionIdArg = typeof args?.sessionId === "string" ? args.sessionId : undefined;
+      let colony = colonyIdArg ? db.getColony(colonyIdArg) : undefined;
+      if (!colony && sessionIdArg) {
+        const member = db.getActiveMemberBySession(sessionIdArg) ?? db.getLatestMemberBySession(sessionIdArg);
+        if (member) {
+          const candidate = db.getColony(member.colony_id);
+          if (candidate && (candidate.status === "running" || !deps.isSessionColonyExited?.(sessionIdArg, candidate.id))) {
+            colony = candidate;
+          }
+        }
+      }
+      // With no explicit colonyId, resolve only through sessionId. Never fall back
+      // to arbitrary historical colonies in the workspace DB, or a completed colony
+      // from a previous session would resurrect the GUI.
+      if (!colony) {
+        return {
+          colony: null,
+          boardUrl: deps.getBoardUrl(),
+          head: 0,
+          stalled: false,
+          members: [],
+          board_posts: [],
+          file_locks: [],
+        };
+      }
+      const rawLocks = db.listLocks(colony.id);
+      const globsByMember = new Map<string, string[]>();
+      for (const l of rawLocks) {
+        const arr = globsByMember.get(l.owner_member_id) ?? [];
+        arr.push(l.glob_pattern);
+        globsByMember.set(l.owner_member_id, arr);
+      }
+      const members = db.listMembers(colony.id, true).map((m) => ({
+        id: m.id,
+        handle: m.name,
+        name: m.name,
+        generation: m.generation,
+        role: m.role,
+        model: m.model_provider && m.model_id ? `${m.model_provider}/${m.model_id}` : "",
+        variant: m.model_variant ?? null,
+        state: m.state,
+        paused_quota: Boolean(m.paused_quota),
+        track_status: m.track_status,
+        session_id: m.session_id ?? null,
+        owned_globs: globsByMember.get(m.id) ?? [],
+        workspace_mode: m.workspace_mode,
+        last_active_at: m.last_active_at ?? null,
+        activity: m.activity ?? null,
+      }));
+      const board_posts = db.getLatestPostsWindow(colony.id, 500, "*").posts.map((p) => ({
+        seq: p.colony_seq,
+        channel: p.channel,
+        author: p.author_name,
+        mentions: safeParseStringArray(p.mentions_json),
+        channel_mentions: safeParseStringArray(p.channel_mentions_json),
+        is_all: Boolean(p.is_all),
+        body: p.body,
+        created_at: p.created_at,
+      }));
+      const latest = db.getLatestPost(colony.id);
+      const head = latest?.colony_seq ?? 0;
+      const stalled =
+        colony.status === "running" &&
+        colony.monitor_nudge_count > 0 &&
+        head <= colony.last_monitor_nudge_seq;
+      const file_locks = rawLocks.map((l) => ({
+        id: l.id,
+        glob_pattern: l.glob_pattern,
+        owner_handle: l.owner_name,
+        owner_member_id: l.owner_member_id,
+        claimed_at: l.claimed_at,
+      }));
+      return {
+        colony: {
+          id: colony.id,
+          title: colony.title,
+          objective: colony.objective ?? null,
+          status: colony.status,
+          created_at: colony.created_at,
+          updated_at: colony.updated_at,
+        },
+        boardUrl: withColonyId(deps.getBoardUrl(), colony.id),
+        head,
+        stalled,
+        members,
+        board_posts,
+        file_locks,
+      };
+    },
+    listColonies: async (args?: Record<string, unknown>) => {
+      if (deps.isDbClosed()) return { colonies: [] };
+      const limit = typeof args?.limit === "number" ? args.limit : 50;
+      return { colonies: db.listColonies(limit) };
+    },
+    completeColony: async (args?: Record<string, unknown>) => {
+      if (deps.isDbClosed()) return { ok: false, error: "Colony database is closed." };
+      const colonyId = typeof args?.colonyId === "string" ? args.colonyId : "";
+      const summary = typeof args?.summary === "string" ? args.summary : undefined;
+      const callerSessionId = typeof args?.callerSessionId === "string" ? args.callerSessionId.trim() : "";
+      if (!callerSessionId) return { ok: false, error: "callerSessionId is required." };
+      const exitSession = Boolean(args?.exitSession);
+      const sessionId = typeof args?.sessionId === "string" ? args.sessionId : callerSessionId;
+      if (sessionId !== callerSessionId) {
+        return { ok: false, error: "sessionId must match callerSessionId." };
+      }
+
+      let colony = colonyId ? db.getColony(colonyId) : undefined;
+      if (!colony && exitSession && sessionId) {
+        const member = db.getActiveMemberBySession(sessionId) ?? db.getLatestMemberBySession(sessionId);
+        if (member) {
+          colony = db.getColony(member.colony_id);
+        }
+      }
+      if (!colony) {
+        if (exitSession && sessionId) {
+          deps.markSessionColonyExited?.(sessionId, "*");
+          try {
+            await ctx.session.update({ sessionID: sessionId, permissions: [] });
+          } catch {
+            // Ignore if session update unsupported
+          }
+          deps.emitColonyChanged({ colonyId: "", reason: "session_exited", handle: sessionId, summary });
+          return { ok: true, status: "exited" };
+        }
+        return { ok: false, error: `Colony '${colonyId}' not found.` };
+      }
+      const coordMember = db.listMembers(colony.id, true).find((m) => m.role === "coordinator");
+      const coordSessionId = coordMember?.session_id ?? sessionId;
+
+      if (exitSession && colony.status !== "running") {
+        if (!coordMember || coordMember.session_id !== callerSessionId) {
+          return { ok: false, error: "Only @coordinator may complete the colony." };
+        }
+        if (sessionId) {
+          deps.markSessionColonyExited?.(sessionId, colony.id);
+        }
+        if (coordSessionId) {
+          try {
+            await ctx.session.update({ sessionID: coordSessionId, permissions: [] });
+          } catch {
+            // Ignore if session update unsupported
+          }
+        }
+        deps.emitColonyChanged({
+          colonyId: colony.id,
+          reason: "session_exited",
+          handle: sessionId ?? coordSessionId,
+          summary,
+        });
+        return { ok: true, colony_id: colony.id, status: colony.status };
+      }
+
+      const caller = db.getActiveMemberBySession(callerSessionId);
+      if (!caller || caller.colony_id !== colony.id || caller.role !== "coordinator") {
+        return { ok: false, error: "Only @coordinator may complete the colony." };
+      }
+
+      // Completion contract: teardown is best-effort per step and always attempts
+      // the terminal state. The colony is marked `completing`, every member is torn
+      // down independently (one DB error must not skip the rest), and the
+      // finalization (release locks, mark `completed`, emit changed) runs in a
+      // `finally` with each step individually guarded. On any failure the result is
+      // `{ok:false, partial:true}` while the colony still ends `completed` and its
+      // locks are released, so `getActiveColonies()` never stays blocked.
+      const failures: string[] = [];
+      const recordFailure = (step: string, err: unknown) => {
+        failures.push(`${step}: ${err instanceof Error ? err.message : String(err)}`);
+      };
+      try {
+        try {
+          db.setColonyStatus(colony.id, "completing");
+        } catch (err) {
+          recordFailure("setColonyStatus(completing)", err);
+        }
+        let members: ReturnType<ColonyBoardDB["listMembers"]> = [];
+        try {
+          members = db.listMembers(colony.id, false);
+        } catch (err) {
+          recordFailure("listMembers", err);
+        }
+        for (const m of members) {
+          try {
+            deps.resolveWaiterAborted(m.id);
+          } catch (err) {
+            recordFailure(`resolveWaiterAborted(${m.name})`, err);
+          }
+          try {
+            await ctx.session.interrupt({ sessionID: m.session_id });
+          } catch {
+            // Ignore
+          }
+          try {
+            db.setMemberState(m.id, "killed");
+          } catch (err) {
+            recordFailure(`setMemberState(${m.name})`, err);
+          }
+          try {
+            cleanupMemberWorkspace({
+              mode: m.workspace_mode,
+              dir: m.workspace_dir,
+              branch: m.workspace_branch,
+              repoRoot: deps.canonicalWorkspaceRoot,
+            });
+          } catch (err) {
+            recordFailure(`cleanupMemberWorkspace(${m.name})`, err);
+          }
+        }
+      } catch (err) {
+        recordFailure("teardown", err);
+      } finally {
+        try {
+          db.releaseAllLocksForColony(colony.id);
+        } catch (err) {
+          recordFailure("releaseAllLocksForColony", err);
+        }
+        try {
+          db.setColonyStatus(colony.id, "completed");
+        } catch (err) {
+          recordFailure("setColonyStatus(completed)", err);
+        }
+        if (coordSessionId) {
+          try {
+            await ctx.session.update({ sessionID: coordSessionId, permissions: [] });
+          } catch {
+            // Ignore if session update unsupported
+          }
+        }
+        if (exitSession && sessionId) {
+          deps.markSessionColonyExited?.(sessionId, colony.id);
+        }
+        try {
+          deps.emitColonyChanged({ colonyId: colony.id, reason: "colony_completed", summary });
+          if (exitSession) {
+            deps.emitColonyChanged({
+              colonyId: colony.id,
+              reason: "session_exited",
+              handle: sessionId ?? coordSessionId,
+              summary,
+            });
+          }
+        } catch (err) {
+          recordFailure("emitColonyChanged", err);
+        }
+      }
+
+      if (failures.length > 0) {
+        return {
+          ok: false,
+          error: failures.join("; "),
+          colony_id: colony.id,
+          status: "completed",
+          partial: true,
+        };
+      }
+      return { ok: true, colony_id: colony.id, status: "completed" };
+    },
+    killMember: async (args?: Record<string, unknown>) => {
+      if (deps.isDbClosed()) return { ok: false, error: "Colony database is closed." };
+      const colonyId = typeof args?.colonyId === "string" ? args.colonyId : "";
+      const handle = typeof args?.handle === "string" ? args.handle : "";
+      const reason = typeof args?.reason === "string" ? args.reason : undefined;
+      const callerSessionId = typeof args?.callerSessionId === "string" ? args.callerSessionId.trim() : "";
+      if (!callerSessionId) return { ok: false, error: "callerSessionId is required." };
+      const colony = db.getColony(colonyId);
+      if (!colony) {
+        return { ok: false, error: `Colony '${colonyId}' not found.` };
+      }
+      const target = db
+        .listMembers(colony.id, false)
+        .find((m) => m.name === handle);
+      if (!target) {
+        return { ok: false, error: `Active member '${handle}' not found in colony '${colonyId}'.` };
+      }
+      if (target.role === "coordinator") {
+        return { ok: false, error: "Cannot kill @coordinator." };
+      }
+      const caller = db.getActiveMemberBySession(callerSessionId);
+      if (
+        !caller ||
+        caller.colony_id !== colony.id ||
+        (caller.role !== "coordinator" && target.added_by !== caller.name)
+      ) {
+        return { ok: false, error: `Only @coordinator or the member that added @${target.name} may kill it.` };
+      }
+      db.setMemberState(target.id, "killed");
+      try {
+        db.releaseTasksForMember(target.id);
+      } catch (err) {
+        console.warn("[opencode-colony] Failed to release plan units for killed member:", err);
+      }
+      deps.resolveWaiterAborted(target.id);
+      try {
+        await ctx.session.interrupt({ sessionID: target.session_id });
+      } catch {
+        // Already idle
+      }
+      const releaseLocks = () => {
+        db.releaseLocksForMember(target.id);
+      };
+      const cleanupWorkspace = () => {
+        cleanupMemberWorkspace({
+          mode: target.workspace_mode,
+          dir: target.workspace_dir,
+          branch: target.workspace_branch,
+          repoRoot: deps.canonicalWorkspaceRoot,
+        });
+      };
+      const quiesced = await deps.waitForQuiesce(target.session_id, 400);
+      if (quiesced) {
+        releaseLocks();
+        cleanupWorkspace();
+      } else {
+        const entry: PendingKillCleanupEntry = {
+          memberId: target.id,
+          sessionId: target.session_id,
+          releaseLocks,
+          cleanupWorkspace,
+        };
+        // Safety net: if the session never quiesces (e.g. the runtime never
+        // emits tool.success/failed) release the locks after the shared kill
+        // grace period. The workspace is intentionally left in place: a tool
+        // may still be running in it.
+        entry.timer = setTimeout(() => {
+          if (deps.pendingKillCleanup.get(target.id) !== entry) return;
+          deps.pendingKillCleanup.delete(target.id);
+          try {
+            releaseLocks();
+          } catch {
+            // Best-effort deferred cleanup
+          }
+        }, KILL_LOCK_GRACE_MS);
+        entry.timer.unref?.();
+        deps.pendingKillCleanup.set(target.id, entry);
+      }
+      deps.emitColonyChanged({ colonyId: colony.id, reason: "member_killed", handle: target.name, summary: reason });
+      return { ok: true };
+    },
+    getRoleConfig: async (args?: Record<string, unknown>) => {
+      if (deps.isDbClosed()) {
+        return {
+          colonyId: null,
+          colonyTitle: null,
+          colonyStatus: "idle",
+          autoSpawnVerifier: deps.getAutoSpawnVerifier(),
+          roleModels: {
+            coordinator: deps.roleModels.coordinator ?? "",
+            worker: deps.roleModels.worker ?? "",
+            verifier: deps.roleModels.verifier ?? "",
+            monitor: deps.roleModels.monitor ?? "",
+            narrator: deps.roleModels.narrator ?? "",
+          },
+          models: [],
+        };
+      }
+      const colonyIdArg = typeof args?.colonyId === "string" ? args.colonyId : undefined;
+      const sessionIdArg = typeof args?.sessionId === "string" ? args.sessionId : undefined;
+      let colony = colonyIdArg ? db.getColony(colonyIdArg) : undefined;
+      if (!colony && sessionIdArg) {
+        const member = db.getActiveMemberBySession(sessionIdArg) ?? db.getLatestMemberBySession(sessionIdArg);
+        if (member) {
+          const candidate = db.getColony(member.colony_id);
+          if (candidate && (candidate.status === "running" || !deps.isSessionColonyExited?.(sessionIdArg, candidate.id))) {
+            colony = candidate;
+          }
+        }
+      }
+      if (!colony && !sessionIdArg && !colonyIdArg) {
+        colony = db.getActiveColonies()[0];
+      }
+      if (!colony && !sessionIdArg && !colonyIdArg) {
+        const latestSummary = db.listColonies(1)[0];
+        if (latestSummary) colony = db.getColony(latestSummary.id);
+      }
+
+      const catalog = await listAvailableModels(ctx, { all: false });
+      const defaultSpec = catalog.defaultModel
+        ? `${catalog.defaultModel.providerID}/${catalog.defaultModel.modelID}`
+        : catalog.models[0]
+          ? `${catalog.models[0].providerID}/${catalog.models[0].id}`
+          : "";
+      const liveMembers = colony ? db.listMembers(colony.id, false) : [];
+      const pickRoleModel = (role: "coordinator" | "worker" | "verifier" | "monitor" | "narrator") => {
+        const member = liveMembers.find((m) => m.role === role);
+        if (member?.model_provider && member?.model_id) {
+          return formatModelSpec({
+            providerID: member.model_provider,
+            id: member.model_id,
+            ...(member.model_variant ? { variant: member.model_variant } : {}),
+          });
+        }
+        return deps.roleModels[role] ?? defaultSpec;
+      };
+
+      return {
+        colonyId: colony?.id ?? null,
+        colonyTitle: colony?.title ?? null,
+        colonyStatus: colony?.status ?? "idle",
+        autoSpawnVerifier: deps.getAutoSpawnVerifier(),
+        roleModels: {
+          coordinator: pickRoleModel("coordinator"),
+          worker: pickRoleModel("worker"),
+          verifier: pickRoleModel("verifier"),
+          monitor: pickRoleModel("monitor"),
+          narrator: pickRoleModel("narrator"),
+        },
+        models: catalog.models.map((m) => ({
+          providerID: m.providerID,
+          id: m.id,
+          variants: m.variants,
+        })),
+      };
+    },
+    setRoleModel: async (args?: Record<string, unknown>) => {
+      const roleArg = typeof args?.role === "string" ? args.role.trim().toLowerCase() : "";
+      const modelArg = typeof args?.model === "string" ? args.model.trim() : "";
+      const colonyIdArg = typeof args?.colonyId === "string" ? args.colonyId : undefined;
+      const sessionIdArg = typeof args?.sessionId === "string" ? args.sessionId : undefined;
+
+      if (deps.isDbClosed()) {
+        return {
+          ok: false,
+          role: roleArg,
+          model: modelArg,
+          switchedMembers: [],
+          rerunMembers: [],
+          error: "Colony database is closed.",
+        };
+      }
+
+      if (!["coordinator", "worker", "verifier", "monitor", "narrator"].includes(roleArg)) {
+        return {
+          ok: false,
+          role: roleArg,
+          model: modelArg,
+          switchedMembers: [],
+          rerunMembers: [],
+          error: `Unsupported role "${roleArg}".`,
+        };
+      }
+
+      let resolved: ModelSelection | undefined;
+      try {
+        resolved = await resolveAndValidateModel(ctx, modelArg, undefined, undefined);
+      } catch (err) {
+        return {
+          ok: false,
+          role: roleArg,
+          model: modelArg,
+          switchedMembers: [],
+          rerunMembers: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+      if (!resolved) {
+        return {
+          ok: false,
+          role: roleArg,
+          model: modelArg,
+          switchedMembers: [],
+          rerunMembers: [],
+          error: "Model must be specified.",
+        };
+      }
+
+      const spec = formatModelSpec(resolved);
+      deps.roleModels[roleArg as MemberRole] = spec;
+      deps.persistRoleModels();
+
+      let colony = colonyIdArg ? db.getColony(colonyIdArg) : undefined;
+      if (!colony && sessionIdArg) {
+        const member = db.getActiveMemberBySession(sessionIdArg);
+        if (member) colony = db.getColony(member.colony_id);
+      }
+      if (!colony && !sessionIdArg && !colonyIdArg) {
+        colony = db.getActiveColonies()[0];
+      }
+
+      const switchedMembers: string[] = [];
+      const rerunMembers: string[] = [];
+      const switchErrors: string[] = [];
+      if (colony) {
+        const liveRoleMembers = db
+          .listMembers(colony.id, false)
+          .filter((m) => m.role === roleArg);
+        for (const m of liveRoleMembers) {
+          const memberSpec =
+            m.model_provider && m.model_id
+              ? formatModelSpec({
+                  providerID: m.model_provider,
+                  id: m.model_id,
+                  ...(m.model_variant ? { variant: m.model_variant } : {}),
+                })
+              : "";
+          if (memberSpec === spec && m.paused_quota !== 1) {
+            continue;
+          }
+          try {
+            const res = await deps.switchMemberModelInPlace(colony.id, m.name, spec, undefined, {
+              interruptAndRerunIfWorking: true,
+            });
+            switchedMembers.push(m.name);
+            if (res.rerun) {
+              rerunMembers.push(m.name);
+            }
+          } catch (err) {
+            switchErrors.push(`@${m.name}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      }
+
+      if (roleArg === "coordinator" && switchedMembers.length === 0 && sessionIdArg) {
+        await ctx.session
+          .switchModel({
+            sessionID: sessionIdArg,
+            model: {
+              providerID: resolved.providerID,
+              id: resolved.id,
+              ...(resolved.variant ? { variant: resolved.variant } : {}),
+            },
+          })
+          .catch(() => {});
+      }
+
+      deps.emitColonyChanged({
+        colonyId: colony?.id ?? "",
+        reason: "role_model_changed",
+        handle: roleArg,
+        summary: spec,
+      });
+
+      if (switchErrors.length > 0) {
+        return {
+          ok: false,
+          role: roleArg,
+          model: spec,
+          switchedMembers,
+          rerunMembers,
+          error: switchErrors.join("; "),
+        };
+      }
+
+      return {
+        ok: true,
+        role: roleArg,
+        model: spec,
+        switchedMembers,
+        rerunMembers,
+      };
+    },
+    setAutoSpawnVerifier: async (args?: Record<string, unknown>) => {
+      if (typeof args?.enabled !== "boolean") {
+        throw new Error("enabled must be a boolean");
+      }
+      deps.setAutoSpawnVerifier(args.enabled);
+      deps.emitColonyChanged({
+        colonyId: "",
+        reason: "settings_changed",
+        handle: "autoSpawnVerifier",
+        summary: String(args.enabled),
+      });
+      return {
+        ok: true,
+        autoSpawnVerifier: deps.getAutoSpawnVerifier(),
+      };
+    },
+    previewUninstall: async () => {
+      const boardUrl = deps.getBoardUrl();
+      const nonce = randomBytes(18).toString("hex");
+      uninstallConfirmation = { nonce, expiresAt: Date.now() + UNINSTALL_CONFIRMATION_TTL_MS };
+      return {
+        ...buildUninstallPlan({
+          workspaceRoot: deps.canonicalWorkspaceRoot,
+          boardUrl: boardUrl || undefined,
+        }),
+        confirmationNonce: nonce,
+      };
+    },
+    executeUninstall: async (args?: Record<string, unknown>) => {
+      const nonce = typeof args?.confirmationNonce === "string" ? args.confirmationNonce.trim() : "";
+      if (!nonce || !uninstallConfirmation || uninstallConfirmation.nonce !== nonce) {
+        return uninstallRejected("A valid confirmationNonce from previewUninstall is required.");
+      }
+      if (Date.now() >= uninstallConfirmation.expiresAt) {
+        uninstallConfirmation = undefined;
+        return uninstallRejected("The uninstall confirmation has expired. Preview the uninstall again.");
+      }
+      // Single-use: consume before any destructive work.
+      uninstallConfirmation = undefined;
+
+      const categories = (
+        args?.categories && typeof args.categories === "object" && !Array.isArray(args.categories)
+          ? args.categories
+          : {}
+      ) as Partial<UninstallSelection>;
+      const prevBoardUrl = deps.getBoardUrl() || undefined;
+      const plan = buildUninstallPlan({
+        workspaceRoot: deps.canonicalWorkspaceRoot,
+        boardUrl: prevBoardUrl,
+      });
+      return await executeUninstallPlan(plan, categories, {
+        env: {
+          workspaceRoot: deps.canonicalWorkspaceRoot,
+          boardUrl: prevBoardUrl,
+        },
+        beforeRuntimeDataDelete: deps.beforeUninstallRuntimeDataDelete,
+      });
+    },
+  };
+}

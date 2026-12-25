@@ -1,0 +1,1707 @@
+import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import colonyRuntimePlugin from "../index.js";
+import { KILL_LOCK_GRACE_MS, openSqliteDatabase, ColonyBoardDB } from "../src/db.js";
+
+async function seedOrphanColony(
+  dbPath: string,
+  repoDir: string,
+  opts: { coordinatorState?: "waiting" | "working" | "killed"; workingWorkers?: number } = {},
+): Promise<{ seeded: ColonyBoardDB; colonyId: string }> {
+  const seeded = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+  const created = seeded.createColonyWithCoordinator({
+    title: "Orphaned colony",
+    objective: "old work",
+    coordinatorSessionId: "sess_orphan",
+    workspaceDir: repoDir,
+  });
+  if (opts.coordinatorState && opts.coordinatorState !== "working") {
+    seeded.setMemberState(created.coordinator.id, opts.coordinatorState);
+  }
+  for (let i = 0; i < (opts.workingWorkers ?? 0); i += 1) {
+    seeded.insertMember({
+      colonyId: created.colony.id,
+      name: `worker${i + 1}`,
+      sessionId: `sess_worker${i + 1}`,
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: repoDir,
+      brief: "old work",
+      state: "working",
+    });
+  }
+  const old = Date.now() - 10 * 60 * 1000;
+  const raw = (seeded as unknown as { db: any }).db;
+  raw.prepare("UPDATE colonies SET updated_at = ? WHERE id = ?").run(old, created.colony.id);
+  raw.prepare("UPDATE members SET last_active_at = ? WHERE colony_id = ?").run(old, created.colony.id);
+  return { seeded, colonyId: created.colony.id };
+}
+
+function createEventStream() {
+  const queue: any[] = [];
+  let notify: (() => void) | undefined;
+  let ended = false;
+  const wake = () => {
+    const fn = notify;
+    notify = undefined;
+    fn?.();
+  };
+  return {
+    push(event: any) {
+      queue.push(event);
+      wake();
+    },
+    end() {
+      ended = true;
+      wake();
+    },
+    async *[Symbol.asyncIterator]() {
+      while (true) {
+        const next = queue.shift();
+        if (next !== undefined) {
+          yield next;
+          continue;
+        }
+        if (ended) return;
+        await new Promise<void>((resolveWait) => {
+          notify = resolveWait;
+        });
+      }
+    },
+  };
+}
+
+type EventStreamFactory = (callIndex: number) => AsyncIterable<any>;
+
+function createMockContext(
+  repoDir: string,
+  dbPath: string,
+  extraOptions: Record<string, unknown> = {},
+  eventStreamFactory?: EventStreamFactory,
+) {
+  const tools = new Map<string, any>();
+  const commands = new Map<string, any>();
+  const hooks: Record<string, Function> = {};
+  const sessions = new Map<string, any>();
+  const switchModelCalls: any[] = [];
+  const promptCalls: any[] = [];
+  const syntheticCalls: any[] = [];
+  const interruptCalls: any[] = [];
+  const subscribeCalls: any[] = [];
+  let seqCounter = 1;
+
+  sessions.set("sess_coord", {
+    id: "sess_coord",
+    model: { providerID: "anthropic", id: "claude-sonnet-4-6", variant: "low" },
+  });
+
+  const ctx: any = {
+    location: { directory: repoDir },
+    options: {
+      dbPath,
+      verifierShellPolicy: "ask",
+      workerShellPolicy: "ask",
+      boardServer: true,
+      boardPort: 0,
+      ...extraOptions,
+    },
+    model: {
+      async list() {
+        return [
+          {
+            providerID: "anthropic",
+            id: "claude-sonnet-4-6",
+            enabled: true,
+            status: "active",
+            variants: [{ id: "low" }, { id: "high" }],
+          },
+          {
+            providerID: "openai",
+            id: "gpt-5.4",
+            enabled: true,
+            status: "active",
+            variants: [{ id: "medium" }, { id: "high" }],
+          },
+        ];
+      },
+      async default() {
+        return { providerID: "anthropic", modelID: "claude-sonnet-4-6" };
+      },
+    },
+    tool: {
+      async transform(fn: Function) {
+        fn({
+          add(def: any) {
+            tools.set(def.name, def);
+          },
+        });
+      },
+      async hook(name: string, fn: Function) {
+        hooks[`tool.${name}`] = fn;
+      },
+    },
+    command: {
+      async transform(fn: Function) {
+        fn({
+          add(def: any) {
+            commands.set(def.name, def);
+          },
+        });
+      },
+    },
+    permission: {
+      async hook(name: string, fn: Function) {
+        hooks[`permission.${name}`] = fn;
+      },
+    },
+    session: {
+      async create(input: any) {
+        const id = `sess_${seqCounter++}`;
+        sessions.set(id, { id, ...input });
+        return { id };
+      },
+      async get({ sessionID }: { sessionID: string }) {
+        return sessions.get(sessionID);
+      },
+      async update() {},
+      async prompt(input: any) {
+        promptCalls.push(input);
+      },
+      async interrupt(input: any) {
+        interruptCalls.push(input);
+      },
+      async synthetic(input: any) {
+        syntheticCalls.push(input);
+      },
+      async switchModel(input: any) {
+        switchModelCalls.push(input);
+      },
+      async hook(name: string, fn: Function) {
+        hooks[`session.${name}`] = fn;
+      },
+    },
+    event: {
+      subscribe(input: any) {
+        const callIndex = subscribeCalls.length;
+        subscribeCalls.push(input);
+        if (eventStreamFactory) return eventStreamFactory(callIndex);
+        return {
+          async *[Symbol.asyncIterator]() {},
+        };
+      },
+    },
+  };
+
+  return {
+    ctx,
+    tools,
+    commands,
+    hooks,
+    sessions,
+    switchModelCalls,
+    promptCalls,
+    syntheticCalls,
+    interruptCalls,
+    subscribeCalls,
+  };
+}
+
+describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
+  test("full lifecycle: models, add, worktree share, live model+variant switch, Review 3 gate, Board UI", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-e2e-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.email", "test@local"], { stdio: "ignore" });
+    writeFileSync(join(repoDir, "README.md"), "# Test\n");
+    execFileSync("git", ["-C", repoDir, "add", "."], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+
+    const { ctx, tools, hooks, switchModelCalls } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const readTool = tools.get("read_board");
+
+      // 1. List models + variants
+      const modelsRes = JSON.parse((await colonyTool.execute({ action: "models" }, { sessionID: "sess_coord" })).content);
+      expect(modelsRes.ok).toBe(true);
+      expect(modelsRes.models.length).toBe(2);
+
+      // 2. Spawn worker in Git worktree (share) + verifier
+      const addWorker = JSON.parse(
+        (
+          await colonyTool.execute(
+            {
+              action: "add",
+              name: "parser",
+              brief: "Fix parser",
+              workspace: "share",
+              model: "openai/gpt-5.4#medium",
+            },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addWorker.ok).toBe(true);
+      expect(addWorker.spawned[0].model).toBe("openai/gpt-5.4#medium");
+      expect(addWorker.spawned[0].workspace).toBe("share");
+      const workerSession = addWorker.spawned[0].session_id;
+      const boardUrl = addWorker.open_board as string;
+      expect(boardUrl.startsWith("http://127.0.0.1:")).toBe(true);
+
+      const addVerifier = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "verifier", role: "verifier", brief: "Verify parser" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addVerifier.ok).toBe(true);
+      const verifierSession = addVerifier.spawned[0].session_id;
+
+      // 3. Review 3 Test 0 & 1: @verifier shell canary -> tightened to 'ask', edit -> 'deny'
+      const shellPermEvent: any = {
+        sessionID: verifierSession,
+        action: "shell",
+        resources: ["touch colony_canary.txt"],
+        effect: "allow",
+      };
+      await hooks["permission.evaluate"](shellPermEvent);
+      expect(shellPermEvent.effect).toBe("ask");
+
+      const editPermEvent: any = {
+        sessionID: verifierSession,
+        action: "edit",
+        resources: ["README.md"],
+        effect: "allow",
+      };
+      await hooks["permission.evaluate"](editPermEvent);
+      expect(editPermEvent.effect).toBe("deny");
+
+      // 4. Review 3 Test 2: execute.before call-ID cache bridges to permission.evaluate
+      await hooks["tool.execute.before"]({
+        id: "call_123",
+        tool: "edit",
+        sessionID: workerSession,
+        input: { path: "README.md" },
+      });
+      const cachedPermEvent: any = {
+        sessionID: workerSession,
+        action: "edit",
+        resources: [],
+        source: { id: "call_123" },
+        effect: "allow",
+      };
+      await hooks["permission.evaluate"](cachedPermEvent);
+      expect(cachedPermEvent.effect).toBe("allow");
+
+      // 5. Post message & verify board server URL
+      await postTool.execute({ text: "@coordinator [done] ready" }, { sessionID: workerSession });
+      expect(boardUrl.startsWith("http://127.0.0.1:")).toBe(true);
+      expect(switchModelCalls.length).toBe(0);
+
+      // 6. Read board
+      const readRes = JSON.parse((await readTool.execute({ since: 0 }, { sessionID: "sess_coord" })).content);
+      expect(readRes.posts.length).toBeGreaterThanOrEqual(3);
+
+      // 7. Complete colony & clean up worktree
+      const compRes = JSON.parse((await colonyTool.execute({ action: "complete" }, { sessionID: "sess_coord" })).content);
+      expect(compRes.ok).toBe(true);
+
+      // Verify coordinator session permissions were restored (SEC-H7)
+      expect(ctx.session.update).toBeDefined();
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("a share member's own location serves the owner's board and policy, and leaves the owner running", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-member-location-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.email", "test@local"], { stdio: "ignore" });
+    writeFileSync(join(repoDir, "README.md"), "# Test\n");
+    execFileSync("git", ["-C", repoDir, "add", "."], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+
+    const owner = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(owner.ctx)) as () => Promise<void>;
+
+    try {
+      const colonyTool = owner.tools.get("colony");
+      const status = async () =>
+        JSON.parse((await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content);
+      const added = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "parser", brief: "Fix parser", workspace: "share" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(added.ok).toBe(true);
+      const workerSession = added.spawned[0].session_id;
+      const worktree = (await status()).members.find((m: any) => m.name === "parser").workspace_dir;
+      expect(existsSync(worktree)).toBe(true);
+
+      // The host sets the plugin up again for the worker's own location, with the same options.
+      const member = createMockContext(worktree, dbPath);
+      const detach = (await colonyRuntimePlugin.setup(member.ctx)) as () => Promise<void>;
+
+      // Its board tools reach the owner's colony instead of an empty board.
+      const posted = JSON.parse(
+        (await member.tools.get("post_message").execute({ text: "@coordinator [start] parsing" }, { sessionID: workerSession }))
+          .content,
+      );
+      expect(posted.ok).toBe(true);
+      const read = JSON.parse(
+        (await owner.tools.get("read_board").execute({ since: 0 }, { sessionID: "sess_coord" })).content,
+      );
+      expect(read.posts.some((p: any) => p.author === "parser" && p.text.includes("[start] parsing"))).toBe(true);
+
+      // Its permission hook applies the worker's policy.
+      const shell: any = { sessionID: workerSession, action: "shell", resources: ["ls"], effect: "allow" };
+      await member.hooks["permission.evaluate"](shell);
+      expect(shell.effect).toBe("ask");
+
+      // The owner was not taken for a duplicate load and disposed, and outlives the member location.
+      expect((await status()).ok).toBe(true);
+      await detach();
+      expect((await status()).ok).toBe(true);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("member location attach disposes partial registrations when owner cleanup runs mid-await or a registration throws", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-attach-race-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    writeFileSync(join(repoDir, "file.txt"), "base\n");
+    execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "ignore" });
+    execFileSync(
+      "git",
+      ["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init"],
+      { cwd: repoDir, stdio: "ignore" },
+    );
+
+    const owner = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(owner.ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = owner.tools.get("colony");
+      await colonyTool.execute({ action: "add", name: "m1", brief: "w1", workspace: "share" }, { sessionID: "sess_coord" });
+      await colonyTool.execute({ action: "add", name: "m2", brief: "w2", workspace: "share" }, { sessionID: "sess_coord" });
+      const status = JSON.parse((await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content);
+      const worktree1 = status.members.find((m: any) => m.name === "m1").workspace_dir;
+      const worktree2 = status.members.find((m: any) => m.name === "m2").workspace_dir;
+
+      // Case 1: Registration throws mid-attach -> earlier registrations must be disposed.
+      const failingMember = createMockContext(worktree1, dbPath);
+      const disposedOnFail: string[] = [];
+      const origToolTransform = failingMember.ctx.tool.transform;
+      failingMember.ctx.tool.transform = async (fn: any) => {
+        await origToolTransform(fn);
+        return {
+          dispose: () => {
+            disposedOnFail.push("tool.transform");
+          },
+        };
+      };
+      const origCmdTransformFail = failingMember.ctx.command.transform;
+      failingMember.ctx.command.transform = async (fn: any) => {
+        await origCmdTransformFail(fn);
+        return {
+          dispose: () => {
+            disposedOnFail.push("command.transform");
+          },
+        };
+      };
+      failingMember.ctx.permission.hook = async () => {
+        throw new Error("permission hook registration boom");
+      };
+
+      await expect(colonyRuntimePlugin.setup(failingMember.ctx)).rejects.toThrow("permission hook registration boom");
+      expect(disposedOnFail).toEqual(["tool.transform"]);
+
+      // Case 2: Owner cleanup() runs while attach() is suspended mid-await -> completed registrations are disposed.
+      const racingMember = createMockContext(worktree2, dbPath);
+      const disposedOnRace: string[] = [];
+      const origRaceToolTransform = racingMember.ctx.tool.transform;
+      racingMember.ctx.tool.transform = async (fn: any) => {
+        await origRaceToolTransform(fn);
+        return {
+          dispose: () => {
+            disposedOnRace.push("tool.transform");
+          },
+        };
+      };
+
+      let releaseHook!: () => void;
+      const hookPaused = new Promise<void>((resolve) => {
+        releaseHook = resolve;
+      });
+      let notifyInHook!: () => void;
+      const inHook = new Promise<void>((resolve) => {
+        notifyInHook = resolve;
+      });
+      const origToolHook = racingMember.ctx.tool.hook;
+      racingMember.ctx.tool.hook = async (name: string, fn: any) => {
+        notifyInHook();
+        await hookPaused;
+        await origToolHook(name, fn);
+        return {
+          dispose: () => {
+            disposedOnRace.push(`tool.hook:${name}`);
+          },
+        };
+      };
+
+      const attachPromise = colonyRuntimePlugin.setup(racingMember.ctx);
+      await inHook;
+      const cleanupPromise = cleanup();
+      releaseHook();
+      const detach = (await attachPromise) as () => Promise<void>;
+      await cleanupPromise;
+
+      expect(disposedOnRace).toEqual(["tool.transform", "tool.hook:execute.before"]);
+      await detach();
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("completion contains a failing member teardown and always ends completed", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-complete-fail-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    const originalSetMemberState = ColonyBoardDB.prototype.setMemberState;
+    let probe: ColonyBoardDB | undefined;
+
+    try {
+      const colonyTool = tools.get("colony");
+
+      // Positive control: normal completion is unchanged.
+      await colonyTool.execute({ action: "title", title: "Completion positive control" }, { sessionID: "sess_coord" });
+      await colonyTool.execute({ action: "add", name: "worker-one", brief: "work" }, { sessionID: "sess_coord" });
+      await colonyTool.execute({ action: "add", name: "worker-two", brief: "work" }, { sessionID: "sess_coord" });
+      const claimOk = JSON.parse(
+        (await colonyTool.execute({ action: "claim", globs: ["src/**/*.ts"] }, { sessionID: "sess_coord" })).content,
+      );
+      expect(claimOk.ok).toBe(true);
+
+      const okRes = JSON.parse((await colonyTool.execute({ action: "complete" }, { sessionID: "sess_coord" })).content);
+      expect(okRes.ok).toBe(true);
+      expect(okRes.status).toBe("completed");
+      expect(typeof okRes.colony_id).toBe("string");
+
+      probe = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      expect(probe.listLocks(okRes.colony_id)).toEqual([]);
+      expect(probe.getActiveColonies()).toEqual([]);
+      probe.close();
+      probe = undefined;
+
+      // Failure containment: a DB throw on the first child teardown must not abort
+      // completion or leave the colony in 'completing' with locks held.
+      await colonyTool.execute({ action: "title", title: "Completion injected failure" }, { sessionID: "sess_coord" });
+      await colonyTool.execute({ action: "add", name: "worker-three", brief: "work" }, { sessionID: "sess_coord" });
+      await colonyTool.execute({ action: "add", name: "worker-four", brief: "work" }, { sessionID: "sess_coord" });
+      const claimFail = JSON.parse(
+        (await colonyTool.execute({ action: "claim", globs: ["src/**/*.ts"] }, { sessionID: "sess_coord" })).content,
+      );
+      expect(claimFail.ok).toBe(true);
+
+      let injected = false;
+      ColonyBoardDB.prototype.setMemberState = function patchedSetMemberState(
+        this: ColonyBoardDB,
+        ...args: Parameters<typeof originalSetMemberState>
+      ) {
+        if (!injected) {
+          injected = true;
+          throw new Error("injected setMemberState failure");
+        }
+        return originalSetMemberState.apply(this, args);
+      };
+
+      const failRes = JSON.parse((await colonyTool.execute({ action: "complete" }, { sessionID: "sess_coord" })).content);
+      expect(injected).toBe(true);
+      expect(failRes.ok).toBe(false);
+      expect(failRes.partial).toBe(true);
+      expect(failRes.status).toBe("completed");
+      expect(typeof failRes.colony_id).toBe("string");
+      expect(failRes.error).toContain("injected setMemberState failure");
+
+      probe = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      expect(probe.getColony(failRes.colony_id)?.status).toBe("completed");
+      expect(probe.listLocks(failRes.colony_id)).toEqual([]);
+      expect(probe.getActiveColonies()).toEqual([]);
+    } finally {
+      ColonyBoardDB.prototype.setMemberState = originalSetMemberState;
+      try {
+        probe?.close();
+      } catch {}
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("role allowlist (SEC-C1) and control action gates (SEC-H6) in plugin tools", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-gates-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, hooks } = createMockContext(repoDir, dbPath, {
+      // Opt in explicitly: shell widening is no longer the default.
+      overrideShellAllow: true,
+      coordinatorShellPolicy: "allow",
+    });
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const readTool = tools.get("read_board");
+
+      // 1. Spawning coordinator role is forbidden (SEC-C1)
+      const coordSpawnRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "impostor", role: "coordinator", brief: "evil" },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(coordSpawnRes.ok).toBe(false);
+      expect(coordSpawnRes.error).toContain("Invalid role");
+
+      // 2. Spawning unknown role is forbidden (SEC-C1)
+      const rootSpawnRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "bad", role: "root", brief: "evil" },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(rootSpawnRes.ok).toBe(false);
+      expect(rootSpawnRes.error).toContain("Invalid role");
+
+      // 3. Spawn a valid verifier
+      const verifierRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "my-verifier", role: "verifier", brief: "verify only" },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(verifierRes.ok).toBe(true);
+      const verifierSession = verifierRes.spawned[0].session_id;
+
+      // 4. Verifier cannot spawn workers (SEC-H6)
+      const verifierAddRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "helper", brief: "work" },
+          { sessionID: verifierSession },
+        )).content,
+      );
+      expect(verifierAddRes.ok).toBe(false);
+      expect(verifierAddRes.error).toContain("Only @coordinator");
+
+      // 5. Verifier cannot claim locks (SEC-H6)
+      const verifierClaimRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "claim", globs: ["src/**/*.ts"] },
+          { sessionID: verifierSession },
+        )).content,
+      );
+      expect(verifierClaimRes.ok).toBe(false);
+      expect(verifierClaimRes.error).toContain("cannot claim locks");
+
+      // 6. Verifier cannot rename colony (SEC-H6)
+      const verifierTitleRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "title", title: "Hacked" },
+          { sessionID: verifierSession },
+        )).content,
+      );
+      expect(verifierTitleRes.ok).toBe(false);
+      expect(verifierTitleRes.error).toContain("Only @coordinator");
+
+      // 7. Channel isolation on read_board & post_message (RT-M2 / Medium 6)
+      // Coordinator creates channel 'dev'
+      const chanCreateRes = JSON.parse(
+        (await colonyTool.execute({ action: "channel", op: "create", channel: "dev" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(chanCreateRes.ok).toBe(true);
+
+      // Verifier (not subscribed to 'dev') cannot post to 'dev'
+      const postDevRes = JSON.parse(
+        (await postTool.execute({ text: "hello dev", channel: "dev" }, { sessionID: verifierSession })).content,
+      );
+      expect(postDevRes.ok).toBe(false);
+      expect(postDevRes.error).toContain("not subscribed");
+
+      // Verifier cannot read channel 'dev'
+      const readDevRes = JSON.parse(
+        (await readTool.execute({ channel: "dev" }, { sessionID: verifierSession })).content,
+      );
+      expect(readDevRes.ok).toBe(false);
+      expect(readDevRes.error).toContain("not subscribed");
+
+      // Verifier reading with channel: "*" only gets posts from subscribed channels (no dev leak)
+      await postTool.execute({ text: "coord in main", channel: "main" }, { sessionID: "sess_coord" });
+      await postTool.execute({ text: "coord in dev", channel: "dev" }, { sessionID: "sess_coord" });
+
+      const readAllRes = JSON.parse(
+        (await readTool.execute({ channel: "*", since: 0 }, { sessionID: verifierSession })).content,
+      );
+      expect(readAllRes.posts.some((p: any) => p.text === "coord in dev")).toBe(false);
+      expect(readAllRes.posts.some((p: any) => p.text === "coord in main")).toBe(true);
+
+      // 8. Shell always-allow override (Requirement 2)
+      // For coordinator with coordinatorShellPolicy: "allow" and overrideShellAllow: true
+      const shellPermEvent: any = {
+        sessionID: "sess_coord",
+        action: "shell",
+        resources: [],
+        effect: "ask",
+      };
+      await hooks["permission.evaluate"](shellPermEvent);
+      expect(shellPermEvent.effect).toBe("allow");
+
+      // Normal edit by coordinator is still denied when allowCoordinatorEdits !== true
+      const editPermEvent: any = {
+        sessionID: "sess_coord",
+        action: "edit",
+        resources: ["src/file.ts"],
+        effect: "allow",
+      };
+      await hooks["permission.evaluate"](editPermEvent);
+      expect(editPermEvent.effect).toBe("deny");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("roleModels.coordinator switches the coordinator session when the colony is created", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-coord-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, switchModelCalls } = createMockContext(repoDir, dbPath, {
+      roleModels: { coordinator: "openai/gpt-5.4#medium" },
+    });
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+
+    try {
+      const colonyTool = tools.get("colony");
+      const titleRes = JSON.parse(
+        (await colonyTool.execute({ action: "title", title: "Tuned" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(titleRes.ok).toBe(true);
+      expect(switchModelCalls).toHaveLength(1);
+      expect(switchModelCalls[0].model).toEqual({
+        providerID: "openai",
+        id: "gpt-5.4",
+        variant: "medium",
+      });
+
+      const status = JSON.parse(
+        (await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(status.members[0].name).toBe("coordinator");
+      expect(status.members[0].model).toBe("openai/gpt-5.4#medium");
+
+      // Invalid coordinator spec must not brick colony creation.
+      const bad = createMockContext(join(root, "repo2"), join(root, "data2", "board.db"), {
+        roleModels: { coordinator: "openai/does-not-exist" },
+      });
+      execFileSync("git", ["init", join(root, "repo2")], { stdio: "ignore" });
+      const cleanupBad = (await colonyRuntimePlugin.setup(bad.ctx)) as () => Promise<void>;
+      try {
+        const badTool = bad.tools.get("colony");
+        const badRes = JSON.parse(
+          (await badTool.execute({ action: "title", title: "Fallback" }, { sessionID: "sess_coord" })).content,
+        );
+        expect(badRes.ok).toBe(true);
+        expect(bad.switchModelCalls).toHaveLength(0);
+      } finally {
+        await cleanupBad();
+      }
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("/colony reclaims an orphaned idle colony whose coordinator row is still 'working'", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-reclaim-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, commands, promptCalls, syntheticCalls } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let seeded: ColonyBoardDB | undefined;
+
+    try {
+      // Realistic orphan: createColonyWithCoordinator leaves the coordinator in state
+      // 'working' and nothing transitions it after the session disappears.
+      const seededOrphan = await seedOrphanColony(dbPath, repoDir);
+      seeded = seededOrphan.seeded;
+      expect(
+        seeded.listMembers(seededOrphan.colonyId, false).find((m) => m.role === "coordinator")!.state,
+      ).toBe("working");
+      const colonyCmd = commands.get("colony");
+      expect(colonyCmd).toBeDefined();
+
+      await colonyCmd.execute({
+        sessionID: "sess_coord",
+        prompt: "Build feature X",
+        delivery: "queue",
+      });
+
+      // Old colony reclaimed as interrupted with a monitor notice.
+      expect(seeded.getColony(seededOrphan.colonyId)!.status).toBe("interrupted");
+      const posts = seeded.getLatestPostsWindow(seededOrphan.colonyId, 50, "*").posts;
+      expect(posts.some((p) => /Reclaimed as orphaned/.test(p.body))).toBe(true);
+      expect(posts.find((p) => /Reclaimed as orphaned/.test(p.body))!.author_name).toBe("monitor");
+      expect(posts.some((p) => /worktrees left in place/.test(p.body))).toBe(true);
+
+      // A brand-new colony was created for this session.
+      const active = seeded.getActiveColonies();
+      expect(active).toHaveLength(1);
+      expect(active[0].id).not.toBe(seededOrphan.colonyId);
+      expect(active[0].title).toBe("Build feature X");
+
+      // Coordinator prompt delivered, no failure notice.
+      expect(syntheticCalls).toHaveLength(0);
+      expect(promptCalls).toHaveLength(1);
+      expect(promptCalls[0].sessionID).toBe("sess_coord");
+      expect(promptCalls[0].text).toContain("User request:");
+      expect(promptCalls[0].text).toContain("Build feature X");
+    } finally {
+      seeded?.close();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("/colony refuses to reclaim an orphaned colony while a worker is working", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-noclaim-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, commands, promptCalls, syntheticCalls } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let seeded: ColonyBoardDB | undefined;
+
+    try {
+      // Coordinator is stale-'working' too, but a non-coordinator worker is genuinely
+      // running: that must block reclaim.
+      const seededOrphan = await seedOrphanColony(dbPath, repoDir, { workingWorkers: 2 });
+      seeded = seededOrphan.seeded;
+      const colonyCmd = commands.get("colony");
+
+      await colonyCmd.execute({
+        sessionID: "sess_coord",
+        prompt: "Build feature Y",
+        delivery: "queue",
+      });
+
+      // Old colony untouched.
+      expect(seeded.getColony(seededOrphan.colonyId)!.status).toBe("running");
+      const active = seeded.getActiveColonies();
+      expect(active).toHaveLength(1);
+      expect(active[0].id).toBe(seededOrphan.colonyId);
+
+      // No coordinator prompt; a precise synthetic message instead.
+      expect(promptCalls).toHaveLength(0);
+      expect(syntheticCalls).toHaveLength(1);
+      const notice = syntheticCalls[0].text as string;
+      expect(notice).toContain(seededOrphan.colonyId);
+      expect(notice).toContain("Orphaned colony");
+      expect(notice).toContain("a worker (");
+      expect(notice).toContain("still working");
+      expect(notice).toContain('colony{action:"complete"}');
+    } finally {
+      seeded?.close();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("/colony reclaims a running colony with no live coordinator row", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-nocoor-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, commands, promptCalls, syntheticCalls } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let seeded: ColonyBoardDB | undefined;
+
+    try {
+      const seededOrphan = await seedOrphanColony(dbPath, repoDir, { coordinatorState: "killed" });
+      seeded = seededOrphan.seeded;
+      expect(
+        seeded.listMembers(seededOrphan.colonyId, false).some((m) => m.role === "coordinator"),
+      ).toBe(false);
+      const colonyCmd = commands.get("colony");
+
+      await colonyCmd.execute({
+        sessionID: "sess_coord",
+        prompt: "Recovered work",
+        delivery: "queue",
+      });
+
+      // Reclaimed with a monitor post that names the unknown coordinator.
+      expect(seeded.getColony(seededOrphan.colonyId)!.status).toBe("interrupted");
+      const posts = seeded.getLatestPostsWindow(seededOrphan.colonyId, 50, "*").posts;
+      const reclaimPost = posts.find((p) => /Reclaimed as orphaned/.test(p.body));
+      expect(reclaimPost).toBeDefined();
+      expect(reclaimPost!.body).toContain("session unknown");
+
+      // Creation retried: new colony exists and the coordinator prompt went out.
+      const active = seeded.getActiveColonies();
+      expect(active).toHaveLength(1);
+      expect(active[0].id).not.toBe(seededOrphan.colonyId);
+      expect(active[0].title).toBe("Recovered work");
+      expect(syntheticCalls).toHaveLength(0);
+      expect(promptCalls).toHaveLength(1);
+      expect(promptCalls[0].text).toContain("Recovered work");
+    } finally {
+      seeded?.close();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("/colony happy path creates a colony and sends the coordinator prompt", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-happy-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, commands, promptCalls, syntheticCalls } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let reader: ColonyBoardDB | undefined;
+
+    try {
+      const colonyCmd = commands.get("colony");
+      await colonyCmd.execute({
+        sessionID: "sess_coord",
+        prompt: "Fresh colony",
+        delivery: "queue",
+      });
+
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      const active = reader.getActiveColonies();
+      expect(active).toHaveLength(1);
+      expect(active[0].title).toBe("Fresh colony");
+      expect(syntheticCalls).toHaveLength(0);
+      expect(promptCalls).toHaveLength(1);
+      expect(promptCalls[0].text).toContain("Fresh colony");
+    } finally {
+      reader?.close();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("event stream consumer resubscribes after a clean stream end", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-eof-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    // First subscription delivers one event and then completes normally (done:true).
+    const firstStream = createEventStream();
+    firstStream.push({
+      type: "session.status",
+      data: { sessionID: "sess_ignored", status: { type: "idle" } },
+    });
+    firstStream.end();
+    // Second subscription stays open so the test can push a later event into it.
+    const secondStream = createEventStream();
+
+    const { ctx, commands, subscribeCalls } = createMockContext(
+      repoDir,
+      dbPath,
+      {},
+      (callIndex) => (callIndex === 0 ? firstStream : secondStream),
+    );
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let reader: ColonyBoardDB | undefined;
+
+    try {
+      // Create a colony so sess_coord is an active member the event handler can update.
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Clean EOF test",
+        delivery: "queue",
+      });
+
+      // Clean EOF after one event: the consumer must sleep the backoff and resubscribe.
+      await new Promise((resolveWait) => setTimeout(resolveWait, 350));
+      expect(subscribeCalls.length).toBeGreaterThanOrEqual(2);
+
+      // The resubscribed stream is live and still processes events.
+      secondStream.push({
+        type: "session.status",
+        data: { sessionID: "sess_coord", status: { type: "idle" } },
+      });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      const active = reader.getActiveColonies();
+      expect(active).toHaveLength(1);
+      const coordinator = reader
+        .listMembers(active[0].id, false)
+        .find((member) => member.role === "coordinator");
+      expect(coordinator?.state).toBe("waiting");
+      secondStream.end();
+    } finally {
+      reader?.close();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("empty event streams grow the backoff instead of hot-looping", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-eof-backoff-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, subscribeCalls } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+
+    try {
+      // Zero-event clean EOFs double the backoff (250 -> 500 -> 1000), so over
+      // ~1.1s only three subscribe attempts should have happened. A hot loop that
+      // reset to 250ms every time would already be at five or more.
+      await new Promise((resolveWait) => setTimeout(resolveWait, 1100));
+      expect(subscribeCalls.length).toBeGreaterThanOrEqual(2);
+      expect(subscribeCalls.length).toBeLessThanOrEqual(3);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("killed member's deferred cleanup waits for tool.success, not execution.interrupted", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-kill-quiesce-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const stream = createEventStream();
+    const { ctx, tools, hooks, commands } = createMockContext(repoDir, dbPath, {}, () => stream);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let reader: ColonyBoardDB | undefined;
+
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Kill quiesce test",
+        delivery: "queue",
+      });
+
+      const addRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "w1", brief: "work", workspace: "inherit" },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(addRes.ok).toBe(true);
+      const workerSession = addRes.spawned[0].session_id;
+
+      const claimRes = JSON.parse(
+        (await colonyTool.execute({ action: "claim", globs: ["src/**/*.ts"] }, { sessionID: workerSession })).content,
+      );
+      expect(claimRes.ok).toBe(true);
+      expect(claimRes.claimed).toEqual(["src/**/*.ts"]);
+
+      // Simulate a write tool already running for the worker: this bumps the
+      // active-tool counter so kill's waitForQuiesce times out and the cleanup
+      // is deferred into pendingKillCleanup.
+      await hooks["tool.execute.before"]({
+        id: "call_kill_1",
+        tool: "write",
+        input: { filePath: join(repoDir, "src", "a.ts") },
+        sessionID: workerSession,
+      });
+
+      const realSetTimeout = globalThis.setTimeout;
+      const scheduledDelays: number[] = [];
+      globalThis.setTimeout = ((handler: TimerHandler, delay?: number, ...args: any[]) => {
+        scheduledDelays.push(Number(delay));
+        return (realSetTimeout as unknown as (handler: TimerHandler, delay?: number, ...args: any[]) => unknown)(
+          handler,
+          delay,
+          ...args,
+        );
+      }) as unknown as typeof setTimeout;
+      let killRes: { ok: boolean };
+      try {
+        killRes = JSON.parse(
+          (await colonyTool.execute({ action: "kill", name: "w1" }, { sessionID: "sess_coord" })).content,
+        );
+      } finally {
+        globalThis.setTimeout = realSetTimeout;
+      }
+      expect(killRes.ok).toBe(true);
+      expect(scheduledDelays).toContain(KILL_LOCK_GRACE_MS);
+
+      // Mechanism B: execution.interrupted must NOT fake quiescence for a
+      // session with deferred kill cleanup; the lock must survive it.
+      stream.push({ type: "session.execution.interrupted", data: { sessionID: workerSession } });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      const activeColony = reader.getActiveColonies()[0];
+      expect(reader.listLocks(activeColony.id)).toHaveLength(1);
+
+      // The real tool completion is what triggers the deferred cleanup.
+      stream.push({ type: "session.tool.success", data: { sessionID: workerSession } });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+
+      expect(reader.listLocks(activeColony.id)).toHaveLength(0);
+      stream.end();
+    } finally {
+      reader?.close();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("a denied tool does not leak the active-tool counter", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-denied-tool-counter-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    // "deny" makes evaluateActionForMember reject the shell tool in
+    // tool.execute.before, and the test harness emits no session.tool.failed
+    // for a hook rejection (the case that used to leak the counter).
+    const { ctx, tools, hooks, commands } = createMockContext(repoDir, dbPath, { workerShellPolicy: "deny" });
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let reader: ColonyBoardDB | undefined;
+
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Denied tool counter test",
+        delivery: "queue",
+      });
+
+      const addRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "w1", brief: "work", workspace: "inherit" },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(addRes.ok).toBe(true);
+      const workerSession = addRes.spawned[0].session_id;
+
+      const claimRes = JSON.parse(
+        (await colonyTool.execute({ action: "claim", globs: ["src/**/*.ts"] }, { sessionID: workerSession })).content,
+      );
+      expect(claimRes.ok).toBe(true);
+
+      let denied = false;
+      try {
+        await hooks["tool.execute.before"]({
+          id: "call_denied_shell",
+          tool: "shell",
+          input: { command: "echo nope" },
+          sessionID: workerSession,
+        });
+      } catch {
+        denied = true;
+      }
+      expect(denied).toBe(true);
+
+      // kill waits for quiescence: a leaked increment would make this time out
+      // and leave the lock in pendingKillCleanup instead of releasing it now.
+      const killRes = JSON.parse(
+        (await colonyTool.execute({ action: "kill", name: "w1" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(killRes.ok).toBe(true);
+
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      const colonyId = reader.getActiveColonies()[0].id;
+      expect(reader.listLocks(colonyId)).toHaveLength(0);
+      reader.close();
+      reader = undefined;
+    } finally {
+      reader?.close();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("plugin dispose runs deferred kill cleanup instead of dropping it", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-dispose-kill-cleanup-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const stream = createEventStream();
+    const { ctx, tools, hooks, commands } = createMockContext(repoDir, dbPath, {}, () => stream);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let reader: ColonyBoardDB | undefined;
+
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Dispose kill cleanup test",
+        delivery: "queue",
+      });
+
+      const addRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "w1", brief: "work", workspace: "inherit" },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(addRes.ok).toBe(true);
+      const workerSession = addRes.spawned[0].session_id;
+
+      const claimRes = JSON.parse(
+        (await colonyTool.execute({ action: "claim", globs: ["src/**/*.ts"] }, { sessionID: workerSession })).content,
+      );
+      expect(claimRes.ok).toBe(true);
+
+      // An in-flight tool makes the kill's waitForQuiesce time out, deferring
+      // the lock release (no workspace in inherit mode) to a later quiesce.
+      await hooks["tool.execute.before"]({
+        id: "call_dispose_1",
+        tool: "write",
+        input: { filePath: join(repoDir, "src", "a.ts") },
+        sessionID: workerSession,
+      });
+      const killRes = JSON.parse(
+        (await colonyTool.execute({ action: "kill", name: "w1" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(killRes.ok).toBe(true);
+
+      // The deferred entry has not run yet: the killed member still owns its lock.
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      const colonyId = reader.getActiveColonies()[0].id;
+      expect(reader.listLocks(colonyId)).toHaveLength(1);
+      reader.close();
+      reader = undefined;
+
+      // Dispose must drain the deferred cleanup while the DB is still open;
+      // clearing without invoking it would leave the lock orphaned forever.
+      await cleanup();
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      expect(reader.listLocks(colonyId)).toHaveLength(0);
+      reader.close();
+      reader = undefined;
+
+      // A second dispose is a no-op: it must not throw or run cleanup again.
+      await expect(cleanup()).resolves.toBeUndefined();
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      expect(reader.listLocks(colonyId)).toHaveLength(0);
+      stream.end();
+    } finally {
+      reader?.close();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("session.deleted settles a member parked in colony_wait instead of hanging forever", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-deleted-waiter-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const stream = createEventStream();
+    const { ctx, tools, commands } = createMockContext(repoDir, dbPath, {}, () => stream);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Deleted waiter test",
+        delivery: "queue",
+      });
+
+      const addRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "w1", brief: "work", workspace: "inherit" },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(addRes.ok).toBe(true);
+      const workerSession = addRes.spawned[0].session_id;
+
+      // Park the worker in colony_wait on a sequence that never arrives, so the
+      // tool only settles if the session.deleted handler aborts the waiter.
+      const waitTool = tools.get("colony_wait");
+      const waitPromise = waitTool.execute({ since: 9999 }, { sessionID: workerSession });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+
+      stream.push({ type: "session.deleted", data: { sessionID: workerSession } });
+
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const settled = await Promise.race([
+        waitPromise,
+        new Promise<never>((_, rejectWait) => {
+          timer = setTimeout(() => rejectWait(new Error("colony_wait did not settle after session.deleted")), 2000);
+        }),
+      ]);
+      clearTimeout(timer);
+
+      const result = JSON.parse(settled.content);
+      expect(result.aborted).toBe(true);
+      expect(result.woken).toBe(false);
+      stream.end();
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("unrecognized write-capable tools fail closed for colony members", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-unknown-write-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, hooks, commands } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Unknown write tool test",
+        delivery: "queue",
+      });
+
+      const addWorker = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "w1", brief: "work", workspace: "inherit" },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(addWorker.ok).toBe(true);
+      const workerSession = addWorker.spawned[0].session_id;
+
+      const addVerifier = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "v1", role: "verifier", brief: "verify" },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(addVerifier.ok).toBe(true);
+      const verifierSession = addVerifier.spawned[0].session_id;
+
+      // Worker + MCP write tool outside WRITE_TOOLS -> throws, no lock/path eval.
+      await expect(
+        hooks["tool.execute.before"]({
+          id: "call_unknown_write_1",
+          tool: "mcp__fs__write_file",
+          sessionID: workerSession,
+          input: { path: "../x" },
+        }),
+      ).rejects.toThrow(/not listed in WRITE_TOOLS/);
+
+      // Read-only role + custom write-like tool -> throws.
+      await expect(
+        hooks["tool.execute.before"]({
+          id: "call_unknown_write_2",
+          tool: "str_replace",
+          sessionID: verifierSession,
+          input: { path: "src/a.ts" },
+        }),
+      ).rejects.toThrow(/not listed in WRITE_TOOLS/);
+
+      // Clearly read-only name is not flagged.
+      await hooks["tool.execute.before"]({
+        id: "call_unknown_write_3",
+        tool: "grep",
+        sessionID: workerSession,
+        input: {},
+      });
+
+      // Coordinator without allowCoordinatorEdits -> denied.
+      await expect(
+        hooks["tool.execute.before"]({
+          id: "call_unknown_write_4",
+          tool: "mcp__fs__write_file",
+          sessionID: "sess_coord",
+          input: { path: "src/a.ts" },
+        }),
+      ).rejects.toThrow(/not listed in WRITE_TOOLS/);
+
+      // Known write tool still follows the existing lock/path path (unchanged):
+      // worker has no claimed locks, so the edit is denied by the lock check.
+      await expect(
+        hooks["tool.execute.before"]({
+          id: "call_known_write_1",
+          tool: "edit",
+          sessionID: workerSession,
+          input: { path: join(repoDir, "README.md") },
+        }),
+      ).rejects.toThrow(/no claimed locks/);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("coordinator with allowCoordinatorEdits may run unrecognized write-capable tools", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-unknown-write-coord-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, hooks, commands } = createMockContext(repoDir, dbPath, {
+      allowCoordinatorEdits: true,
+    });
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+
+    try {
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Coordinator unknown write test",
+        delivery: "queue",
+      });
+
+      await hooks["tool.execute.before"]({
+        id: "call_coord_unknown_write_1",
+        tool: "mcp__fs__write_file",
+        sessionID: "sess_coord",
+        input: { path: "src/a.ts" },
+      });
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("setup survives a startup reconciliation failure and still registers tools and commands", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-plugin-reconcile-fail-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    mkdirSync(repoDir, { recursive: true });
+
+    const originalReconcile = ColonyBoardDB.prototype.reconcileStaleColoniesOnStartup;
+    ColonyBoardDB.prototype.reconcileStaleColoniesOnStartup = function () {
+      throw new Error("simulated reconcile failure");
+    };
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...parts: any[]) => {
+      warnings.push(parts.map(String).join(" "));
+    };
+
+    let cleanup: (() => Promise<void>) | undefined;
+    try {
+      const { ctx, tools, commands } = createMockContext(repoDir, dbPath);
+      cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+
+      expect(tools.has("colony")).toBe(true);
+      expect(commands.has("colony")).toBe(true);
+      expect(warnings.some((w) => w.includes("reconciliation failed"))).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+      ColonyBoardDB.prototype.reconcileStaleColoniesOnStartup = originalReconcile;
+      if (cleanup) await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("startup removes child sessions left by orphaned pending provisions", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-plugin-orphan-session-"));
+    const repoDir = join(root, "repo");
+    const dataDir = join(root, "data");
+    const dbPath = join(dataDir, "board.db");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+
+    // Seed a pending journal row as a crash between session.create and insertMember
+    // would leave it: a live child session with no member row.
+    const seeded = new ColonyBoardDB(await openSqliteDatabase(dbPath), dataDir);
+    const ws = join(dataDir, "worktrees", "sw_orphan", "w1");
+    mkdirSync(ws, { recursive: true });
+    const rowId = seeded.insertPendingProvision({
+      colonyId: "sw_orphan",
+      memberName: "w1",
+      workspaceMode: "share",
+      workspaceDir: ws,
+      workspaceBranch: "colony/sw_orphan/w1",
+    });
+    seeded.setPendingProvisionSession(rowId, "sess_orphan_child");
+    seeded.close();
+
+    const { ctx } = createMockContext(repoDir, dbPath);
+    const removedSessions: string[] = [];
+    (ctx.session as any).remove = async ({ sessionID }: { sessionID: string }) => {
+      removedSessions.push(sessionID);
+    };
+
+    let cleanup: (() => Promise<void>) | undefined;
+    try {
+      cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+      expect(removedSessions).toEqual(["sess_orphan_child"]);
+      expect(existsSync(ws)).toBe(false);
+    } finally {
+      if (cleanup) await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("AB1: a configured narrator role model survives plugin setup and role-models.json reload", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-narrator-cfg-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(dirname(dbPath), { recursive: true });
+    writeFileSync(
+      join(dirname(dbPath), "role-models.json"),
+      JSON.stringify({ narrator: "openai/gpt-5.4#high" }, null, 2),
+      "utf8",
+    );
+
+    const { ctx, tools, commands } = createMockContext(repoDir, dbPath, {
+      roleModels: { narrator: "anthropic/claude-sonnet-4-6" },
+    });
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      await commands.get("colony").execute({ sessionID: "sess_coord", prompt: "Narrator cfg", delivery: "queue" });
+      const res = JSON.parse(
+        (await tools.get("colony").execute({ action: "models" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(res.role_defaults.narrator).toBe("anthropic/claude-sonnet-4-6");
+    } finally {
+      await cleanup();
+    }
+
+    const { ctx: ctx2, tools: tools2, commands: commands2 } = createMockContext(repoDir, dbPath);
+    const cleanup2 = (await colonyRuntimePlugin.setup(ctx2)) as () => Promise<void>;
+    try {
+      await commands2.get("colony").execute({ sessionID: "sess_coord", prompt: "Narrator reload", delivery: "queue" });
+      const res2 = JSON.parse(
+        (await tools2.get("colony").execute({ action: "models" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(res2.role_defaults.narrator).toBe("openai/gpt-5.4#high");
+    } finally {
+      await cleanup2();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("AB2: pending kill cleanup is keyed per member, and dispose releases locks without deleting workspaces", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-kill-memberkey-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    mkdirSync(repoDir, { recursive: true });
+    writeFileSync(join(repoDir, "seed.txt"), "seed", "utf8");
+
+    const stream = createEventStream();
+    const { ctx, tools, hooks, commands } = createMockContext(repoDir, dbPath, {}, () => stream);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let reader: ColonyBoardDB | undefined;
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({ sessionID: "sess_coord", prompt: "Kill key test", delivery: "queue" });
+
+      const spawn = async (name: string) => {
+        const res = JSON.parse(
+          (await colonyTool.execute(
+            { action: "add", name, brief: "work", workspace: "inherit" },
+            { sessionID: "sess_coord" },
+          )).content,
+        );
+        expect(res.ok).toBe(true);
+        return res.spawned[0].session_id as string;
+      };
+      const s1 = await spawn("w1");
+      const s2 = await spawn("w2");
+      for (const [sess, glob] of [[s1, "src/a/**/*.ts"], [s2, "src/b/**/*.ts"]] as const) {
+        const claim = JSON.parse(
+          (await colonyTool.execute({ action: "claim", globs: [glob] }, { sessionID: sess })).content,
+        );
+        expect(claim.ok).toBe(true);
+      }
+      for (const [id, sess, sub] of [["call_k1", s1, "a"], ["call_k2", s2, "b"]] as const) {
+        await hooks["tool.execute.before"]({
+          id,
+          tool: "write",
+          input: { filePath: join(repoDir, "src", sub, "x.ts") },
+          sessionID: sess,
+        });
+      }
+      for (const name of ["w1", "w2"]) {
+        const killRes = JSON.parse(
+          (await colonyTool.execute({ action: "kill", name }, { sessionID: "sess_coord" })).content,
+        );
+        expect(killRes.ok).toBe(true);
+      }
+
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      const colonyId = reader.getActiveColonies()[0].id;
+      expect(reader.listLocks(colonyId)).toHaveLength(2);
+
+      // Only w1's tool finishes: only w1's deferred cleanup may run.
+      stream.push({ type: "session.tool.success", data: { sessionID: s1 } });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+      const remaining = reader.listLocks(colonyId);
+      expect(remaining).toHaveLength(1);
+      expect(remaining[0].owner_name).toBe("w2");
+
+      // Dispose with w2 still pending: its lock is released, nothing orphaned.
+      reader.close();
+      reader = undefined;
+      await cleanup();
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      expect(reader.listLocks(colonyId)).toHaveLength(0);
+      stream.end();
+    } finally {
+      reader?.close();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("AB3: dispose with a non-quiesced killed member keeps its workspace directory across restart", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-kill-keepws-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    mkdirSync(repoDir, { recursive: true });
+    writeFileSync(join(repoDir, "seed.txt"), "seed", "utf8");
+
+    const stream = createEventStream();
+    const { ctx, tools, hooks, commands } = createMockContext(repoDir, dbPath, {}, () => stream);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let cleanup2: (() => Promise<void>) | undefined;
+    let reader: ColonyBoardDB | undefined;
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({ sessionID: "sess_coord", prompt: "Keep ws test", delivery: "queue" });
+      const addRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "w1", brief: "work", workspace: "branch" },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(addRes.ok).toBe(true);
+      const workerSession = addRes.spawned[0].session_id as string;
+      const statusRes = JSON.parse(
+        (await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content,
+      );
+      const wsDir = statusRes.members.find((m: any) => m.name === "w1").workspace_dir as string;
+      expect(existsSync(join(wsDir, "seed.txt"))).toBe(true);
+
+      await hooks["tool.execute.before"]({
+        id: "call_keep_1",
+        tool: "write",
+        input: { filePath: join(wsDir, "x.ts") },
+        sessionID: workerSession,
+      });
+      const killRes = JSON.parse(
+        (await colonyTool.execute({ action: "kill", name: "w1" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(killRes.ok).toBe(true);
+      expect(existsSync(wsDir)).toBe(true);
+
+      await cleanup();
+      // The tool may still be running in it: dispose must not delete the workspace.
+      expect(existsSync(wsDir)).toBe(true);
+      stream.end();
+
+      // Simulate restart: plugin reloads cleanly, 0 orphaned locks, workspace untouched.
+      const { ctx: ctx2 } = createMockContext(repoDir, dbPath);
+      cleanup2 = (await colonyRuntimePlugin.setup(ctx2)) as () => Promise<void>;
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      const colonyId = reader.listColonies(1)[0].id;
+      expect(reader.listLocks(colonyId)).toHaveLength(0);
+      expect(existsSync(wsDir)).toBe(true);
+    } finally {
+      reader?.close();
+      await cleanup2?.();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+});

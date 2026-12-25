@@ -17,7 +17,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     defaults:
       run:
-        working-directory: tools/opencode-swarm
+        working-directory: tools/opencode-colony
         # Git Bash on Windows: same multi-line semantics on both runners.
         shell: bash
     steps:

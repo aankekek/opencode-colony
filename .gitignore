@@ -4,6 +4,6 @@ node_modules/
 *.db-shm
 *.debug.jsonl
 dist/
-!tools/opencode-swarm/dist/
-!tools/opencode-swarm/dist/gui-experimental.cjs
+!tools/opencode-colony/dist/
+!tools/opencode-colony/dist/gui-experimental.cjs
 .DS_Store
