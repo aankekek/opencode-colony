@@ -1154,6 +1154,10 @@ module.exports = plugin.defineWindow((ctx) => {
       if (!s.pillbarShow) return undefined;
       const sid = currentSessionId();
       const sessionActive = activeForThisSession() && !isNonSessionRoute();
+      // Desktop's native TitlebarItem pill stays collapsed to an icon circle until
+      // hovered/focused or `pressed` (`titlebar_pill.rs`: open = hovered || active || focused,
+      // active = popover_open || pressed). The colony status pill carries live counts and should
+      // read without a hover, so keep it expanded whenever it is shown.
       if (!sessionActive) {
         if (!s.showWhenIdle) return undefined;
         if (sid && dismissedColonyBySession.has(sid)) return undefined;
@@ -1161,10 +1165,9 @@ module.exports = plugin.defineWindow((ctx) => {
           icon: "colony",
           label: "Colony: Idle",
           title: "Open Colony Control",
-          pressed: false,
+          pressed: true,
         };
       }
-      const pressed = sid ? Layout.PanelState(COLONY_PANEL_ID, sid) === "visible" : false;
       const c = computeCounts(snapshot);
       const warn = c.paused ? " · Paused" : c.stalled ? " · Stalled" : "";
       const buzzing = isColonyBuzzing(snapshot, c);
@@ -1182,7 +1185,7 @@ module.exports = plugin.defineWindow((ctx) => {
         icon: "colony",
         label,
         title,
-        pressed,
+        pressed: true,
       };
     },
     run() {

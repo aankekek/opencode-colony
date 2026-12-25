@@ -756,7 +756,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       expect(titlebar.label).toContain("Colony: Buzzing (");
       expect(titlebar.label).not.toContain("🐝");
       expect(titlebar.title).toContain(titlebar.label);
-      expect(titlebar.pressed).toBe(false);
+      expect(titlebar.pressed).toBe(true);
       expect(typeof titlebarItem.run).toBe("function");
 
       const pill = harness.composerPills[0]!.show({ directory: "/tmp/test-repo" });
@@ -855,7 +855,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       expect(idlePill.icon).toBe("colony");
       expect(idlePill.label).toBe("Colony: Idle");
       expect(idlePill.title).toBe("Open Colony Control");
-      expect(idlePill.pressed).toBe(false);
+      expect(idlePill.pressed).toBe(true);
       expect(typeof titlebarItem.run).toBe("function");
 
       // Connecting server triggers refresh cleanly
@@ -2111,7 +2111,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       const titlebarItem = harness.titlebarItems[0]!;
       const titlebarContrib = harness.titlebarContribs[0]!;
 
-      expect(titlebarItem.show().pressed).toBe(false);
+      expect(titlebarItem.show().pressed).toBe(true);
       const refreshesBeforeMount = titlebarContrib._refreshes();
 
       // Simulate Rune mounting the restored panel on the next frame
@@ -2134,7 +2134,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       expect(homeIdle.icon).toBe("colony");
       expect(homeIdle.label).toBe("Colony: Idle");
       expect(homeIdle.title).toBe("Open Colony Control");
-      expect(homeIdle.pressed).toBe(false);
+      expect(homeIdle.pressed).toBe(true);
 
       // Return to session route
       harness.setRoute({ kind: "session", sessionId: "ses_r4" });
