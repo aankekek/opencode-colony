@@ -1,0 +1,225 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ColonyBoardDB, openSqliteDatabase } from "../src/storage/db.js";
+import { evaluateActionForMember, resolveEffectivePluginOptions } from "../src/core/policy.js";
+import type { MemberRole, PluginOptions, WorkspaceRuntimePolicy } from "../src/types.js";
+
+describe("resolveEffectivePluginOptions", () => {
+  test("returns base options unchanged when autoAllowShell is false", () => {
+    const base: PluginOptions = {
+      workerShellPolicy: "ask",
+      verifierShellPolicy: "ask",
+      coordinatorShellPolicy: "ask",
+      overrideShellAllow: false,
+      allowCoordinatorEdits: false,
+    };
+    const policy: WorkspaceRuntimePolicy = {
+      autoAllowShell: false,
+      autoSpawnMonitor: false,
+    };
+
+    const resolved = resolveEffectivePluginOptions(base, policy);
+    expect(resolved).toBe(base);
+    expect(resolved).toEqual(base);
+  });
+
+  test("elevates non-deny shell policies to allow and sets overrideShellAllow when autoAllowShell is true", () => {
+    const base: PluginOptions = {
+      workerShellPolicy: "ask",
+      verifierShellPolicy: undefined,
+      coordinatorShellPolicy: "ask",
+      overrideShellAllow: false,
+    };
+    const resolved = resolveEffectivePluginOptions(base, {
+      autoAllowShell: true,
+      autoSpawnMonitor: false,
+    });
+
+    expect(resolved.overrideShellAllow).toBe(true);
+    expect(resolved.workerShellPolicy).toBe("allow");
+    expect(resolved.verifierShellPolicy).toBe("allow");
+    expect(resolved.coordinatorShellPolicy).toBe("allow");
+    // Does not mutate base options
+    expect(base.overrideShellAllow).toBe(false);
+    expect(base.workerShellPolicy).toBe("ask");
+  });
+
+  test("preserves any role statically set to deny even when autoAllowShell is true", () => {
+    const workerDenied = resolveEffectivePluginOptions(
+      { workerShellPolicy: "deny", verifierShellPolicy: "ask", coordinatorShellPolicy: "ask" },
+      { autoAllowShell: true, autoSpawnMonitor: false },
+    );
+    expect(workerDenied.overrideShellAllow).toBe(true);
+    expect(workerDenied.workerShellPolicy).toBe("deny");
+    expect(workerDenied.verifierShellPolicy).toBe("allow");
+    expect(workerDenied.coordinatorShellPolicy).toBe("allow");
+
+    const verifierDenied = resolveEffectivePluginOptions(
+      { verifierShellPolicy: "deny" },
+      { autoAllowShell: true, autoSpawnMonitor: false },
+    );
+    expect(verifierDenied.overrideShellAllow).toBe(true);
+    expect(verifierDenied.workerShellPolicy).toBe("allow");
+    expect(verifierDenied.verifierShellPolicy).toBe("deny");
+    expect(verifierDenied.coordinatorShellPolicy).toBe("allow");
+
+    const coordDenied = resolveEffectivePluginOptions(
+      { coordinatorShellPolicy: "deny" },
+      { autoAllowShell: true, autoSpawnMonitor: true },
+    );
+    expect(coordDenied.overrideShellAllow).toBe(true);
+    expect(coordDenied.workerShellPolicy).toBe("allow");
+    expect(coordDenied.verifierShellPolicy).toBe("allow");
+    expect(coordDenied.coordinatorShellPolicy).toBe("deny");
+  });
+
+  test("explicit autoAllowShell: false with autoAllowShellOverride downgrades static allow policies to ask while preserving deny", () => {
+    const resolved = resolveEffectivePluginOptions(
+      {
+        overrideShellAllow: true,
+        workerShellPolicy: "allow",
+        verifierShellPolicy: "allow",
+        coordinatorShellPolicy: "deny",
+      },
+      {
+        autoAllowShell: false,
+        autoAllowShellOverride: true,
+        autoSpawnMonitor: false,
+      },
+    );
+
+    expect(resolved.overrideShellAllow).toBe(false);
+    expect(resolved.workerShellPolicy).toBe("ask");
+    expect(resolved.verifierShellPolicy).toBe("ask");
+    expect(resolved.coordinatorShellPolicy).toBe("deny");
+  });
+});
+
+describe("evaluateActionForMember under Turbo (autoAllowShell: true)", () => {
+  test("allows worker/verifier shell while denying verifier edits, worker out-of-scope edits, and external_directory for all roles", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-policy-turbo-"));
+    try {
+      mkdirSync(join(root, "src"), { recursive: true });
+      mkdirSync(join(root, "docs"), { recursive: true });
+      const ownedFile = join(root, "src", "feature.ts");
+      const unownedFile = join(root, "docs", "readme.md");
+      writeFileSync(ownedFile, "export const x = 1;\n", "utf8");
+      writeFileSync(unownedFile, "# readme\n", "utf8");
+
+      const sqlite = await openSqliteDatabase(":memory:");
+      const db = new ColonyBoardDB(sqlite, root);
+      try {
+        const { colony, coordinator } = db.createColonyWithCoordinator({
+          title: "Turbo Policy Test",
+          objective: "Verify Turbo shell elevation keeps security fences intact",
+          coordinatorSessionId: "sess-coord",
+          workspaceDir: root,
+        });
+        const worker = db.insertMember({
+          colonyId: colony.id,
+          name: "w1",
+          sessionId: "sess-w1",
+          role: "worker",
+          addedBy: "coordinator",
+          workspaceMode: "inherit",
+          workspaceDir: root,
+          brief: "Edit src only",
+          channels: ["main"],
+        });
+        const verifier = db.insertMember({
+          colonyId: colony.id,
+          name: "verifier",
+          sessionId: "sess-ver",
+          role: "verifier",
+          addedBy: "coordinator",
+          workspaceMode: "inherit",
+          workspaceDir: root,
+          brief: "Verify changes",
+          channels: ["main"],
+        });
+        const monitor = db.insertMember({
+          colonyId: colony.id,
+          name: "monitor",
+          sessionId: "sess-mon",
+          role: "monitor",
+          addedBy: "coordinator",
+          workspaceMode: "inherit",
+          workspaceDir: root,
+          brief: "Watch stalls",
+          channels: ["main"],
+        });
+        const narrator = db.insertMember({
+          colonyId: colony.id,
+          name: "narrator",
+          sessionId: "sess-nar",
+          role: "narrator",
+          addedBy: "coordinator",
+          workspaceMode: "inherit",
+          workspaceDir: root,
+          brief: "Narrate board",
+          channels: ["main"],
+        });
+
+        const lockClaim = db.claimLocksAtomic(colony.id, worker.id, worker.name, ["src/**"]);
+        expect(lockClaim.claimed).toEqual(["src/**"]);
+        expect(lockClaim.conflicts).toEqual([]);
+
+        const turboOpts = resolveEffectivePluginOptions(
+          {},
+          { autoAllowShell: true, autoSpawnMonitor: false },
+        );
+
+        // Worker and verifier shell actions are allowed under Turbo
+        expect(evaluateActionForMember(db, root, worker, colony, "shell", [], turboOpts).decision).toBe("allow");
+        expect(evaluateActionForMember(db, root, worker, colony, "bash", [], turboOpts).decision).toBe("allow");
+        expect(evaluateActionForMember(db, root, verifier, colony, "shell", [], turboOpts).decision).toBe("allow");
+        expect(evaluateActionForMember(db, root, verifier, colony, "bash", [], turboOpts).decision).toBe("allow");
+        expect(evaluateActionForMember(db, root, coordinator, colony, "shell", [], turboOpts).decision).toBe("allow");
+
+        // Monitor and narrator remain denied shell even under Turbo
+        expect(evaluateActionForMember(db, root, monitor, colony, "shell", [], turboOpts).decision).toBe("deny");
+        expect(evaluateActionForMember(db, root, narrator, colony, "shell", [], turboOpts).decision).toBe("deny");
+
+        // Verifier edits remain strictly denied under Turbo
+        const verEdit = evaluateActionForMember(db, root, verifier, colony, "edit", [ownedFile], turboOpts);
+        expect(verEdit.decision).toBe("deny");
+        expect(verEdit.reason).toContain("read-only");
+        expect(evaluateActionForMember(db, root, verifier, colony, "write_file", [ownedFile], turboOpts).decision).toBe("deny");
+
+        // Worker edits inside owned_globs are allowed, outside owned_globs remain denied
+        expect(evaluateActionForMember(db, root, worker, colony, "edit", [ownedFile], turboOpts).decision).toBe("allow");
+        const outOfScope = evaluateActionForMember(db, root, worker, colony, "edit", [unownedFile], turboOpts);
+        expect(outOfScope.decision).toBe("deny");
+        expect(outOfScope.reason).toContain("outside @w1's owned globs");
+
+        // external_directory remains denied for EVERY role under Turbo
+        const allMembers: Array<{ role: MemberRole; row: typeof worker }> = [
+          { role: "coordinator", row: coordinator },
+          { role: "worker", row: worker },
+          { role: "verifier", row: verifier },
+          { role: "monitor", row: monitor },
+          { role: "narrator", row: narrator },
+        ];
+        for (const { row } of allMembers) {
+          const ext = evaluateActionForMember(db, root, row, colony, "external_directory", ["/etc/passwd"], turboOpts);
+          expect(ext.decision).toBe("deny");
+          expect(ext.reason).toContain("External directory access is denied");
+        }
+
+        // Static "deny" for a role still overrides Turbo in evaluateActionForMember
+        const staticDenyTurbo = resolveEffectivePluginOptions(
+          { workerShellPolicy: "deny" },
+          { autoAllowShell: true, autoSpawnMonitor: false },
+        );
+        expect(evaluateActionForMember(db, root, worker, colony, "shell", [], staticDenyTurbo).decision).toBe("deny");
+        expect(evaluateActionForMember(db, root, verifier, colony, "shell", [], staticDenyTurbo).decision).toBe("allow");
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

@@ -17,7 +17,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     defaults:
       run:
-        working-directory: tools/opencode-colony
         # Git Bash on Windows: same multi-line semantics on both runners.
         shell: bash
     steps:
@@ -31,6 +30,13 @@ jobs:
         run: bun run typecheck
       - name: Verify GUI manifest & types
         run: bun run build:gui
+      - name: Verify ICM structure & links
+        run: |
+          if command -v python3 >/dev/null 2>&1; then
+            python3 _tools/check_icm.py
+          else
+            python _tools/check_icm.py
+          fi
       - name: Run tests
         # Windows runners are slower; the ubuntu job used to allow only 15 s.
         run: bun test --timeout 30000

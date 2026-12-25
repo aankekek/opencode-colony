@@ -1,0 +1,28 @@
+{
+  "name": "opencode-colony",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./server": "./index.ts",
+    "./rpc": "./src/bridge/rpc.ts",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit && tsc --noEmit -p gui/tsconfig.json",
+    "test": "bun test",
+    "build:gui": "tsc --noEmit -p gui/tsconfig.json",
+    "install:plugin": "bun run scripts/install.ts",
+    "uninstall": "bun run scripts/uninstall.ts",
+    "uninstall:dry-run": "bun run scripts/uninstall.ts --dry-run",
+    "check:icm": "python3 _tools/check_icm.py"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -5,3 +5,5 @@ node_modules/
 *.debug.jsonl
 dist/
 .DS_Store
+__pycache__/
+*.pyc
