@@ -1,6 +1,14 @@
 import type { ColonyBoardDB } from "./db.js";
 import { pathMatchesGlob, resolveSafeWorkspacePath } from "./security.js";
-import type { MemberRole, MemberRow, PermissionEffect, PluginOptions, ShellPolicy, ColonyRow } from "./types.js";
+import type {
+  MemberRole,
+  MemberRow,
+  PermissionEffect,
+  PluginOptions,
+  ShellPolicy,
+  ColonyRow,
+  WorkspaceRuntimePolicy,
+} from "./types.js";
 
 export const WRITE_TOOLS = new Set([
   "edit",
@@ -53,6 +61,20 @@ export function looksLikeWriteTool(toolName: string): boolean {
   if (name.length === 0) return false;
   if (READ_ONLY_TOOL_NAMES.has(name)) return false;
   return WRITE_TOOL_HINT.test(name);
+}
+
+export function resolveEffectivePluginOptions(
+  base: PluginOptions,
+  policy: WorkspaceRuntimePolicy,
+): PluginOptions {
+  if (!policy.autoAllowShell) return base;
+  return {
+    ...base,
+    overrideShellAllow: true,
+    workerShellPolicy: base.workerShellPolicy === "deny" ? "deny" : "allow",
+    verifierShellPolicy: base.verifierShellPolicy === "deny" ? "deny" : "allow",
+    coordinatorShellPolicy: base.coordinatorShellPolicy === "deny" ? "deny" : "allow",
+  };
 }
 
 /**

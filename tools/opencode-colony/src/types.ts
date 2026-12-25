@@ -26,6 +26,11 @@ export interface ModelSelection {
   variant?: string;
 }
 
+export interface WorkspaceRuntimePolicy {
+  autoAllowShell: boolean;
+  autoSpawnMonitor: boolean;
+}
+
 export interface PluginOptions {
   stallTimeoutMs?: number;
   monitorIntervalMs?: number;
@@ -62,6 +67,8 @@ export interface PluginOptions {
   debugHooks?: boolean;
   /** Auto-spawn a verifier when all worker tracks are done and no verification ran (default: true). */
   autoSpawnVerifier?: boolean;
+  /** Auto-spawn a stall-watchdog @monitor when a worker is spawned (default: false). */
+  autoSpawnMonitor?: boolean;
   /** Maximum live workers per colony; extra units must be grouped (default: 6). */
   maxWorkers?: number;
   /** Maximum members spawned by one `add` call; split into sequential batches (default: 8). */

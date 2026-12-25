@@ -4,6 +4,7 @@
 /**
  * @typedef {object} ColonySettings
  * @property {boolean} sidebarShow
+ * @property {boolean} preferSplitPane
  * @property {boolean} pillbarShow
  * @property {boolean} showWhenIdle
  * @property {boolean} composerPill
@@ -86,6 +87,8 @@
  * @property {boolean | undefined} [paused_quota]
  * @property {boolean | undefined} [stalled]
  * @property {string | undefined} [verifierStatus]
+ * @property {boolean | undefined} [autoAllowShell]
+ * @property {boolean | undefined} [autoSpawnMonitor]
  * @property {ColonyMember[]} members
  * @property {ColonyBoardPost[]} posts
  * @property {ColonyFileLock[]} locks
@@ -113,6 +116,7 @@ const COLONY_SETTINGS_PAGE_ID = "colony-board";
 /** @type {ColonySettings} */
 const DEFAULT_COLONY_SETTINGS = {
   sidebarShow: true,
+  preferSplitPane: true,
   pillbarShow: true,
   showWhenIdle: false,
   composerPill: true,
@@ -135,6 +139,12 @@ const SETTINGS_ENTRIES = [
     title: "Show Colony side tab",
     description: "Display the Colony Board panel in the session side pane",
     keywords: "colony sidebar panel tab",
+  },
+  {
+    id: "colony-board.preferSplitPane",
+    title: "Open Colony Board in split pane",
+    description: "Open Colony Board alongside the session in a split pane when supported",
+    keywords: "colony split pane side panel layout",
   },
   {
     id: "colony-board.pillbarShow",
@@ -179,6 +189,18 @@ const SETTINGS_ENTRIES = [
     keywords: "colony verifier auto spawn gate verification",
   },
   {
+    id: "colony-board.autoSpawnMonitor",
+    title: "Auto-spawn monitor",
+    description: "Automatically spawn @monitor to watch for stalls and nudge blocked threads",
+    keywords: "colony monitor auto spawn stall watchdog",
+  },
+  {
+    id: "colony-board.autoAllowShell",
+    title: "Auto-allow colony shell (Turbo)",
+    description: "Automatically approve shell commands from colony workers in this workspace",
+    keywords: "colony shell turbo auto allow permissions bash",
+  },
+  {
     id: "colony-board.status",
     title: "Setup Role Models",
     description: "Choose recommended or custom models for Coordinator, Worker, Verifier, and Monitor",
@@ -207,6 +229,7 @@ function mergeSettings(raw) {
   /** @type {Array<keyof ColonySettings>} */
   const keys = [
     "sidebarShow",
+    "preferSplitPane",
     "pillbarShow",
     "showWhenIdle",
     "composerPill",
@@ -499,6 +522,8 @@ function normalizeColonySnapshot(raw) {
     paused_quota: pausedQuota,
     stalled: Boolean(r.stalled),
     verifierStatus,
+    autoAllowShell: typeof r.autoAllowShell === "boolean" ? r.autoAllowShell : undefined,
+    autoSpawnMonitor: typeof r.autoSpawnMonitor === "boolean" ? r.autoSpawnMonitor : undefined,
     members,
     posts,
     locks,
@@ -540,6 +565,8 @@ function snapshotSignature(snap) {
     snap.boardUrl ?? "",
     snap.stalled ? "1" : "0",
     snap.verifierStatus ?? "",
+    snap.autoAllowShell === true ? "1" : snap.autoAllowShell === false ? "0" : "",
+    snap.autoSpawnMonitor === true ? "1" : snap.autoSpawnMonitor === false ? "0" : "",
     String(snap.posts.length),
     lastPostId,
     members,

@@ -32,6 +32,7 @@ const { buildSortedModelOptions } = require("./recommended_models.js");
  * @property {ColonySnapshot | null} snapshot
  * @property {ColonyCounts} counts
  * @property {boolean} isBuzzing
+ * @property {boolean | undefined} [autoAllowShell]
  */
 
 /**
@@ -74,6 +75,7 @@ const { buildSortedModelOptions } = require("./recommended_models.js");
  * @property {() => ControlDialogState} getState
  * @property {() => Promise<ColonyRoleConfig | null>} loadRoleConfig
  * @property {(role: ColonyControlRole, modelSpec: string) => Promise<SetRoleModelResult | null>} onSetRoleModel
+ * @property {((enabled: boolean) => void | Promise<void>) | undefined} [onToggleAutoAllowShell]
  * @property {() => void} onOpenBoard
  * @property {(() => void) | undefined} [onOpenSetupWizard]
  * @property {((colonyId: string) => Promise<void>) | undefined} [onCompleteColony]
@@ -132,6 +134,7 @@ function registerControlDialog(deps) {
     getState,
     loadRoleConfig,
     onSetRoleModel,
+    onToggleAutoAllowShell,
     onOpenBoard,
     onOpenSetupWizard,
     onCompleteColony,
@@ -802,6 +805,61 @@ function registerControlDialog(deps) {
             scrollY: true,
           },
           roleCards,
+        ),
+      );
+    }
+
+    if (typeof onToggleAutoAllowShell === "function") {
+      const turboOn = Boolean(state.autoAllowShell);
+      bodyChildren.push(
+        ui.row(
+          {
+            key: "control-shell-policy",
+            pad: 10,
+            gap: 12,
+            align: "center",
+            justify: "between",
+            fill: turboOn ? "accent-subtle" : "surface-1",
+            border: turboOn ? "accent" : "border-weak",
+            radius: 8,
+          },
+          [
+            ui.col({ gap: 2, grow: 1, shrink: true, minW: 0 }, [
+              ui.row({ gap: 6, align: "center", wrap: true }, [
+                ui.icon("shield", {
+                  size: 14,
+                  color: turboOn ? "accent" : "icon-weak",
+                }),
+                ui.text("Workspace Shell Policy", {
+                  size: 12,
+                  weight: "semibold",
+                  color: "text-strong",
+                }),
+                ui.badge({
+                  text: turboOn ? "Turbo" : "Ask",
+                  variant: turboOn ? "accent" : "neutral",
+                }),
+              ]),
+              ui.text("Auto-allow colony shell (Turbo)", {
+                size: 12,
+                weight: "medium",
+                color: "text-base",
+              }),
+              ui.text(
+                "Scoped to this workspace (default off). File locks and read-only verifier edit guards stay enforced.",
+                { size: 11, color: "text-weak", wrap: true },
+              ),
+            ]),
+            ui.switch({
+              key: "control-shell-policy-switch",
+              label: "Auto-allow colony shell (Turbo)",
+              checked: turboOn,
+              disabled: saving || exiting || completing,
+              onChange: view.Handler((ev) => {
+                void onToggleAutoAllowShell(Boolean(ev && ev.checked));
+              }),
+            }),
+          ],
         ),
       );
     }

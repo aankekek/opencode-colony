@@ -151,14 +151,23 @@ function createMockWindowContext(options: {
   rpcHandler: (pluginId: string, method: string, input: Record<string, unknown>) => Promise<unknown>;
   embedAvailable?: () => boolean;
   serverLive?: () => boolean;
+  sideWidth?: number;
+  rejectOpenPanelPane?: boolean;
+  turnsBySession?: Record<string, Array<{ role: string; messageId: string }>>;
+  embedCreateAsync?: (opts: unknown) => Promise<string>;
 }) {
   let currentSession = options.session ?? null;
   let embedsAvailable = options.embedAvailable ? options.embedAvailable() : true;
   let serverLive = options.serverLive ? options.serverLive() : true;
+  let sideWidth = options.sideWidth ?? 520;
+  let rejectOpenPanelPane = options.rejectOpenPanelPane ?? false;
 
   const storeValues = new Map<string, unknown>();
   const storeSignals = new Map<string, ReturnType<typeof createSignal<[]>>>();
   const eventSignals = new Map<string, ReturnType<typeof createSignal<[unknown]>>>();
+  const turnsBySession = new Map<string, Array<{ role: string; messageId: string }>>(
+    Object.entries(options.turnsBySession ?? {}),
+  );
 
   const serverConnected = createSignal<[boolean]>();
   const routedChanged = createSignal<[unknown]>();
@@ -166,6 +175,7 @@ function createMockWindowContext(options: {
   const tabsChanged = createSignal<[]>();
   const themeChanged = createSignal<[]>();
   const embedsChanged = createSignal<[]>();
+  const timelineChanged = createSignal<[]>();
   const disposing = createSignal<[]>();
 
   const panels: Array<Record<string, any>> = [];
@@ -174,13 +184,16 @@ function createMockWindowContext(options: {
   const titlebarItems: Array<Record<string, any>> = [];
   const composerPills: Array<Record<string, any>> = [];
   const slots: Array<Record<string, any>> = [];
+  const slotContribs: Array<ReturnType<typeof createMockContribution>> = [];
   const menuItems: Array<Record<string, any>> = [];
+  const linkHandlers: Array<Record<string, any>> = [];
   const commands: Array<Record<string, any>> = [];
   const dialogs: Array<Record<string, any>> = [];
   const popovers: Array<Record<string, any>> = [];
 
   const hiddenPanels: Array<{ id: string; opts?: unknown }> = [];
   const openedPanels: Array<{ id: string; opts?: unknown }> = [];
+  const resizedSideWidths: number[] = [];
   const toasts: Array<unknown> = [];
   const embedCreateCalls: Array<unknown> = [];
   const embedNavigateCalls: Array<unknown[]> = [];
@@ -252,10 +265,23 @@ function createMockWindowContext(options: {
     },
     Layout: {
       PanelState: () => "closed",
-      SideWidth: () => 520,
-      OpenPanel: (id: string, opts?: unknown) => openedPanels.push({ id, opts }),
+      SideWidth: () => sideWidth,
+      ResizeSide: (width: number) => {
+        resizedSideWidths.push(width);
+        sideWidth = width;
+      },
+      OpenPanel: (id: string, opts?: unknown) => {
+        openedPanels.push({ id, opts });
+        if (rejectOpenPanelPane && opts && typeof opts === "object" && "pane" in opts) {
+          throw new Error("pane option not supported");
+        }
+      },
       HidePanel: (id: string, opts?: unknown) => hiddenPanels.push({ id, opts }),
       OpenSettings: () => {},
+    },
+    Timeline: {
+      Turns: (sessionId: string) => turnsBySession.get(sessionId) ?? [],
+      Changed: timelineChanged,
     },
     Theme: {
       Changed: themeChanged,
@@ -271,6 +297,9 @@ function createMockWindowContext(options: {
       Changed: embedsChanged,
       CreateAsync: async (opts: unknown) => {
         embedCreateCalls.push(opts);
+        if (options.embedCreateAsync) {
+          return options.embedCreateAsync(opts);
+        }
         return "embed_1";
       },
       Navigate: (...args: unknown[]) => {
@@ -351,10 +380,16 @@ function createMockWindowContext(options: {
     },
     AddSlot(def: Record<string, any>) {
       slots.push(def);
-      return createMockContribution();
+      const contrib = createMockContribution();
+      slotContribs.push(contrib);
+      return contrib;
     },
     AddMenuItem(def: Record<string, any>) {
       menuItems.push(def);
+      return createMockContribution();
+    },
+    AddLinkHandler(def: Record<string, any>) {
+      linkHandlers.push(def);
       return createMockContribution();
     },
     AddCommand(def: Record<string, any>) {
@@ -379,19 +414,23 @@ function createMockWindowContext(options: {
     titlebarItems,
     composerPills,
     slots,
+    slotContribs,
     menuItems,
+    linkHandlers,
     commands,
     dialogs,
     popovers,
     eventSignals,
     hiddenPanels,
     openedPanels,
+    resizedSideWidths,
     toasts,
     embedCreateCalls,
     embedNavigateCalls,
     embedReloadCalls,
     browserPrepareCalls,
     routeChanged,
+    timelineChanged,
     disposing,
     serverConnected,
     storeValues,
@@ -407,6 +446,16 @@ function createMockWindowContext(options: {
     setSession(session: { id: string; directory: string } | null) {
       currentSession = session;
       routedChanged.Fire(session);
+    },
+    setTurns(sessionId: string, turns: Array<{ role: string; messageId: string }>) {
+      turnsBySession.set(sessionId, turns);
+      timelineChanged.Fire();
+    },
+    setRejectOpenPanelPane(value: boolean) {
+      rejectOpenPanelPane = value;
+    },
+    setSideWidth(width: number) {
+      sideWidth = width;
     },
   };
 }
@@ -483,12 +532,14 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
     const stateMod = loadGuiCommonJs(join(GUI_DIR, "state.js"), {}) as {
       SETTINGS_ENTRIES: Array<{ id: string; title: string; description: string; keywords: string }>;
     };
-    expect(stateMod.SETTINGS_ENTRIES).toHaveLength(11);
+    expect(stateMod.SETTINGS_ENTRIES).toHaveLength(14);
     expect(Array.isArray(manifest.settings_search)).toBe(true);
-    expect(manifest.settings_search).toHaveLength(11);
-    expect(manifest.settings_search.map((e: { id: string }) => e.id)).toEqual(
-      stateMod.SETTINGS_ENTRIES.map((e) => e.id),
-    );
+    expect(manifest.settings_search).toHaveLength(14);
+    const entryIds = stateMod.SETTINGS_ENTRIES.map((e) => e.id);
+    expect(entryIds).toContain("colony-board.preferSplitPane");
+    expect(entryIds).toContain("colony-board.autoSpawnMonitor");
+    expect(entryIds).toContain("colony-board.autoAllowShell");
+    expect(manifest.settings_search.map((e: { id: string }) => e.id)).toEqual(entryIds);
     for (const entry of manifest.settings_search as Array<Record<string, unknown>>) {
       expect(entry.page).toBe("colony-board");
       expect(typeof entry.title).toBe("string");
@@ -612,15 +663,26 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       expect(harness.titlebarItems).toHaveLength(1);
       expect(harness.titlebarItems[0]!.id).toBe("colony-open");
 
-      expect(harness.composerPills).toHaveLength(1);
-      expect(harness.composerPills[0]!.id).toBe("colony-composer-pill");
+      expect(harness.composerPills).toHaveLength(2);
+      expect(harness.composerPills.map((p) => p.id)).toEqual([
+        "colony-composer-pill",
+        "colony-shell-policy-pill",
+      ]);
 
-      expect(harness.slots).toHaveLength(1);
-      expect(harness.slots[0]!.at).toBe("window.bottom");
+      expect(harness.linkHandlers).toHaveLength(1);
+      expect(harness.linkHandlers[0]!.id).toBe("colony-board-link");
 
-      expect(harness.menuItems).toHaveLength(1);
-      expect(harness.menuItems[0]!.menu).toBe("session.panel");
-      expect(harness.menuItems[0]!.id).toBe("open-colony");
+      expect(harness.slots).toHaveLength(2);
+      expect(harness.slots.map((s) => ({ id: s.id, at: s.at }))).toEqual([
+        { id: "colony-open-board-link", at: "session.message.footer" },
+        { id: "bottom-strip", at: "window.bottom" },
+      ]);
+
+      expect(harness.menuItems).toHaveLength(2);
+      expect(harness.menuItems.map((m) => ({ menu: m.menu, id: m.id }))).toEqual([
+        { menu: "session.panel", id: "open-colony" },
+        { menu: "session.message", id: "open-colony-board" },
+      ]);
 
       expect(harness.commands.map((c) => c.id)).toEqual([
         "open",
@@ -692,6 +754,8 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       expect(harness.hiddenPanels).toContainEqual({ id: "colony", opts: { sessionId: "ses_1" } });
       expect(harness.titlebarItems[0]!.show()).toBeUndefined();
       expect(harness.composerPills[0]!.show({ directory: "/tmp/test-repo" })).toBeUndefined();
+      expect(harness.composerPills[1]!.show({ directory: "/tmp/test-repo" })).toBeUndefined();
+      expect(harness.menuItems[1]!.when()).toBe(false);
       expect(panel.enabled("ses_1")).toBe(false);
     } finally {
       harness.disposing.Fire();
@@ -813,7 +877,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
                   {
                     providerID: "opencode-go",
                     id: "muse-ember-1.1",
-                    variants: ["max"],
+                    variants: ["medium", "max"],
                   },
                 ],
               },
@@ -849,7 +913,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       expect(typeof triggerProps.onPress).toBe("function");
       (triggerProps.onPress as () => void)();
 
-      // Re-render and verify inline search input and option nodes appear
+      // Re-render and verify inline search input and two-level model rows appear
       const expandedTree = controlDialogDef.render(mockView);
       const searchField = findUiNode(
         expandedTree,
@@ -858,24 +922,57 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       expect(searchField).toBeDefined();
 
       const options = collectUiNodes(expandedTree, (node) => node.type === "option");
-      expect(options.length).toBeGreaterThan(1);
+      expect(options).toHaveLength(2);
 
-      const targetOption =
-        options.find((opt) => JSON.stringify(opt).includes("deepseek-v4.1-flash#max")) ??
-        options.find((opt) => JSON.stringify(opt).includes("max") && JSON.stringify(opt).includes("deepseek-v4.1-flash")) ??
-        options.find((opt) => getNodeProps(opt).selected !== true);
-      expect(targetOption).toBeDefined();
-      const optProps = getNodeProps(targetOption!);
-      expect(typeof optProps.onPress).toBe("function");
-      (optProps.onPress as () => void)();
+      // Clicking a non-selected multi-variant model row expands its "Thinking effort" sub-row
+      const museRow = options.find((opt) => JSON.stringify(opt).includes("muse-ember-1.1"));
+      expect(museRow).toBeDefined();
+      const museRowProps = getNodeProps(museRow!);
+      expect(typeof museRowProps.onPress).toBe("function");
+      (museRowProps.onPress as () => void)();
 
-      // Re-render and verify picker collapsed and Apply Changes is enabled
+      const effortExpandedTree = controlDialogDef.render(mockView);
+      expect(
+        findUiNode(
+          effortExpandedTree,
+          (_node, props) => props.key === "control-role-select-coordinator-search",
+        ),
+      ).toBeDefined();
+      const effortStrip = findUiNode(
+        effortExpandedTree,
+        (node, props) =>
+          typeof props.key === "string" &&
+          props.key.startsWith("control-role-select-coordinator-effort-") &&
+          node.type === "col",
+      );
+      expect(effortStrip).toBeDefined();
+      expect(JSON.stringify(effortStrip)).toContain("Thinking effort");
+
+      const maxEffortBtn = findUiNode(
+        effortStrip,
+        (node, props) =>
+          node.type === "button" &&
+          props.text === "Max" &&
+          String(props.label ?? "").includes("opencode-go/muse-ember-1.1#max"),
+      );
+      expect(maxEffortBtn).toBeDefined();
+      const effortBtnProps = getNodeProps(maxEffortBtn!);
+      expect(typeof effortBtnProps.onPress).toBe("function");
+      (effortBtnProps.onPress as () => void)();
+
+      // Re-render and verify picker collapsed, trigger updated, and Apply Changes is enabled
       const collapsedTree = controlDialogDef.render(mockView);
       const searchAfterSelect = findUiNode(
         collapsedTree,
         (_node, props) => props.key === "control-role-select-coordinator-search",
       );
       expect(searchAfterSelect).toBeUndefined();
+
+      const updatedTrigger = findUiNode(
+        collapsedTree,
+        (node, props) => node.type === "button" && props.key === "control-role-select-coordinator",
+      );
+      expect(getNodeProps(updatedTrigger!).text).toBe("opencode-go/muse-ember-1.1#max");
 
       const applyButton = findUiNode(
         collapsedTree,
@@ -1038,6 +1135,662 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
 
       expect(harness.embedNavigateCalls.length).toBe(navigatesBeforeRefresh + 1);
       expect(harness.embedReloadCalls.length).toBe(reloadsBeforeRefresh);
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("groupModelOptions & two-level model picker: canonical effort order, recommended pinned first, Free badge, 0-variant direct select, and variant search auto-expand", () => {
+    const uiMock = createUiMock();
+    const pickerMod = loadGuiCommonJs(join(GUI_DIR, "model_picker.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      groupModelOptions: (
+        options: Array<{ spec: string; label: string; isRecommended?: boolean }>,
+      ) => Array<{
+        baseSpec: string;
+        isFree: boolean;
+        isRecommended: boolean;
+        variants: Array<{ spec: string; variant: string; label: string; isRecommended: boolean }>;
+      }>;
+      registerModelPicker: (deps: { ctx: unknown; changed: ReturnType<typeof createSignal<[]>> }) => {
+        renderTrigger: (args: Record<string, unknown>) => MockUiNode;
+        isOpen: (key: string) => boolean;
+      };
+    };
+
+    const options = [
+      { spec: "alpha/model-a#max", label: "alpha/model-a#max" },
+      { spec: "alpha/model-a#low", label: "alpha/model-a#low" },
+      { spec: "alpha/model-a#xhigh", label: "alpha/model-a#xhigh" },
+      { spec: "alpha/model-a#minimal", label: "alpha/model-a#minimal" },
+      { spec: "alpha/model-a#high", label: "alpha/model-a#high" },
+      { spec: "alpha/model-a#medium", label: "alpha/model-a#medium" },
+      { spec: "opencode/big-pickle-free", label: "opencode/big-pickle-free (Big Pickle Free)" },
+      {
+        spec: "zeta/recommended-pro#high",
+        label: "zeta/recommended-pro#high",
+        isRecommended: true,
+      },
+      { spec: "zeta/recommended-pro#low", label: "zeta/recommended-pro#low" },
+    ];
+
+    const groups = pickerMod.groupModelOptions(options);
+    // Recommended group is pinned first despite alphabetical ordering ("zeta/..." before "alpha/...")
+    expect(groups.map((g) => g.baseSpec)).toEqual([
+      "zeta/recommended-pro",
+      "alpha/model-a",
+      "opencode/big-pickle-free",
+    ]);
+    expect(groups[0]!.isRecommended).toBe(true);
+    expect(groups[1]!.variants.map((v) => v.variant)).toEqual([
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    expect(groups[2]!.isFree).toBe(true);
+    expect(groups[2]!.variants).toEqual([]);
+
+    // Exercise interactive two-level picker rendering
+    const changed = createSignal<[]>();
+    const harness = createMockWindowContext({
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+    });
+    const picker = pickerMod.registerModelPicker({ ctx: harness.ctx, changed });
+    const mockView = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    const selectedSpecs: string[] = [];
+
+    const renderPicker = (value = "") =>
+      picker.renderTrigger({
+        view: mockView,
+        key: "role-picker",
+        value,
+        options,
+        onSelect: (spec: string) => selectedSpecs.push(spec),
+      });
+
+    // Open picker
+    const closedTree = renderPicker("");
+    const triggerBtn = findUiNode(
+      closedTree,
+      (node, props) => node.type === "button" && props.key === "role-picker",
+    );
+    expect(triggerBtn).toBeDefined();
+    (getNodeProps(triggerBtn!).onPress as () => void)();
+    expect(picker.isOpen("role-picker")).toBe(true);
+
+    // Free badge renders on -free model row, and 0-variant model selects + collapses immediately
+    const openTree = renderPicker("");
+    const freeRow = findUiNode(
+      openTree,
+      (node) => node.type === "option" && JSON.stringify(node).includes("big-pickle-free"),
+    );
+    expect(freeRow).toBeDefined();
+    const freeBadge = findUiNode(
+      freeRow,
+      (node, props) => node.type === "badge" && props.text === "Free",
+    );
+    expect(freeBadge).toBeDefined();
+    expect(findUiNode(openTree, (node) => node.type === "col" && JSON.stringify(node).includes("Thinking effort"))).toBeUndefined();
+
+    (getNodeProps(freeRow!).onPress as () => void)();
+    expect(selectedSpecs).toEqual(["opencode/big-pickle-free"]);
+    expect(picker.isOpen("role-picker")).toBe(false);
+    expect(
+      findUiNode(renderPicker("opencode/big-pickle-free"), (_n, props) => props.key === "role-picker-search"),
+    ).toBeUndefined();
+
+    // Re-open picker and search by variant name ("xhigh") -> matching group's effort strip auto-expands
+    const reopenTrigger = findUiNode(
+      renderPicker("opencode/big-pickle-free"),
+      (node, props) => node.type === "button" && props.key === "role-picker",
+    );
+    (getNodeProps(reopenTrigger!).onPress as () => void)();
+    const reopenedTree = renderPicker("opencode/big-pickle-free");
+    const searchField = findUiNode(
+      reopenedTree,
+      (_node, props) => props.key === "role-picker-search",
+    );
+    expect(searchField).toBeDefined();
+    const searchEditor = getNodeProps(searchField!).editor as { SetText: (val: string) => void };
+    searchEditor.SetText("xhigh");
+
+    const searchedTree = renderPicker("opencode/big-pickle-free");
+    const autoExpandedEffort = findUiNode(
+      searchedTree,
+      (node, props) =>
+        node.type === "col" &&
+        typeof props.key === "string" &&
+        props.key.startsWith("role-picker-effort-"),
+    );
+    expect(autoExpandedEffort).toBeDefined();
+    expect(JSON.stringify(autoExpandedEffort)).toContain("Thinking effort");
+    const xhighBtn = findUiNode(
+      autoExpandedEffort,
+      (node, props) =>
+        node.type === "button" &&
+        props.text === "XHigh" &&
+        String(props.label ?? "").includes("alpha/model-a#xhigh"),
+    );
+    expect(xhighBtn).toBeDefined();
+    (getNodeProps(xhighBtn!).onPress as () => void)();
+    expect(selectedSpecs).toEqual(["opencode/big-pickle-free", "alpha/model-a#xhigh"]);
+    expect(picker.isOpen("role-picker")).toBe(false);
+  });
+
+  test("split-pane hosting, pane fallback, preferSplitPane=false, panel.onFocus refresh, loading skeleton, and expand/restore width", async () => {
+    const uiMock = createUiMock();
+    const pluginMock = {
+      defineWindow(fn: (ctx: unknown) => void) {
+        return fn;
+      },
+    };
+    const initExport = loadGuiCommonJs(join(GUI_DIR, "init.js"), {
+      "@opencode/plugin": pluginMock,
+      "@opencode/ui": uiMock,
+    }) as (ctx: unknown) => void;
+
+    let resolveEmbedCreate: ((id: string) => void) | null = null;
+    let listColoniesCalls = 0;
+
+    const harness = createMockWindowContext({
+      session: { id: "ses_split", directory: "/tmp/test-repo" },
+      sideWidth: 520,
+      embedCreateAsync: () =>
+        new Promise<string>((resolve) => {
+          resolveEmbedCreate = resolve;
+        }),
+      rpcHandler: async (_pluginId, method) => {
+        if (method === "listColonies") {
+          listColoniesCalls += 1;
+          return {
+            ok: true,
+            json: {
+              output: {
+                colonies: [{ id: "sw_1", title: "Split Colony", status: "running" }],
+              },
+            },
+          };
+        }
+        if (method === "getColonySnapshot") {
+          return {
+            ok: true,
+            json: {
+              output: {
+                colony: { id: "sw_1", title: "Split Colony", status: "running" },
+                boardUrl: "http://127.0.0.1:43123/",
+                members: [],
+                board_posts: [],
+                file_locks: [],
+              },
+            },
+          };
+        }
+        return { ok: true, json: { output: {} } };
+      },
+    });
+
+    try {
+      initExport(harness.ctx);
+      await flushMicrotasks();
+
+      const openCmd = harness.commands.find((c) => c.id === "open")!;
+      const mockView = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+
+      // Default openColonyPanel uses pane: "split"
+      openCmd.run();
+      expect(harness.openedPanels).toEqual([
+        { id: "colony", opts: { sessionId: "ses_split", pane: "split" } },
+      ]);
+
+      // When host rejects pane option, openColonyPanel falls back cleanly without pane
+      harness.openedPanels.length = 0;
+      harness.setRejectOpenPanelPane(true);
+      expect(() => openCmd.run()).not.toThrow();
+      expect(harness.openedPanels).toEqual([
+        { id: "colony", opts: { sessionId: "ses_split", pane: "split" } },
+        { id: "colony", opts: { sessionId: "ses_split" } },
+      ]);
+
+      // Toggling preferSplitPane to false via settings page uses pane: "side"
+      harness.setRejectOpenPanelPane(false);
+      const settingsTree = harness.settingsPages[0]!.render(mockView);
+      const splitSwitch = findUiNode(
+        settingsTree,
+        (node, props) => node.type === "switch" && props.key === "colony-board.preferSplitPane.switch",
+      );
+      expect(splitSwitch).toBeDefined();
+      expect(getNodeProps(splitSwitch!).checked).toBe(true);
+      (getNodeProps(splitSwitch!).onChange as (ev: { checked: boolean }) => void)({ checked: false });
+
+      harness.openedPanels.length = 0;
+      openCmd.run();
+      expect(harness.openedPanels).toEqual([
+        { id: "colony", opts: { sessionId: "ses_split", pane: "side" } },
+      ]);
+
+      // panel.onFocus triggers refresh
+      const panel = harness.panels[0]!;
+      expect(typeof panel.onFocus).toBe("function");
+      const callsBeforeFocus = listColoniesCalls;
+      panel.onFocus();
+      await flushMicrotasks();
+      expect(listColoniesCalls).toBeGreaterThan(callsBeforeFocus);
+
+      // While Embeds.CreateAsync is pending (creating === true), renders colony-embed-loading skeleton
+      const loadingTree = panel.render(mockView);
+      const loadingSkeleton = findUiNode(
+        loadingTree,
+        (_node, props) => props.key === "colony-embed-loading",
+      );
+      expect(loadingSkeleton).toBeDefined();
+      expect(JSON.stringify(loadingSkeleton)).toContain("Loading Colony Board...");
+
+      // Resolving CreateAsync transitions to the ready embed view
+      expect(resolveEmbedCreate).not.toBeNull();
+      resolveEmbedCreate!("embed_1");
+      await flushMicrotasks();
+      const readyTree = panel.render(mockView);
+      expect(
+        findUiNode(readyTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+      expect(
+        findUiNode(readyTree, (node, props) => node.type === "embed" && props.key === "colony-board-embed"),
+      ).toBeDefined();
+
+      // Clicking colony-expand expands via Layout.ResizeSide and restores saved width on second click
+      const expandBtn = findUiNode(
+        readyTree,
+        (node, props) => node.type === "button" && props.key === "colony-expand",
+      );
+      expect(expandBtn).toBeDefined();
+      expect(getNodeProps(expandBtn!).icon).toBe("expand");
+      (getNodeProps(expandBtn!).onPress as () => void)();
+      expect(harness.resizedSideWidths).toEqual([840]);
+
+      const expandedPanelTree = panel.render(mockView);
+      const collapseBtn = findUiNode(
+        expandedPanelTree,
+        (node, props) => node.type === "button" && props.key === "colony-expand",
+      );
+      expect(collapseBtn).toBeDefined();
+      expect(getNodeProps(collapseBtn!).icon).toBe("collapse");
+      (getNodeProps(collapseBtn!).onPress as () => void)();
+      expect(harness.resizedSideWidths).toEqual([840, 520]);
+
+      const restoredPanelTree = panel.render(mockView);
+      const restoredBtn = findUiNode(
+        restoredPanelTree,
+        (node, props) => node.type === "button" && props.key === "colony-expand",
+      );
+      expect(getNodeProps(restoredBtn!).icon).toBe("expand");
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("shell policy pill toggles Ask/Turbo via setAutoAllowShell with error rollback, and Turbo/split/monitor switches render across dialogs and settings", async () => {
+    const uiMock = createUiMock();
+    const pluginMock = {
+      defineWindow(fn: (ctx: unknown) => void) {
+        return fn;
+      },
+    };
+    const initExport = loadGuiCommonJs(join(GUI_DIR, "init.js"), {
+      "@opencode/plugin": pluginMock,
+      "@opencode/ui": uiMock,
+    }) as (ctx: unknown) => void;
+
+    let failShellRpc = false;
+    const rpcCalls: Array<{ method: string; input: Record<string, unknown> }> = [];
+    let serverAutoAllowShell = false;
+    let serverAutoSpawnMonitor = false;
+
+    const harness = createMockWindowContext({
+      session: { id: "ses_shell", directory: "/tmp/test-repo" },
+      rpcHandler: async (_pluginId, method, input) => {
+        rpcCalls.push({ method, input });
+        if (method === "listColonies") {
+          return {
+            ok: true,
+            json: {
+              output: {
+                colonies: [{ id: "sw_1", title: "Shell Colony", status: "running" }],
+              },
+            },
+          };
+        }
+        if (method === "getColonySnapshot") {
+          return {
+            ok: true,
+            json: {
+              output: {
+                colony: { id: "sw_1", title: "Shell Colony", status: "running" },
+                boardUrl: "http://127.0.0.1:43123/",
+                autoAllowShell: serverAutoAllowShell,
+                autoSpawnMonitor: serverAutoSpawnMonitor,
+                members: [],
+                board_posts: [],
+                file_locks: [],
+              },
+            },
+          };
+        }
+        if (method === "getRoleConfig") {
+          return {
+            ok: true,
+            json: {
+              output: {
+                autoSpawnVerifier: true,
+                autoSpawnMonitor: serverAutoSpawnMonitor,
+                autoAllowShell: serverAutoAllowShell,
+                roleModels: {},
+                models: [],
+              },
+            },
+          };
+        }
+        if (method === "setAutoAllowShell") {
+          if (failShellRpc) {
+            return { ok: false, status: 500, error: "permission store failed" };
+          }
+          serverAutoAllowShell = Boolean(input.enabled);
+          return { ok: true, json: { output: { autoAllowShell: serverAutoAllowShell } } };
+        }
+        if (method === "setAutoSpawnMonitor") {
+          serverAutoSpawnMonitor = Boolean(input.enabled);
+          return { ok: true, json: { output: { autoSpawnMonitor: serverAutoSpawnMonitor } } };
+        }
+        return { ok: true, json: { output: {} } };
+      },
+    });
+
+    try {
+      initExport(harness.ctx);
+      await flushMicrotasks();
+
+      const shellPill = harness.composerPills.find((p) => p.id === "colony-shell-policy-pill")!;
+      expect(shellPill).toBeDefined();
+
+      // Default state renders "Shell: Ask"
+      const askState = shellPill.show({ directory: "/tmp/test-repo" });
+      expect(askState).toBeDefined();
+      expect(askState.label).toBe("Shell: Ask");
+      expect(askState.tone).toBeUndefined();
+      expect(Array.isArray(askState.rows)).toBe(true);
+
+      // Selecting Turbo row invokes setAutoAllowShell(true) and updates label to "Shell: Turbo"
+      const turboRow = askState.rows.find((r: { id: string }) => r.id === "turbo");
+      expect(turboRow).toBeDefined();
+      turboRow.run();
+      await flushMicrotasks();
+
+      expect(rpcCalls).toContainEqual({ method: "setAutoAllowShell", input: { enabled: true } });
+      const turboState = shellPill.show({ directory: "/tmp/test-repo" });
+      expect(turboState.label).toBe("Shell: Turbo");
+      expect(turboState.tone).toBe("accent");
+
+      // Selecting Ask row when RPC fails rolls back to Turbo and shows an error toast
+      failShellRpc = true;
+      const toastsBefore = harness.toasts.length;
+      const askRow = turboState.rows.find((r: { id: string }) => r.id === "ask");
+      expect(askRow).toBeDefined();
+      askRow.run();
+      await flushMicrotasks();
+
+      expect(shellPill.show({ directory: "/tmp/test-repo" }).label).toBe("Shell: Turbo");
+      expect(harness.toasts.length).toBeGreaterThan(toastsBefore);
+
+      // Selecting Ask row when RPC succeeds updates back to "Shell: Ask"
+      failShellRpc = false;
+      askRow.run();
+      await flushMicrotasks();
+      expect(shellPill.show({ directory: "/tmp/test-repo" }).label).toBe("Shell: Ask");
+
+      const mockView = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+
+      // Turbo switch renders in colony-control
+      harness.composerPills[0]!.run({ directory: "/tmp/test-repo" });
+      await flushMicrotasks();
+      const controlDialog = harness.dialogs.find((d) => d.id === "colony-control")!;
+      const controlTree = controlDialog.render(mockView);
+      const controlSwitch = findUiNode(
+        controlTree,
+        (node, props) => node.type === "switch" && props.key === "control-shell-policy-switch",
+      );
+      expect(controlSwitch).toBeDefined();
+      expect(getNodeProps(controlSwitch!).checked).toBe(false);
+
+      // Turbo switch renders in colony-onboarding
+      const setupCmd = harness.commands.find((c) => c.id === "setup-models")!;
+      setupCmd.run();
+      await flushMicrotasks();
+      const onboardingDialog = harness.dialogs.find((d) => d.id === "colony-onboarding")!;
+      const onboardingTree = onboardingDialog.render(mockView);
+      const onboardingSwitch = findUiNode(
+        onboardingTree,
+        (node, props) => node.type === "switch" && props.key === "colony-onboard-shell-policy-switch",
+      );
+      expect(onboardingSwitch).toBeDefined();
+      expect(getNodeProps(onboardingSwitch!).checked).toBe(false);
+
+      // Turbo, preferSplitPane, and autoSpawnMonitor switches render in colony-board settings page
+      const settingsTree = harness.settingsPages[0]!.render(mockView);
+      const settingsTurboSwitch = findUiNode(
+        settingsTree,
+        (node, props) => node.type === "switch" && props.key === "colony-board.autoAllowShell.switch",
+      );
+      const settingsSplitSwitch = findUiNode(
+        settingsTree,
+        (node, props) => node.type === "switch" && props.key === "colony-board.preferSplitPane.switch",
+      );
+      const settingsMonitorSwitch = findUiNode(
+        settingsTree,
+        (node, props) => node.type === "switch" && props.key === "colony-board.autoSpawnMonitor.switch",
+      );
+      expect(settingsTurboSwitch).toBeDefined();
+      expect(settingsSplitSwitch).toBeDefined();
+      expect(settingsMonitorSwitch).toBeDefined();
+
+      // Toggling autoSpawnMonitor switch invokes setAutoSpawnMonitor RPC
+      (getNodeProps(settingsMonitorSwitch!).onChange as (ev: { checked: boolean }) => void)({
+        checked: true,
+      });
+      await flushMicrotasks();
+      expect(rpcCalls).toContainEqual({ method: "setAutoSpawnMonitor", input: { enabled: true } });
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("in-chat deep links: colony-board-link matching & pinning, colony-open-board-link footer gating, and open-colony-board message menu", async () => {
+    const uiMock = createUiMock();
+    const pluginMock = {
+      defineWindow(fn: (ctx: unknown) => void) {
+        return fn;
+      },
+    };
+    const initExport = loadGuiCommonJs(join(GUI_DIR, "init.js"), {
+      "@opencode/plugin": pluginMock,
+      "@opencode/ui": uiMock,
+    }) as (ctx: unknown) => void;
+
+    const snapshotInputs: Array<Record<string, unknown>> = [];
+    const harness = createMockWindowContext({
+      session: { id: "ses_links", directory: "/tmp/test-repo" },
+      turnsBySession: {
+        ses_links: [
+          { role: "user", messageId: "msg_1" },
+          { role: "assistant", messageId: "msg_2" },
+          { role: "user", messageId: "msg_3" },
+          { role: "assistant", messageId: "msg_4" },
+        ],
+      },
+      rpcHandler: async (_pluginId, method, input) => {
+        if (method === "listColonies") {
+          return {
+            ok: true,
+            json: {
+              output: {
+                colonies: [
+                  { id: "sw_1", title: "Primary Colony", status: "running" },
+                  { id: "sw_42", title: "Pinned Colony 42", status: "running" },
+                  { id: "sw_99", title: "Loopback Colony 99", status: "running" },
+                ],
+              },
+            },
+          };
+        }
+        if (method === "getColonySnapshot") {
+          snapshotInputs.push(input);
+          const id = typeof input.colonyId === "string" ? input.colonyId : "sw_1";
+          return {
+            ok: true,
+            json: {
+              output: {
+                colony: { id, title: `Colony ${id}`, status: "running" },
+                boardUrl: "http://127.0.0.1:43123/",
+                members: [],
+                board_posts: [],
+                file_locks: [],
+              },
+            },
+          };
+        }
+        return { ok: true, json: { output: {} } };
+      },
+    });
+
+    try {
+      initExport(harness.ctx);
+      await flushMicrotasks();
+
+      // 1. colony-board-link matches colony://board/<id> and active loopback board origin
+      const linkHandler = harness.linkHandlers.find((h) => h.id === "colony-board-link")!;
+      expect(linkHandler).toBeDefined();
+      expect(linkHandler.exists()).toBe(true);
+      expect(linkHandler.match({ href: "colony://board/sw_42" })).toBe(true);
+      expect(linkHandler.match({ href: "colony://board" })).toBe(true);
+      expect(linkHandler.match({ href: "http://127.0.0.1:43123/?colonyId=sw_99" })).toBe(true);
+      expect(linkHandler.match({ href: "http://127.0.0.1:43123" })).toBe(true);
+      expect(linkHandler.match({ href: "http://127.0.0.1:59999/" })).toBe(false);
+      expect(linkHandler.match({ href: "https://example.com/board" })).toBe(false);
+
+      // Opening colony://board/sw_42 opens panel and pins sw_42
+      linkHandler.open({ href: "colony://board/sw_42" });
+      await flushMicrotasks();
+      expect(harness.openedPanels).toContainEqual({
+        id: "colony",
+        opts: { sessionId: "ses_links", pane: "split" },
+      });
+      expect(snapshotInputs).toContainEqual({ colonyId: "sw_42" });
+
+      // Opening loopback URL with ?colonyId=sw_99 pins sw_99
+      linkHandler.open({ href: "http://127.0.0.1:43123/?colonyId=sw_99" });
+      await flushMicrotasks();
+      expect(snapshotInputs).toContainEqual({ colonyId: "sw_99" });
+
+      // 2. colony-open-board-link (session.message.footer) renders ONLY on completed last assistant turn
+      const footerSlotIdx = harness.slots.findIndex((s) => s.id === "colony-open-board-link");
+      expect(footerSlotIdx).toBeGreaterThanOrEqual(0);
+      const footerSlot = harness.slots[footerSlotIdx]!;
+      const footerContrib = harness.slotContribs[footerSlotIdx]!;
+      expect(footerSlot.at).toBe("session.message.footer");
+
+      const mockView = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+      // Non-last assistant turn -> null
+      expect(
+        footerSlot.render(mockView, {
+          sessionId: "ses_links",
+          messageId: "msg_2",
+          completed: true,
+        }),
+      ).toBeNull();
+      // Incomplete last assistant turn -> null
+      expect(
+        footerSlot.render(mockView, {
+          sessionId: "ses_links",
+          messageId: "msg_4",
+          completed: false,
+        }),
+      ).toBeNull();
+      // Wrong session -> null
+      expect(
+        footerSlot.render(mockView, {
+          sessionId: "ses_other",
+          messageId: "msg_4",
+          completed: true,
+        }),
+      ).toBeNull();
+
+      // Completed last assistant turn of active colony session -> renders button & opens board on press
+      const footerBtn = footerSlot.render(mockView, {
+        sessionId: "ses_links",
+        messageId: "msg_4",
+        completed: true,
+      });
+      expect(footerBtn).not.toBeNull();
+      expect(getNodeProps(footerBtn).key).toBe("colony-chat-open-board-msg_4");
+      expect(getNodeProps(footerBtn).text).toBe("Open Colony Board");
+
+      harness.openedPanels.length = 0;
+      (getNodeProps(footerBtn).onPress as () => void)();
+      expect(harness.openedPanels).toEqual([
+        { id: "colony", opts: { sessionId: "ses_links", pane: "split" } },
+      ]);
+
+      // Timeline.Changed refreshes the footer slot
+      const refreshesBefore = footerContrib._refreshes();
+      harness.setTurns("ses_links", [
+        { role: "user", messageId: "msg_1" },
+        { role: "assistant", messageId: "msg_2" },
+        { role: "user", messageId: "msg_3" },
+        { role: "assistant", messageId: "msg_4" },
+        { role: "assistant", messageId: "msg_5" },
+      ]);
+      expect(footerContrib._refreshes()).toBeGreaterThan(refreshesBefore);
+      expect(
+        footerSlot.render(mockView, {
+          sessionId: "ses_links",
+          messageId: "msg_4",
+          completed: true,
+        }),
+      ).toBeNull();
+      expect(
+        footerSlot.render(mockView, {
+          sessionId: "ses_links",
+          messageId: "msg_5",
+          completed: true,
+        }),
+      ).not.toBeNull();
+
+      // 3. open-colony-board (session.message menu item) opens the board when active
+      const msgMenu = harness.menuItems.find(
+        (m) => m.menu === "session.message" && m.id === "open-colony-board",
+      )!;
+      expect(msgMenu).toBeDefined();
+      expect(msgMenu.when()).toBe(true);
+      harness.openedPanels.length = 0;
+      msgMenu.run();
+      expect(harness.openedPanels).toEqual([
+        { id: "colony", opts: { sessionId: "ses_links", pane: "split" } },
+      ]);
+
+      // After session_exited, footer renders null and message menu when() is false
+      harness.eventSignals.get("rpc.local.opencode-colony.changed")!.Fire({
+        data: { data: { reason: "session_exited", colonyId: "sw_1", handle: "ses_links" } },
+      });
+      expect(
+        footerSlot.render(mockView, {
+          sessionId: "ses_links",
+          messageId: "msg_5",
+          completed: true,
+        }),
+      ).toBeNull();
+      expect(msgMenu.when()).toBe(false);
     } finally {
       harness.disposing.Fire();
     }

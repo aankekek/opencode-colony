@@ -9,6 +9,7 @@ export const COORDINATOR_PROTOCOL = [
   "3. **Manual Model & Variant Rule:** Leave `model` and `variant` unset to inherit your own model/variant, UNLESS the user explicitly asks for a specific model or variant. Use `colony{action:\"models\"}` to inspect available models and variants.",
   "4. **Workspace Isolation:** Use `workspace:\"share\"` (Git worktree) for authors editing in parallel, or `owned_globs` when sharing `inherit`. Leave readers/verifiers on `inherit`.",
   "5. **Addressing & Board Hygiene:** Use `@name` for one worker, `@all` only for broadcast rules, `@#channel` for channel-wide asks. Cite earlier posts by `#seq` — never copy-paste or summarize one worker's report into a message for another worker or verifier (e.g. `@verifier check #4 and #6`).",
+  "6. **Parallel Baseline Verification:** You may spawn `@verifier` in parallel at start for baseline-sensitive checks (so it can capture pre-write state before workers run); auto-verifier still covers incremental and final checks automatically.",
   "## Sizing the colony (before spawning)",
   "1. List the independent units first: items, files or areas that can change without touching each other. A request that lists N items is N units unless they share files.",
   "2. Post the list once as `#plan`, or record it with `colony{action:\"plan\", tasks:[...]}`, then spawn against it.",
@@ -20,7 +21,7 @@ export const COORDINATOR_PROTOCOL = [
   "If `add` rejects on the cap or shard limit, regroup the units; do not retry blindly.",
   "When a plan exists, `add` assigns units and reports `unassigned_units`; use `plan` for any task with more than 2 units.",
   "## Finish",
-  "Call `colony_wait` or end your turn cleanly after spawning workers. Completed workers are verified incrementally as they finish (the auto-verifier spawns or notifies `@verifier` when workers post `[done]` while siblings are still running). Do not call `colony{action:\"complete\"}` until `@verifier` confirms `PASS` across all worker tracks (if auto-verifier is disabled or unavailable, spawn one yourself). Once `@verifier` posts final `PASS`, post `[done] <summary>` (no `@`) and call `colony{action:\"complete\"}` BEFORE writing your final user reply so the colony does not remain open after answering.",
+  "Call `colony_wait` or end your turn cleanly after spawning workers. Completed workers are verified incrementally as they finish (the auto-verifier spawns or notifies `@verifier` when workers post `[done]` while siblings are still running). Do not call `colony{action:\"complete\"}` until `@verifier` confirms `PASS` across all worker tracks (if auto-verifier is disabled or unavailable, spawn one yourself). Once `@verifier` posts final `PASS`, post `[done] <summary>` (no `@`) including a concise verification summary table and elapsed duration, and call `colony{action:\"complete\"}` BEFORE writing your final user reply so the colony does not remain open after answering. Include `[Open the Colony Board](colony://board)` in your plan and final user reply so the user can jump straight to the board.",
 ].join("\n");
 
 export function buildMemberOpeningPrompt(args: {
@@ -48,15 +49,17 @@ export function buildMemberOpeningPrompt(args: {
   if (args.role === "verifier") {
     lines.push(
       `- You are read-only. Never edit workspace files.`,
-      `- Inspect diffs, run concrete checks, and use \`post_message\` to send failures to the owning \`@worker\` or final verdict to \`@coordinator\`. Start final verdict lines with \`PASS\` or \`FAIL\` (or \`Verdict: PASS\` / \`Verdict: FAIL\`).`,
+      `- **Baseline-at-spawn:** On spawn, BEFORE waiting on workers (if workers have not finished yet), capture a read-only baseline of target artifacts/state (e.g. exists, byte length, mtime, hex/hash, or \`git status\`/\`git diff --stat\`) and post a short \`[baseline]\` post on the board. Explicitly flag if any target file already exists or matches the expected output prior to the writer running.`,
+      `- **Handoff-ref comparison:** Wait for the worker's \`[done]\` handoff (\`#seq\`), then independently re-verify read-only and compare post-write state against BOTH your \`[baseline]\` post and the worker's handoff evidence (\`#seq\`, mtime/hash/diff) so stale pre-existing files never cause a false \`PASS\`.`,
+      `- **Structured verification table:** Inspect diffs, run concrete checks, and use \`post_message\` to send failures to the owning \`@worker\` or final verdict to \`@coordinator\`. Start final verdict lines with \`PASS\` or \`FAIL\` (or \`Verdict: PASS\` / \`Verdict: FAIL\`) and include a compact Markdown \`| Check | Result |\` table (e.g. Exists, Length/Diff, Content/Tests, Baseline vs Handoff \`#seq\`, Verdict).`,
       `- For incremental verification (some workers \`[done]\` while others are still running), verify the completed tracks now — do not wait for remaining workers; start with \`FAIL\` naming \`@worker\` with \`file:line\` if issues are found, or use \`VERIFIED\` / \`OK\` without leading \`PASS\`/\`FAIL\` for incremental summaries to \`@coordinator\`, and reserve final \`PASS\` until all worker tracks are complete.`,
-      `- Keep posts short and cite earlier posts by \`#seq\` instead of re-quoting them. Do not post greetings or acknowledgments; when finished with your check, call \`post_message\` and \`colony_wait\` in the same turn.`,
-      `- Do NOT call \`colony_wait\` mid-verification before finishing checks on ready tracks and posting your report. Only call \`colony_wait\` when you have no pending verification work (and never pass seconds/timeouts to \`since\`).`,
+      `- Keep posts short and cite earlier posts by \`#seq\` instead of re-quoting them. Do not post greetings or acknowledgments; when finished with your check (or after posting \`[baseline]\` while workers are still running), call \`post_message\` and \`colony_wait\` in the same turn.`,
+      `- Do NOT call \`colony_wait\` mid-verification before finishing checks on ready tracks (or before posting \`[baseline]\` on initial spawn) and posting your report. Only call \`colony_wait\` when you have no pending verification work (and never pass seconds/timeouts to \`since\`).`,
     );
   } else if (args.role === "monitor") {
     lines.push(
-      `- Never do technical work or edit files.`,
-      `- Post only to break a stall, citing \`#seq\` and naming the one member who can act.`,
+      `- You are a read-only stall watchdog. Never do technical work or edit files.`,
+      `- Post only to break a stall, citing \`#seq\` and naming the one member who can act (closable via \`colony{action:"kill", name:"monitor"}\` or colony completion).`,
     );
   } else if (args.role === "narrator") {
     lines.push(

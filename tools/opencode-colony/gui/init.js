@@ -52,6 +52,13 @@ module.exports = plugin.defineWindow((ctx) => {
   const System = ctx.GetService("System");
   const Embeds = ctx.GetService("Embeds");
   const Browser = ctx.GetService("Browser");
+  /** @type {TimelineService | null} */
+  let Timeline = null;
+  try {
+    Timeline = ctx.GetService("Timeline");
+  } catch {
+    // Timeline service optional in older/mocked contexts
+  }
 
   /** @type {ScriptSignal<[]>} */
   const changed = ctx.CreateSignal();
@@ -80,6 +87,8 @@ module.exports = plugin.defineWindow((ctx) => {
   /** @type {ColonyRpcStatus} */
   let rpcStatus = { state: "connected" };
   let autoSpawnVerifier = true;
+  let autoSpawnMonitor = false;
+  let autoAllowShell = false;
   let refreshSeq = 0;
   let consecutiveRpcFailures = 0;
   let refreshInFlight = false;
@@ -108,9 +117,15 @@ module.exports = plugin.defineWindow((ctx) => {
   /** @type {Contribution | null} */
   let composerPillContrib = null;
   /** @type {Contribution | null} */
+  let shellPolicyPillContrib = null;
+  /** @type {Contribution | null} */
   let menuContrib = null;
   /** @type {Contribution | null} */
+  let messageMenuContrib = null;
+  /** @type {Contribution | null} */
   let bottomSlotContrib = null;
+  /** @type {Contribution | null} */
+  let messageFooterContrib = null;
   /** @type {(() => void) | null} */
   let resetEmbed = null;
 
@@ -170,11 +185,14 @@ module.exports = plugin.defineWindow((ctx) => {
     return [
       activeForThisSession() ? "1" : "0",
       s.sidebarShow ? "1" : "0",
+      s.preferSplitPane ? "1" : "0",
       s.pillbarShow ? "1" : "0",
       s.showWhenIdle ? "1" : "0",
       s.composerPill ? "1" : "0",
       s.bottomStrip ? "1" : "0",
       s.withSidePanel ? "1" : "0",
+      autoAllowShell ? "1" : "0",
+      autoSpawnMonitor ? "1" : "0",
       panelState,
       lastSnapshotSignature,
       rpcStatus.state,
@@ -188,8 +206,11 @@ module.exports = plugin.defineWindow((ctx) => {
     if (panelContrib) panelContrib.Refresh();
     if (titlebarContrib) titlebarContrib.Refresh();
     if (composerPillContrib) composerPillContrib.Refresh();
+    if (shellPolicyPillContrib) shellPolicyPillContrib.Refresh();
     if (menuContrib) menuContrib.Refresh();
+    if (messageMenuContrib) messageMenuContrib.Refresh();
     if (bottomSlotContrib) bottomSlotContrib.Refresh();
+    if (messageFooterContrib) messageFooterContrib.Refresh();
   }
 
   /**
@@ -421,6 +442,19 @@ module.exports = plugin.defineWindow((ctx) => {
         }
       }
 
+      if (snap && typeof snap.autoAllowShell === "boolean" && autoAllowShell !== snap.autoAllowShell) {
+        autoAllowShell = snap.autoAllowShell;
+        stateChanged = true;
+      }
+      if (
+        snap &&
+        typeof snap.autoSpawnMonitor === "boolean" &&
+        autoSpawnMonitor !== snap.autoSpawnMonitor
+      ) {
+        autoSpawnMonitor = snap.autoSpawnMonitor;
+        stateChanged = true;
+      }
+
       if (rpcStatus.state !== "connected") {
         rpcStatus = { state: "connected" };
         stateChanged = true;
@@ -435,11 +469,28 @@ module.exports = plugin.defineWindow((ctx) => {
         .then((rawCfg) => {
           applyIfCurrent(mySeq, refreshSeq, () => {
             const cfg = unwrapRpcOutput(rawCfg);
+            let cfgChanged = false;
             if (cfg && typeof cfg.autoSpawnVerifier === "boolean") {
               if (autoSpawnVerifier !== cfg.autoSpawnVerifier) {
                 autoSpawnVerifier = cfg.autoSpawnVerifier;
-                changed.Fire();
+                cfgChanged = true;
               }
+            }
+            if (cfg && typeof cfg.autoSpawnMonitor === "boolean") {
+              if (autoSpawnMonitor !== cfg.autoSpawnMonitor) {
+                autoSpawnMonitor = cfg.autoSpawnMonitor;
+                cfgChanged = true;
+              }
+            }
+            if (cfg && typeof cfg.autoAllowShell === "boolean") {
+              if (autoAllowShell !== cfg.autoAllowShell) {
+                autoAllowShell = cfg.autoAllowShell;
+                cfgChanged = true;
+              }
+            }
+            if (cfgChanged) {
+              changed.Fire();
+              refreshSurfaces();
             }
           });
         })
@@ -512,8 +563,9 @@ module.exports = plugin.defineWindow((ctx) => {
 
   /**
    * @param {boolean} [toggleIfVisible]
+   * @param {string} [overrideColonyId]
    */
-  function openColonyPanel(toggleIfVisible) {
+  function openColonyPanel(toggleIfVisible, overrideColonyId) {
     if (!getSettings().sidebarShow) {
       Toast.Show({ title: "Colony side tab is disabled in Colony Board settings." });
       return;
@@ -522,6 +574,12 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!sid) {
       Toast.Show({ title: "Open a session first to view the Colony Board." });
       return;
+    }
+    if (typeof overrideColonyId === "string" && overrideColonyId) {
+      userPinnedColonyId = overrideColonyId;
+      selectedColonyId = overrideColonyId;
+      changed.Fire();
+      void refresh();
     }
     if (toggleIfVisible && Layout.PanelState(COLONY_PANEL_ID, sid) === "visible") {
       Layout.HidePanel(COLONY_PANEL_ID, { sessionId: sid });
@@ -535,8 +593,127 @@ module.exports = plugin.defineWindow((ctx) => {
         // Ignore prepare errors
       }
     }
-    Layout.OpenPanel(COLONY_PANEL_ID, { sessionId: sid });
+    /** @type {ResolvedPanelPane} */
+    const pane = getSettings().preferSplitPane ? "split" : "side";
+    try {
+      Layout.OpenPanel(COLONY_PANEL_ID, { sessionId: sid, pane });
+    } catch {
+      Layout.OpenPanel(COLONY_PANEL_ID, { sessionId: sid });
+    }
     refreshSurfaces();
+  }
+
+  /**
+   * Extract `http://127.0.0.1:<port>/` origin prefix from `boardUrl` when loopback.
+   *
+   * @param {string} url
+   * @returns {string}
+   */
+  function extractLoopbackOriginPrefix(url) {
+    if (typeof url !== "string" || !url) return "";
+    const m = /^(http:\/\/127\.0\.0\.1:\d+)(?:\/|$)/i.exec(url);
+    return m ? `${m[1]}/` : "";
+  }
+
+  /**
+   * Extract an optional `<colonyId>` from `colony://board/<id>` or `?colonyId=<id>`.
+   *
+   * @param {string} href
+   * @returns {string | undefined}
+   */
+  function extractColonyIdFromHref(href) {
+    if (typeof href !== "string" || !href) return undefined;
+    const hashIdx = href.indexOf("#");
+    const noHash = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
+    const qIdx = noHash.indexOf("?");
+    const beforeQuery = qIdx >= 0 ? noHash.slice(0, qIdx) : noHash;
+    const query = qIdx >= 0 ? noHash.slice(qIdx + 1) : "";
+
+    if (query) {
+      const parts = query.split("&");
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        if (!part) continue;
+        const eq = part.indexOf("=");
+        const key = eq >= 0 ? part.slice(0, eq) : part;
+        if (key === "colonyId" && eq >= 0) {
+          const rawVal = part.slice(eq + 1);
+          if (rawVal) {
+            try {
+              return decodeURIComponent(rawVal.replace(/\+/g, " "));
+            } catch {
+              return rawVal;
+            }
+          }
+        }
+      }
+    }
+
+    const pathMatch = /^colony:\/\/board\/([^/?#]+)/i.exec(beforeQuery);
+    if (pathMatch && pathMatch[1]) {
+      try {
+        return decodeURIComponent(pathMatch[1]);
+      } catch {
+        return pathMatch[1];
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * @param {boolean} enabled
+   */
+  async function setAutoAllowShell(enabled) {
+    const next = Boolean(enabled);
+    const prev = autoAllowShell;
+    autoAllowShell = next;
+    changed.Fire();
+    refreshSurfaces();
+    try {
+      const res = await callRpc("setAutoAllowShell", { enabled: next });
+      if (res && typeof res.autoAllowShell === "boolean") {
+        autoAllowShell = res.autoAllowShell;
+        changed.Fire();
+        refreshSurfaces();
+      }
+    } catch (err) {
+      autoAllowShell = prev;
+      changed.Fire();
+      refreshSurfaces();
+      Toast.Show({
+        title: "Failed to update Auto-allow colony shell",
+        description: err instanceof Error ? err.message : String(err),
+        variant: "error",
+      });
+    }
+  }
+
+  /**
+   * @param {boolean} enabled
+   */
+  async function setAutoSpawnMonitor(enabled) {
+    const next = Boolean(enabled);
+    const prev = autoSpawnMonitor;
+    autoSpawnMonitor = next;
+    changed.Fire();
+    refreshSurfaces();
+    try {
+      const res = await callRpc("setAutoSpawnMonitor", { enabled: next });
+      if (res && typeof res.autoSpawnMonitor === "boolean") {
+        autoSpawnMonitor = res.autoSpawnMonitor;
+        changed.Fire();
+        refreshSurfaces();
+      }
+    } catch (err) {
+      autoSpawnMonitor = prev;
+      changed.Fire();
+      refreshSurfaces();
+      Toast.Show({
+        title: "Failed to update Auto-spawn monitor",
+        description: err instanceof Error ? err.message : String(err),
+        variant: "error",
+      });
+    }
   }
 
   function openColonySettings() {
@@ -612,6 +789,8 @@ module.exports = plugin.defineWindow((ctx) => {
     changed,
     modelPicker,
     loadRoleConfig,
+    getAutoAllowShell: () => autoAllowShell,
+    onToggleAutoAllowShell: setAutoAllowShell,
     onApplyModels: async (/** @type {Record<string, string | undefined>} */ selections) => {
       /** @type {string[]} */
       const errors = [];
@@ -648,10 +827,12 @@ module.exports = plugin.defineWindow((ctx) => {
         snapshot,
         counts,
         isBuzzing: isColonyBuzzing(snapshot, counts),
+        autoAllowShell,
       };
     },
     loadRoleConfig,
     onSetRoleModel: setRoleModel,
+    onToggleAutoAllowShell: setAutoAllowShell,
     onOpenBoard: () => openColonyPanel(false),
     onOpenSetupWizard: () => {
       Dialog.Close();
@@ -738,6 +919,8 @@ module.exports = plugin.defineWindow((ctx) => {
       rpcStatus,
       colonyCount: colonies.length,
       autoSpawnVerifier,
+      autoSpawnMonitor,
+      autoAllowShell,
     }),
     updateSetting,
     onToggleAutoSpawnVerifier: async (enabled) => {
@@ -760,6 +943,8 @@ module.exports = plugin.defineWindow((ctx) => {
         });
       }
     },
+    onToggleAutoSpawnMonitor: setAutoSpawnMonitor,
+    onToggleAutoAllowShell: setAutoAllowShell,
     onRefresh: () => {
       void refresh();
     },
@@ -840,6 +1025,113 @@ module.exports = plugin.defineWindow((ctx) => {
     },
   });
 
+  shellPolicyPillContrib = ctx.AddComposerPill({
+    id: "colony-shell-policy-pill",
+    order: 2,
+    show(props) {
+      if (props.directory) {
+        mountedDirectory = props.directory;
+      }
+      if (!activeForThisSession()) return undefined;
+      if (!getSettings().composerPill) return undefined;
+      return {
+        icon: "shield",
+        label: autoAllowShell ? "Shell: Turbo" : "Shell: Ask",
+        ...(autoAllowShell ? { tone: /** @type {Tone} */ ("accent") } : {}),
+        title: "Colony worker shell approval policy (scoped to this workspace)",
+        rows: [
+          {
+            id: "ask",
+            label: autoAllowShell
+              ? "Ask before shell commands"
+              : "Ask before shell commands (Active)",
+            icon: "shield",
+            run: () => {
+              void setAutoAllowShell(false);
+            },
+          },
+          {
+            id: "turbo",
+            label: autoAllowShell
+              ? "Turbo — Auto-allow colony shell (Active)"
+              : "Turbo — Auto-allow colony shell (This workspace)",
+            icon: "shield",
+            tone: "accent",
+            run: () => {
+              void setAutoAllowShell(true);
+            },
+          },
+        ],
+      };
+    },
+  });
+
+  if (typeof ctx.AddLinkHandler === "function") {
+    ctx.AddLinkHandler({
+      id: "colony-board-link",
+      priority: 100,
+      match(link) {
+        if (!link || typeof link.href !== "string") return false;
+        if (/^colony:\/\/board(?:\/|$|\?)/i.test(link.href)) return true;
+        const originPrefix = extractLoopbackOriginPrefix(boardUrl);
+        if (originPrefix) {
+          const lowerHref = link.href.toLowerCase();
+          const lowerPrefix = originPrefix.toLowerCase();
+          if (
+            lowerHref.startsWith(lowerPrefix) ||
+            lowerHref === lowerPrefix.slice(0, -1)
+          ) {
+            return true;
+          }
+        }
+        return false;
+      },
+      exists() {
+        return true;
+      },
+      open(link) {
+        const extractedId = link && typeof link.href === "string"
+          ? extractColonyIdFromHref(link.href)
+          : undefined;
+        openColonyPanel(false, extractedId);
+      },
+    });
+  }
+
+  messageFooterContrib = ctx.AddSlot({
+    id: "colony-open-board-link",
+    at: "session.message.footer",
+    render(view, props) {
+      if (!activeForThisSession()) return null;
+      if (!props || !props.completed) return null;
+      if (props.sessionId !== currentSessionId()) return null;
+      if (Timeline && typeof Timeline.Turns === "function") {
+        const turns = Timeline.Turns(props.sessionId);
+        if (Array.isArray(turns) && turns.length > 0) {
+          let lastAssistantId = "";
+          for (let i = turns.length - 1; i >= 0; i--) {
+            const t = turns[i];
+            if (t && t.role === "assistant" && t.messageId) {
+              lastAssistantId = t.messageId;
+              break;
+            }
+          }
+          if (lastAssistantId && props.messageId !== lastAssistantId) {
+            return null;
+          }
+        }
+      }
+      return ui.button({
+        key: "colony-chat-open-board-" + props.messageId,
+        icon: "colony",
+        text: "Open Colony Board",
+        size: "small",
+        variant: "ghost",
+        onPress: view.Handler(() => openColonyPanel(false)),
+      });
+    },
+  });
+
   bottomSlotContrib = ctx.AddSlot({
     id: "bottom-strip",
     at: "window.bottom",
@@ -887,6 +1179,15 @@ module.exports = plugin.defineWindow((ctx) => {
     description: "Open live Colony Board",
     when: () => activeForThisSession(),
     opened: (sid) => Layout.PanelState(COLONY_PANEL_ID, sid) !== "closed",
+    run: () => openColonyPanel(false),
+  });
+
+  messageMenuContrib = ctx.AddMenuItem({
+    menu: "session.message",
+    id: "open-colony-board",
+    title: "Open Colony Board",
+    icon: "colony",
+    when: () => activeForThisSession(),
     run: () => openColonyPanel(false),
   });
 
@@ -966,6 +1267,12 @@ module.exports = plugin.defineWindow((ctx) => {
   if (Tabs && Tabs.Changed) {
     Tabs.Changed.Connect(() => {
       refreshSurfaces();
+    });
+  }
+
+  if (Timeline && Timeline.Changed) {
+    Timeline.Changed.Connect(() => {
+      if (messageFooterContrib) messageFooterContrib.Refresh();
     });
   }
 

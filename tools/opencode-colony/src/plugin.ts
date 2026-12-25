@@ -15,6 +15,7 @@ import {
   evaluateActionForMember,
   evaluateActionForUnregisteredSession,
   looksLikeWriteTool,
+  resolveEffectivePluginOptions,
   SHELL_TOOLS,
   WRITE_TOOLS,
 } from "./policy.js";
@@ -31,6 +32,7 @@ import type {
   PendingKillCleanupEntry,
   PluginOptions,
   WorkspaceMode,
+  WorkspaceRuntimePolicy,
 } from "./types.js";
 import { createWakeController, type WaiterEntry } from "./wake.js";
 import {
@@ -198,6 +200,47 @@ export const colonyRuntimePlugin = Plugin.define({
           // Ignore fallback write error
         }
       }
+    }
+
+    const workspacePolicyPath = join(dataDir, "workspace-policy.json");
+    const workspacePolicy: WorkspaceRuntimePolicy = {
+      autoAllowShell: Boolean(options.overrideShellAllow === true && options.workerShellPolicy === "allow"),
+      autoSpawnMonitor: options.autoSpawnMonitor === true,
+    };
+    try {
+      if (existsSync(workspacePolicyPath)) {
+        const parsed = JSON.parse(readFileSync(workspacePolicyPath, "utf8")) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const rec = parsed as Record<string, unknown>;
+          if (typeof rec.autoAllowShell === "boolean") {
+            workspacePolicy.autoAllowShell = rec.autoAllowShell;
+          }
+          if (typeof rec.autoSpawnMonitor === "boolean") {
+            workspacePolicy.autoSpawnMonitor = rec.autoSpawnMonitor;
+          }
+        }
+      }
+    } catch {
+      // Ignore missing or malformed workspace-policy.json
+    }
+
+    function persistWorkspacePolicy() {
+      const tmpPath = `${workspacePolicyPath}.${process.pid}.${Date.now()}.tmp`;
+      try {
+        writeFileSync(tmpPath, JSON.stringify(workspacePolicy, null, 2), "utf8");
+        renameSync(tmpPath, workspacePolicyPath);
+      } catch (err) {
+        console.warn("[opencode-colony] Failed to persist workspace-policy.json:", err);
+        try {
+          writeFileSync(workspacePolicyPath, JSON.stringify(workspacePolicy, null, 2), "utf8");
+        } catch {
+          // Ignore fallback write error
+        }
+      }
+    }
+
+    function getEffectiveOptions(): PluginOptions {
+      return resolveEffectivePluginOptions(options, workspacePolicy);
     }
 
     const eventDebugLogPath = join(dataDir, "events.debug.jsonl");
@@ -529,7 +572,11 @@ export const colonyRuntimePlugin = Plugin.define({
       quotaResumeTimers.set(member.id, timer);
     };
 
-    async function ensureCoordinator(sessionId: string, title = "Colony"): Promise<{ colonyId: string; coordinator: MemberRow }> {
+    async function ensureCoordinator(
+      sessionId: string,
+      title = "Colony",
+      objective?: string,
+    ): Promise<{ colonyId: string; coordinator: MemberRow }> {
       exitedSessionColony.delete(sessionId);
       const existing = db.getActiveMemberBySession(sessionId);
       if (existing) {
@@ -551,7 +598,7 @@ export const colonyRuntimePlugin = Plugin.define({
       }
       const created = db.createColonyWithCoordinator({
         title,
-        objective: title,
+        objective: (objective && objective.trim()) || title,
         coordinatorSessionId: sessionId,
         workspaceDir: canonicalWorkspaceRoot,
         model,
@@ -584,12 +631,50 @@ export const colonyRuntimePlugin = Plugin.define({
       try {
         await ctx.session.update({
           sessionID: sessionId,
-          permissions: buildRolePermissions("coordinator", options),
+          permissions: buildRolePermissions("coordinator", getEffectiveOptions()),
         });
       } catch {
         // Ignore if session update unsupported
       }
       return { colonyId: created.colony.id, coordinator: created.coordinator };
+    }
+
+    async function setAutoAllowShell(enabled: boolean): Promise<boolean> {
+      workspacePolicy.autoAllowShell = enabled;
+      persistWorkspacePolicy();
+      const effective = getEffectiveOptions();
+      const activeColonies = dbClosed ? [] : db.getActiveColonies();
+      for (const colony of activeColonies) {
+        for (const m of db.listMembers(colony.id, false)) {
+          if (m.state === "killed") continue;
+          try {
+            await ctx.session.update({
+              sessionID: m.session_id,
+              permissions: buildRolePermissions(m.role, effective),
+            });
+          } catch {
+            // Best-effort live permission update
+          }
+        }
+      }
+      emitColonyChanged({
+        colonyId: activeColonies[0]?.id ?? "",
+        reason: "policy_changed",
+        handle: "autoAllowShell",
+      });
+      return workspacePolicy.autoAllowShell;
+    }
+
+    function setAutoSpawnMonitor(enabled: boolean): boolean {
+      workspacePolicy.autoSpawnMonitor = enabled;
+      persistWorkspacePolicy();
+      const activeColonies = dbClosed ? [] : db.getActiveColonies();
+      emitColonyChanged({
+        colonyId: activeColonies[0]?.id ?? "",
+        reason: "policy_changed",
+        handle: "autoSpawnMonitor",
+      });
+      return workspacePolicy.autoSpawnMonitor;
     }
 
     type RpcReg = {
@@ -890,7 +975,7 @@ export const colonyRuntimePlugin = Plugin.define({
             parentID: args.caller.session_id,
             title: `[colony:${args.colonyId}] @${cleanName}`,
             location: { directory: provisioned.dir },
-            permissions: buildRolePermissions(args.role, options),
+            permissions: buildRolePermissions(args.role, getEffectiveOptions()),
             ...(resolvedModel
               ? {
                   model: {
@@ -981,6 +1066,38 @@ export const colonyRuntimePlugin = Plugin.define({
           delivery: "queue",
         });
 
+        if (args.role === "worker" && workspacePolicy.autoSpawnMonitor === true) {
+          const monitorAlreadyPresent =
+            db.listMembers(args.colonyId, false).some((m) => m.role === "monitor") ||
+            spawningMembers.has(`${args.colonyId}:monitor`) ||
+            Boolean(db.getMemberByName(args.colonyId, "monitor"));
+          if (!monitorAlreadyPresent) {
+            const coordinator =
+              args.caller.role === "coordinator"
+                ? args.caller
+                : db.listMembers(args.colonyId, false).find((m) => m.role === "coordinator");
+            if (coordinator) {
+              try {
+                await spawnSingleMember({
+                  colonyId: args.colonyId,
+                  caller: coordinator,
+                  name: "monitor",
+                  role: "monitor",
+                  workspace: "inherit",
+                  channels: ["main"],
+                  brief:
+                    "Auto-spawned stall-watchdog @monitor: watch the Colony Board for stalled workers, blocked tracks, or prolonged silence, and post concise status nudges via post_message only when intervention is needed. You are read-only and may be closed via kill or colony complete.",
+                });
+              } catch (monitorErr) {
+                console.warn(
+                  "[opencode-colony] Auto-spawn @monitor failed (non-fatal):",
+                  monitorErr instanceof Error ? monitorErr.message : String(monitorErr),
+                );
+              }
+            }
+          }
+        }
+
         return insertedMember;
       } catch (err) {
         if (childSessionId) {
@@ -1060,6 +1177,10 @@ export const colonyRuntimePlugin = Plugin.define({
         setAutoSpawnVerifier: (enabled) => {
           autoSpawnVerifier = enabled;
         },
+        getAutoAllowShell: () => workspacePolicy.autoAllowShell,
+        setAutoAllowShell,
+        getAutoSpawnMonitor: () => workspacePolicy.autoSpawnMonitor,
+        setAutoSpawnMonitor,
         emitColonyChanged,
         resolveWaiterAborted,
         waitForQuiesce,
@@ -1298,6 +1419,7 @@ export const colonyRuntimePlugin = Plugin.define({
             return;
           }
           const cleanTitle = text.trim().split(/\r?\n/)[0]?.slice(0, 64) || "Colony";
+          const cleanObjective = text.trim().replace(/\s+/g, " ").slice(0, 240) || cleanTitle;
 
           // Clear stale rows owned by dead processes before touching coordinator state.
           // Startup already reclaimed rows from a previous plugin instance; rows left
@@ -1305,7 +1427,7 @@ export const colonyRuntimePlugin = Plugin.define({
           db.reconcileStaleColoniesOnStartup();
 
           try {
-            await ensureCoordinator(invocation.sessionID, cleanTitle);
+            await ensureCoordinator(invocation.sessionID, cleanTitle, cleanObjective);
           } catch (err) {
             const failure = err instanceof Error ? err.message : String(err);
             const blocking = findBlockingColony(invocation.sessionID);
@@ -1319,7 +1441,7 @@ export const colonyRuntimePlugin = Plugin.define({
               return;
             }
             try {
-              await ensureCoordinator(invocation.sessionID, cleanTitle);
+              await ensureCoordinator(invocation.sessionID, cleanTitle, cleanObjective);
             } catch (retryErr) {
               const retryFailure = retryErr instanceof Error ? retryErr.message : String(retryErr);
               await sendColonyStartFailure(
@@ -1392,6 +1514,8 @@ export const colonyRuntimePlugin = Plugin.define({
       const activeColonies = db.getActiveColonies();
       if (activeColonies.length === 0) return;
 
+      const effectiveOptions = getEffectiveOptions();
+
       // SEC-M4: Fail closed without sessionID when colonies are active
       if (!event.sessionID) {
         if (WRITE_TOOLS.has(toolName) || SHELL_TOOLS.has(toolName)) {
@@ -1404,7 +1528,7 @@ export const colonyRuntimePlugin = Plugin.define({
       if (!member) {
         if (
           WRITE_TOOLS.has(toolName) ||
-          (options.lockUnregisteredSessions === true && SHELL_TOOLS.has(toolName))
+          (effectiveOptions.lockUnregisteredSessions === true && SHELL_TOOLS.has(toolName))
         ) {
           const targets = extractTargetPaths(toolName, event.input);
           const verdict = evaluateActionForUnregisteredSession(
@@ -1413,7 +1537,7 @@ export const colonyRuntimePlugin = Plugin.define({
             activeColonies,
             toolName,
             targets,
-            options,
+            effectiveOptions,
           );
           if (verdict.decision === "deny") {
             throw new Error(
@@ -1443,7 +1567,7 @@ export const colonyRuntimePlugin = Plugin.define({
       // not in WRITE_TOOLS, so path/lock evaluation cannot reason about them.
       // Fail closed for every role except a coordinator explicitly allowed to edit.
       if (looksWrite && !isKnownWrite) {
-        if (member.role === "coordinator" && options.allowCoordinatorEdits === true) {
+        if (member.role === "coordinator" && effectiveOptions.allowCoordinatorEdits === true) {
           return;
         }
         throw new Error(
@@ -1463,7 +1587,15 @@ export const colonyRuntimePlugin = Plugin.define({
           const colony = db.getColony(member.colony_id);
           if (colony) {
             const targets = extractTargetPaths(toolName, event.input);
-            const verdict = evaluateActionForMember(db, canonicalWorkspaceRoot, member, colony, toolName, targets, options);
+            const verdict = evaluateActionForMember(
+              db,
+              canonicalWorkspaceRoot,
+              member,
+              colony,
+              toolName,
+              targets,
+              effectiveOptions,
+            );
             if (verdict.decision === "deny") {
               throw new Error(verdict.reason ?? `[COLONY] Blocked '${toolName}' for read-only @${member.name}.`);
             }
@@ -1479,7 +1611,15 @@ export const colonyRuntimePlugin = Plugin.define({
       if (!colony) return;
 
       const targets = extractTargetPaths(toolName, event.input);
-      const verdict = evaluateActionForMember(db, canonicalWorkspaceRoot, member, colony, toolName, targets, options);
+      const verdict = evaluateActionForMember(
+        db,
+        canonicalWorkspaceRoot,
+        member,
+        colony,
+        toolName,
+        targets,
+        effectiveOptions,
+      );
       if (verdict.decision === "deny") {
         throw new Error(verdict.reason ?? `[COLONY] Blocked '${toolName}' for @${member.name}.`);
       }
@@ -1496,6 +1636,8 @@ export const colonyRuntimePlugin = Plugin.define({
       const effectBefore = event.effect;
       const activeColonies = db.getActiveColonies();
       if (activeColonies.length === 0) return;
+
+      const effectiveOptions = getEffectiveOptions();
 
       const source = event.source as { id?: string } | undefined;
       const callId = typeof source?.id === "string" ? source.id : undefined;
@@ -1519,7 +1661,7 @@ export const colonyRuntimePlugin = Plugin.define({
             activeColonies,
             action,
             Array.from(targetSet),
-            options,
+            effectiveOptions,
           );
           if (verdict.decision === "deny") {
             event.effect = tightenEffect(event.effect, verdict.decision);
@@ -1539,7 +1681,7 @@ export const colonyRuntimePlugin = Plugin.define({
               colony,
               action,
               Array.from(targetSet),
-              options,
+              effectiveOptions,
             );
 
             // Shell override support:
@@ -1549,7 +1691,7 @@ export const colonyRuntimePlugin = Plugin.define({
             //
             // Off by default: the plugin must never widen the host's own shell
             // permission unless the user opts in.
-            const overrideShell = options.overrideShellAllow ?? false;
+            const overrideShell = effectiveOptions.overrideShellAllow ?? false;
             if (
               action === "shell" &&
               overrideShell &&

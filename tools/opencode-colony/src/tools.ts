@@ -158,7 +158,15 @@ export async function registerColonyTools(
           }
           db.setColonyTitle(colonyId, title);
           emitColonyChanged({ colonyId, reason: "colony_updated", summary: title });
-          return toolJson({ ok: true, colony_id: colonyId, title, open_board: deps.getBoardUrl() });
+          const colony = db.getColony(colonyId);
+          return toolJson({
+            ok: true,
+            colony_id: colonyId,
+            title,
+            open_board: deps.getBoardUrl(),
+            board_link: `colony://board/${colonyId}`,
+            elapsed_ms: colony ? Math.max(0, Date.now() - colony.created_at) : 0,
+          });
         }
 
         if (action === "plan") {
@@ -176,7 +184,8 @@ export async function registerColonyTools(
           }
           try {
             const tasks = db.createPlan(colonyId, units);
-            const title = db.getColony(colonyId)?.title || colonyId;
+            const colony = db.getColony(colonyId);
+            const title = colony?.title || colonyId;
             const header = `#plan ${title}`;
             let body = header;
             for (const task of tasks) {
@@ -200,6 +209,8 @@ export async function registerColonyTools(
               units: tasks.length,
               task_ids: tasks.map((t) => t.id),
               open_board: deps.getBoardUrl(),
+              board_link: `colony://board/${colonyId}`,
+              elapsed_ms: colony ? Math.max(0, Date.now() - colony.created_at) : 0,
             });
           } catch (err) {
             return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -213,6 +224,8 @@ export async function registerColonyTools(
               ok: true,
               colony: null,
               open_board: "",
+              board_link: "",
+              elapsed_ms: 0,
               total_units: 0,
               open_units: 0,
               assigned_units: 0,
@@ -238,6 +251,8 @@ export async function registerColonyTools(
             ok: true,
             colony,
             open_board: caller.role === "coordinator" ? deps.getBoardUrl() : "",
+            board_link: `colony://board/${caller.colony_id}`,
+            elapsed_ms: colony ? Math.max(0, Date.now() - colony.created_at) : 0,
             total_units: counts.total,
             open_units: counts.open,
             assigned_units: counts.assigned,
@@ -761,6 +776,12 @@ export async function registerColonyTools(
           if (caller.role !== "coordinator") {
             return toolJson({ ok: false, error: "Only @coordinator may complete the colony." });
           }
+          let colony: ReturnType<typeof db.getColony>;
+          try {
+            colony = db.getColony(caller.colony_id);
+          } catch {
+            colony = undefined;
+          }
           // Completion contract: teardown is best-effort per step and always attempts
           // the terminal state. The colony is marked `completing`, every child is torn
           // down independently (one DB error must not skip the rest), and the
@@ -846,6 +867,8 @@ export async function registerColonyTools(
             }
           }
 
+          const boardLink = `colony://board/${caller.colony_id}`;
+          const elapsedMs = colony ? Math.max(0, Date.now() - colony.created_at) : 0;
           if (failures.length > 0) {
             return toolJson({
               ok: false,
@@ -853,9 +876,17 @@ export async function registerColonyTools(
               colony_id: caller.colony_id,
               status: "completed",
               partial: true,
+              board_link: boardLink,
+              elapsed_ms: elapsedMs,
             });
           }
-          return toolJson({ ok: true, colony_id: caller.colony_id, status: "completed" });
+          return toolJson({
+            ok: true,
+            colony_id: caller.colony_id,
+            status: "completed",
+            board_link: boardLink,
+            elapsed_ms: elapsedMs,
+          });
         }
 
         return toolJson({ ok: false, error: `Unknown colony action "${action}".` });

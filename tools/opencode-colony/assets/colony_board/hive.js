@@ -291,9 +291,22 @@
     const openYou = a => !sc.finished && a && a.wait==='you';
     const openAsk = a => !sc.finished && a && a.wait==='coordinator';
     const openIssue = a => !sc.finished && a && a.wait==='issue';
-    if (state.o2who && (!sc.members[state.o2who] || sc.members[state.o2who].killed)) state.o2who = null;
+    if (state.o2who && (!sc.members[state.o2who] || (!sc.finished && sc.members[state.o2who].killed))) state.o2who = null;
     const who = state.o2who || null;
     const stOf = w => { if(w.state!=='done' && w.state!=='blocked'){ const m=sc.members[w.owners[0]]; if(m && m.status==='waiting_on') return 'blocked'; } return TSTATE[w.state]||'queued'; };
+    const stOfMember = n => {
+      const m = sc.members[n];
+      if (!m) return 'queued';
+      if (sc.finished || m.killed) return 'done';
+      if (m.issue || m.status === 'waiting_on') return 'blocked';
+      if (m.status === 'working' || m.status === 'needs_you') return 'running';
+      if (m.last) {
+        const txt = String(m.last.text || '');
+        if (/\[done\]|\b(?:PASS(?:ED)?|VERIFIED)\b/i.test(txt)) return 'done';
+        return 'running';
+      }
+      return 'queued';
+    };
     // Who a held-up task waits on: the narrator's blocked_on, or the member its
     // worker asked and has not heard back from.
     const waiterOf = w => { if(stOf(w)!=='blocked') return null; const m=sc.members[w.owners[0]]; return (w.state==='blocked' && w.blocked_on) || (m && m.waiting_on) || null; };
@@ -311,14 +324,21 @@
     };
     const rows = TM.threads.map(t=>{
       const ws = t.workstreams.map(id=>wsById.get(id)).filter(Boolean).filter(w=>!who || w.owners.includes(who));
+      const memIds = t.workstreams.filter(id=>!wsById.has(id) && sc.members[id] && !sc.members[id].system).filter(id=>!who || id===who);
       ws.forEach(w=>{ used.add(w.id); collectWs(w); });
       const att = (t.attention||[]).map(id=>attById.get(id)).filter(a=>!who || (a && a.from===who));
       const you = att.filter(openYou), asks = [...you, ...att.filter(openAsk)], issues = att.filter(openIssue);
-      const n = {done:0, running:0, blocked:0, queued:0}; ws.forEach(w=>{ n[stOf(w)]++; });
-      const waiters = new Set([...(asks.some(openAsk) ? ['coordinator'] : []), ...ws.map(waiterOf).filter(Boolean)]);
+      const n = {done:0, running:0, blocked:0, queued:0};
+      if (ws.length) {
+        ws.forEach(w=>{ n[stOf(w)]++; });
+      } else {
+        memIds.forEach(id=>{ n[stOfMember(id)]++; });
+      }
+      const memWaiters = ws.length ? [] : memIds.map(id=>sc.members[id] && sc.members[id].status==='waiting_on' ? sc.members[id].waiting_on : null).filter(Boolean);
+      const waiters = new Set([...(asks.some(openAsk) ? ['coordinator'] : []), ...ws.map(waiterOf).filter(Boolean), ...memWaiters]);
       const state = you.length ? 'needs' : (waiters.size || n.blocked) ? 'waiting' : issues.length ? 'stuck' : (n.running ? 'running' : (n.queued && !n.done ? 'queued' : (n.queued ? 'running' : 'done')));
-      return {t, ws, asks, issues, n, state, waiters};
-    }).filter(r=>r.ws.length || r.asks.length || r.issues.length);
+      return {t, ws, memIds, asks, issues, n, state, waiters};
+    }).filter(r=>r.ws.length || r.memIds.length || r.asks.length || r.issues.length);
     // Tasks no thread lists, built before the loose asks below so an ask can
     // join its worker's task here too.
     const rest = sc.workstreams.filter(w=>!used.has(w.id) && (!who || w.owners.includes(who)));
@@ -363,18 +383,20 @@
     const stuckN = rows.reduce((acc,r)=>acc+r.issues.length, 0);
     const runHtml = runningCard(sc, runningWs, threadSummaryFallback, goalTitle, goalCopy.line||'');
     const progHtml = progressCard(sc, tot, doneWs, queuedWs, openThreads, openAsks, waitChips(waits, stuckN));
-    const thread = r => { const id=r.t.id; const open = r.ws.length>0 && (state['o2t:'+id] ?? (r.state==='needs' || r.state==='waiting' || r.state==='stuck'));
+    const thread = r => { const id=r.t.id; const hasItems = r.ws.length > 0 || (r.memIds && r.memIds.length > 0); const open = hasItems && (state['o2t:'+id] ?? (r.state==='needs' || r.state==='waiting' || r.state==='stuck'));
       const sum = r.n.done+r.n.running+r.n.blocked+r.n.queued;
       const asks = [...r.asks, ...r.issues].map(a=>{ const c=itemCopy(a.id, a.title, a.why, a.full); const on = (a.wait==='coordinator' && r.t.id!=='t-waiting' && !r.ws.some(w=>w.owners.includes(a.from))) ? `<span class="o2-askon">${esc(waitOn('coordinator'))}</span>` : '';
         // Opens the cited post on the Board (app.js handles data-ov-seq), else the member it is from.
         return `<button type="button" class="o2-ask ${a.wait==='issue'?'issue':''}" ${a.post ? `data-ov-seq="${a.post}"` : `data-open-member="${esc(a.from)}"`}><span class="o2-askd" aria-hidden="true"></span><span class="o2-askb"><b>${esc(c.title)}</b><span class="o2-askl">${esc(c.line)}</span>${on}</span></button>`; }).join('');
-      const tasks = r.ws.slice().sort((a,b)=>({blocked:0,running:1,queued:2,done:3}[stOf(a)]-({blocked:0,running:1,queued:2,done:3}[stOf(b)]))).map(w=>{ const s=stOf(w); const c=itemCopy(w.id, w.title, w.note); return `<li class="${s}"><span class="o2-ti ${s}" aria-label="${s}">${ICON[s]}</span><span class="o2-tt">${esc(c.title)}${waiterOf(w) ? `<span class="o2-tw">${esc(waitOn(waiterOf(w)))}</span>` : ''}</span>${taskProgressPill(w)}${workerBadges(w.owners, 2, sc)}</li>`; }).join('');
+      const tasks = r.ws.length
+        ? r.ws.slice().sort((a,b)=>({blocked:0,running:1,queued:2,done:3}[stOf(a)]-({blocked:0,running:1,queued:2,done:3}[stOf(b)]))).map(w=>{ const s=stOf(w); const c=itemCopy(w.id, w.title, w.note); return `<li class="${s}"><span class="o2-ti ${s}" aria-label="${s}">${ICON[s]}</span><span class="o2-tt">${esc(c.title)}${waiterOf(w) ? `<span class="o2-tw">${esc(waitOn(waiterOf(w)))}</span>` : ''}</span>${taskProgressPill(w)}${workerBadges(w.owners, 2, sc)}</li>`; }).join('')
+        : (r.memIds||[]).map(n=>{ const x=sc.members[n]; const s=stOfMember(n); const lbl = (x && x.title) || (x && x.role==='verifier' ? 'Independent verification' : '@'+n); const wOn = (x && x.status==='waiting_on' && x.waiting_on) ? x.waiting_on : null; return `<li class="${s}"><span class="o2-ti ${s}" aria-label="${s}">${ICON[s]}</span><span class="o2-tt">${esc(lbl)}${wOn ? `<span class="o2-tw">${esc(waitOn(wOn))}</span>` : ''}</span>${workerBadges([n], 1, sc)}</li>`; }).join('');
       const head = `<span class="o2-thd ${r.state}" aria-hidden="true"></span>
           <span class="o2-tht"><b>${esc(r.t.title)}</b>${labelOf(r) !== r.t.title ? `<em>${esc(labelOf(r))}</em>` : ''}</span>
           <span class="o2-thc">${sum ? `${miniBar(r.n)}<span>${r.n.done}/${sum}</span>` : `<span>${r.asks.length + r.issues.length}</span>`}</span>`;
       // Only the task list folds, so a thread without tasks gets no toggle.
       return `<section class="o2-th ${r.state} ${open?'open':''}">
-        ${r.ws.length ? `<button class="o2-thh" data-o2t="${esc(id)}" aria-expanded="${open}">${head}<span class="o2-chev" aria-hidden="true"></span></button>` : `<div class="o2-thh">${head}</div>`}
+        ${hasItems ? `<button class="o2-thh" data-o2t="${esc(id)}" aria-expanded="${open}">${head}<span class="o2-chev" aria-hidden="true"></span></button>` : `<div class="o2-thh">${head}</div>`}
         ${r.t.goal ? `<p class="o2-thg">${esc(r.t.goal)}</p>` : ''}
         ${r.t.now && r.state!=='done' ? `<p class="o2-thn"><span>${ui('now')}</span>${esc(r.t.now)}</p>` : (r.t.now ? `<p class="o2-thn done">${esc(r.t.now)}</p>` : '')}
         ${asks}
@@ -436,11 +458,19 @@
 
   function membersView(sc){
     state.style = 'bees';
-    const fmtMod = (m, v) => {
-      const base = String(m||'').replace(/-dropdown$/i,'');
+    const fmtModFull = (m, v) => {
+      const base = String(m||'').replace(/-dropdown$/i,'').trim();
       const variant = String(v||'').trim();
       if(!base) return '';
       return variant && !base.endsWith(`#${variant}`) ? `${base}#${variant}` : base;
+    };
+    const fmtModShort = (m, v) => {
+      const base = String(m||'').replace(/-dropdown$/i,'').trim();
+      const variant = String(v||'').trim();
+      if(!base) return '';
+      const slash = base.lastIndexOf('/');
+      const shortBase = slash >= 0 ? base.slice(slash + 1) : base;
+      return variant && !shortBase.endsWith(`#${variant}`) ? `${shortBase}#${variant}` : shortBase;
     };
     const allEntries = Object.entries(sc.members).filter(([,x])=>!x.system);
     const lead = sc.members.coordinator || {rawName:'coordinator', role:'coordinator', title:'Coordinator', status:'parked', now:'', posts:0};
@@ -469,17 +499,22 @@
       const isCoord = n==='coordinator';
       const st = (sc.finished || x.killed) ? 'parked' : x.status;
       const metaParts = [];
-      const mod = fmtMod(x.model, x.variant);
-      if(mod) metaParts.push(mod);
-      if(x.last && x.last.seq) metaParts.push('#'+x.last.seq);
-      else if(x.posts) metaParts.push(x.posts + (x.posts===1?' post':' posts'));
+      const metaTipParts = [];
+      const modFull = fmtModFull(x.model, x.variant);
+      const modShort = fmtModShort(x.model, x.variant);
+      if(modShort) metaParts.push(modShort);
+      if(modFull) metaTipParts.push(modFull);
+      if(x.last && x.last.seq) { metaParts.push('#'+x.last.seq); metaTipParts.push('#'+x.last.seq); }
+      else if(x.posts) { const ps = x.posts + (x.posts===1?' post':' posts'); metaParts.push(ps); metaTipParts.push(ps); }
       const meta = metaParts.join(' · ');
+      const metaTip = metaTipParts.join(' · ');
 
       let statTag = '';
+      let titleInStat = false;
       if(isCoord){
         statTag = st==='needs_you' ? `<span class="o2-mstat warn">${ui('needs')}</span>` : st==='working' ? `<span class="o2-mstat info">Coordinator · Working</span>` : `<span class="o2-mstat">Coordinator</span>`;
       } else if(x.killed){
-        statTag = x.title ? `<span class="o2-mstat">${esc(x.title)}</span>` : `<span class="o2-mstat">${showCompletedTeam ? 'Completed' : 'Retired'}</span>`;
+        statTag = `<span class="o2-mstat">${showCompletedTeam ? 'Completed' : 'Retired'}</span>`;
       } else if(x.issue && !sc.finished){
         statTag = `<span class="o2-mstat bad">${x.issue.kind==='stuck' ? 'Stuck' : 'Error'}</span>`;
       } else if(st==='working'){
@@ -488,10 +523,11 @@
         statTag = `<span class="o2-mstat warn">${esc(waitOn(x.waiting_on))}</span>`;
       } else if(x.title){
         statTag = `<span class="o2-mstat">${esc(x.title)}</span>`;
+        titleInStat = true;
       }
 
       const hasIssue = !isCoord && !!x.issue && !sc.finished;
-      const showRoleSub = !isCoord && !x.killed && (st==='working' || st==='waiting_on' || hasIssue) && x.title;
+      const showRoleSub = !isCoord && !!x.title && !titleInStat;
       let bodyLine = isCoord ? (x.now || memberLine('coordinator', x)) : (x.now || '');
       if(isCoord && st==='needs_you' && x.ask){
         bodyLine = x.ask.title;
@@ -520,7 +556,7 @@
         <div class="o2-mcol">
           <header class="o2-mhead">
             <span class="o2-mwho"><span class="o2-mauth">@${esc(isCoord?'coordinator':n)}</span>${statTag}</span>
-            <span class="o2-mright">${meta?`<span class="o2-mts">${esc(meta)}</span>`:''}</span>
+            <span class="o2-mright">${meta?`<span class="o2-mts" title="${esc(metaTip)}">${esc(meta)}</span>`:''}</span>
           </header>
           ${showRoleSub ? `<div class="o2-mrole">${esc(x.title)}</div>` : ''}
           ${memberTags(x)}
@@ -595,7 +631,7 @@
       else if(w.state==='active'){ for(const o of w.owners){ const m=sc.members[o]; if(m && m.status==='waiting_on'){ why={kind:'agent', who:o, on:m.waiting_on, seq:m.waiting_seq}; break; } } }
       items.push({id:w.id, title:w.title, line:w.note, owner:w.owners[0], owners:w.owners, why, group: why ? 'blocked' : (w.state==='queued' ? 'planned' : 'running')});
     });
-    if (state.o2who && (!sc.members[state.o2who] || sc.members[state.o2who].killed)) state.o2who = null;
+    if (state.o2who && (!sc.members[state.o2who] || (!sc.finished && sc.members[state.o2who].killed))) state.o2who = null;
     const who = state.o2who || null;
     const mine = list => who ? list.filter(i=>(i.owners||[i.owner]).includes(who)) : list;
     const G = k => mine(items.filter(i=>i.group===k));
@@ -779,7 +815,11 @@
     });
     el.querySelectorAll('[data-o2who]').forEach(b => {
       b.onclick = (e) => {
-        e.stopPropagation(); const n = b.dataset.o2who; state.o2who = (n && state.o2who !== n) ? n : null; sync();
+        e.stopPropagation();
+        const n = b.dataset.o2who;
+        state.o2who = (n && state.o2who !== n) ? n : null;
+        sync();
+        if (hooks.filterMember) hooks.filterMember(state.o2who);
       };
       b.ondblclick = (e) => {
         e.stopPropagation(); const n = b.dataset.o2who; if (n && hooks.member) hooks.member(n);
@@ -843,7 +883,7 @@
     const vj = narratorView || (plan ? {
       goal: plan.goal,
       threads: (Array.isArray(plan.threads)?plan.threads:[]).filter(t=>t && t.title && Array.isArray(t.tasks))
-          .map((t,i)=>({id: t.id || ('t'+i), title: t.title, goal: t.goal || '', workstreams: t.tasks.filter(n=>typeof n==='string').map(n=>n===L?'coordinator':n)})),
+          .map((t,i)=>({id: t.id || ('t'+i), title: t.title, goal: t.goal || '', outcome: String(t.outcome || '').slice(0, 120), workstreams: t.tasks.filter(n=>typeof n==='string').map(n=>n===L?'coordinator':n)})),
     } : {});
     const team = snap.members.filter(m=>!m.roleWorker && !m.narrator);
     const cleanPath = str => String(str||'').replace(/(?:~\/\.gemini\/[\w.-]+\/brain|\/(?:usr\/local\/google\/home|google\/src\/cloud))\/[^\s`'")]+/g, m=>{
@@ -852,6 +892,19 @@
     const clipW = (str, maxW) => {
       const w = String(str||'').replace(/\s+/g,' ').trim().split(' ').filter(Boolean);
       return w.length > maxW ? w.slice(0, maxW).join(' ').replace(/[,;:.]+$/,'') + '…' : w.join(' ').replace(/[.:]+$/,'');
+    };
+    const cleanBrief = (raw, n) => {
+      if (!raw || typeof raw !== 'string') return '';
+      let s = String(raw).trim();
+      const nm = String(n || '').replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
+      s = s.replace(/^\s*(?:\*\*|\*|`|_)?(?:you\s+(?:are|own|handle|drive|run|lead|manage)|your\s+(?:role|job|task|assignment|goal|focus)\s+is(?:\s+to)?|assignment\s*:|role\s*:|task\s*:)\s*/i, '');
+      if (nm) s = s.replace(new RegExp('^[`\'"*]*@?' + nm + '(?![\\w-])[`\'"*]*\\s*(?:[,.:;–—-]|\\bis\\b)?\\s*', 'i'), '');
+      s = s.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1').split(/(?<=[.!?])\s+|\r?\n/)[0] || '';
+      s = s.replace(/\s*\((?:you\b|your\b)[^)]*\)/gi, '').replace(/\s*\((?:you\b|your\b)[^)]*$/gi, '');
+      s = s.replace(/^(?:responsible\s+for|tasked\s+with|assigned\s+to|in\s+charge\s+of)\s+/i, '');
+      s = s.replace(/^(?:the|a|an|this\s+colony's)\s+/i, '');
+      s = clipW(cleanPath(s).replace(/\*\*|__|`/g, ''), 16);
+      return s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
     };
     const briefOf = n => { const re=new RegExp('^@'+n.replace(/[.*+?^${}()|[\]\\-]/g,'\\$&')+'(?![\\w-])'); const p=msgs.find(m=>m.agent===L && re.test(String(m.text||''))); if(!p) return '';
       let s=String(p.text).replace(/^@\S+[\s,:]*/,'').replace(/\*\*([^*]+)\*\*/g,'$1').split(/(?<=[.!?])\s|\n/)[0];
@@ -943,7 +996,10 @@
         : null;
       const ask = !m.killed ? (askByFrom.get(n) || null) : null;
       const issue = !m.killed ? (issueByFrom.get(n) || null) : null;
-      members[n] = { rawName:m.name, role:m.role, title: n==='coordinator' ? 'Coordinator' : ((typeof planTasks[m.name]==='string' && planTasks[m.name].trim()) ? String(planTasks[m.name]).trim().slice(0,120) : (briefOf(m.name) || '')), model:m.model||'', variant:m.variant||'', status, waiting_on, waiting_seq, waiting_for:'', now, live, ask, issue, steps:m.steps||0, posts:m.posts||0, killed:!!m.killed, last: lp?{seq:lp.s,time:lp.t,text:cleanPath(lp.x)}:null,
+      const planTitle = (typeof planTasks[m.name]==='string' && planTasks[m.name].trim()) ? String(planTasks[m.name]).trim().slice(0,120) : '';
+      const assignedTitle = (Array.isArray(m.assignedTasks) && typeof m.assignedTasks[0]==='string' && m.assignedTasks[0].trim()) ? m.assignedTasks[0].trim().slice(0,120) : '';
+      const memberTitle = n==='coordinator' ? 'Coordinator' : (planTitle || assignedTitle || cleanBrief(m.brief, m.name) || briefOf(m.name) || '');
+      members[n] = { rawName:m.name, role:m.role, title: memberTitle, model:m.model||'', variant:m.variant||'', status, waiting_on, waiting_seq, waiting_for:'', now, live, ask, issue, steps:m.steps||0, posts:m.posts||0, killed:!!m.killed, last: lp?{seq:lp.s,time:lp.t,text:cleanPath(lp.x)}:null,
         owner: m.owner && m.owner.label ? {label:String(m.owner.label), kind:String(m.owner.kind||'')} : null, local: m.local!==false,
         workspace: typeof m.workspace==='string' ? m.workspace.trim() : '', workspace_mode: typeof m.workspace_mode==='string' ? m.workspace_mode.trim() : '',
         last_seen: Number.isFinite(m.last_seen) ? m.last_seen : null, channels: Array.isArray(m.channels) ? m.channels.map(String) : [] }; });
@@ -1042,8 +1098,53 @@
     const stall = lastMon ? { seq: Number(lastMon.seq)||0, agent: String(lastMon.agent||'monitor'), text: fmtStall(lastMon.text) } : null;
     const nowIso = new Date().toISOString();
     // Plan threads have no narrator line: use what the first working member in
-    // the thread last said, clipped.
-    const planNow = ids => { const x = ids.map(n=>members[n]).find(m=>m && !m.killed && m.status==='working'); return x ? clipW(x.now, 8) : ''; };
+    // the thread last said, clipped, else fall back to thread outcome or latest [done]/PASS post.
+    const wsByIdMap = new Map(workstreams.map(w => [w.id, w]));
+    const ownersOfIds = ids => {
+      const out = [], seen = new Set();
+      for (const id of (ids || [])) {
+        const w = wsByIdMap.get(id);
+        if (w && Array.isArray(w.owners)) {
+          for (const o of w.owners) { if (!seen.has(o)) { seen.add(o); out.push(o); } }
+        } else if (members[id] && !seen.has(id)) {
+          seen.add(id); out.push(id);
+        }
+      }
+      return out;
+    };
+    const doneOrPassSummary = owners => {
+      for (let i = P.length - 1; i >= 0; i--) {
+        const p = P[i];
+        if (!owners.includes(p.a)) continue;
+        const isVer = members[p.a] && members[p.a].role === 'verifier';
+        const hasDone = /(?:^|[\s*`_])\[done\](?:[\s*`_:,.\-–—]|$)/i.test(p.x);
+        const hasPass = isVer
+          ? /\b(?:PASS(?:ED)?|VERIFIED)\b/i.test(p.x)
+          : /^(?:@[#A-Za-z0-9_-]+[\s,:–—-]*)*(?:\*\*|\*|`|_)*(?:PASS(?:ED)?|VERIFIED)\b/.test(p.x);
+        if (hasDone || hasPass) {
+          const cleaned = cleanPath(p.x)
+            .replace(/^(@#?[A-Za-z0-9_-]+[\s,:–—-]*)+/, '')
+            .replace(/^(?:\*\*|\*|`|_)*\[(?:done|verify)\](?:\*\*|\*|`|_)*[\s:,.\-–—]*/i, '')
+            .replace(/\*\*|__|`/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (cleaned) return cleaned.slice(0, 120);
+        }
+      }
+      return '';
+    };
+    const planNow = t => {
+      const owners = ownersOfIds(t.workstreams);
+      const x = owners.map(n => members[n]).find(m => m && !m.killed && m.status === 'working');
+      if (x && x.now) return clipW(x.now, 10);
+      if (t.outcome) return String(t.outcome).slice(0, 120);
+      return doneOrPassSummary(owners);
+    };
+    const mapThread = t => {
+      const outcome = String(t.outcome || '').slice(0, 120);
+      const rawNow = t.now || (plan ? planNow(t) : '') || outcome || doneOrPassSummary(ownersOfIds(t.workstreams));
+      return {id:String(t.id||t.title).slice(0,48), title:String(t.title).slice(0,40), goal:String(t.goal||'').slice(0,100), outcome, now:String(rawNow||'').slice(0,120), state:String(t.state||''), workstreams:t.workstreams.map(String), attention:(Array.isArray(t.attention)?t.attention:[]).map(String)};
+    };
     return { title: snap.title||'Untitled colony',
       headline: vj.headline ? String(vj.headline).slice(0,220) : (plan && vj.goal && vj.goal.line) ? String(vj.goal.line).slice(0,220) : '',
       phase: vj.phase && vj.phase.label ? {label:String(vj.phase.label).slice(0,40), index:Number(vj.phase.index)||1, total:Number(vj.phase.total)||1} : {label: finished?'Done':'In progress', index:1, total:1},
@@ -1061,8 +1162,8 @@
       goal: vj.goal && typeof vj.goal==='object' && vj.goal.title ? {title:String(vj.goal.title).slice(0,80), line:String(vj.goal.line||'').slice(0,120)} : null,
       fromPlan: !!plan,
       runningSummary: vj.running_summary ? String(vj.running_summary).slice(0,200) : '',
-      threads: (Array.isArray(vj.threads)?vj.threads:[]).filter(t=>t&&t.title&&Array.isArray(t.workstreams)).slice(0,12).map(t=>({id:String(t.id||t.title).slice(0,48), title:String(t.title).slice(0,40), goal:String(t.goal||'').slice(0,100), now:String(t.now||(plan ? planNow(t.workstreams) : '')).slice(0,80), state:String(t.state||''), workstreams:t.workstreams.map(String), attention:(Array.isArray(t.attention)?t.attention:[]).map(String)})),
-      hiveThreads: (Array.isArray(vj.threads)?vj.threads:[]).filter(t=>t&&t.title&&Array.isArray(t.workstreams)).slice(0,400).map(t=>({id:String(t.id||t.title).slice(0,48), title:String(t.title).slice(0,40), goal:String(t.goal||'').slice(0,100), now:String(t.now||(plan ? planNow(t.workstreams) : '')).slice(0,80), state:String(t.state||''), workstreams:t.workstreams.map(String), attention:(Array.isArray(t.attention)?t.attention:[]).map(String)})),
+      threads: (Array.isArray(vj.threads)?vj.threads:[]).filter(t=>t&&t.title&&Array.isArray(t.workstreams)).slice(0,12).map(mapThread),
+      hiveThreads: (Array.isArray(vj.threads)?vj.threads:[]).filter(t=>t&&t.title&&Array.isArray(t.workstreams)).slice(0,400).map(mapThread),
     };
   }
 
@@ -1124,12 +1225,21 @@
     const cells = [];
     const threads = sc.hiveThreads || sc.threads;
     if (threads.length) {
-      threads.forEach(t => { const ws = t.workstreams.map(id => wsById.get(id)).filter(Boolean);
-        cells.push({id: t.id, title: t.title, goal: t.goal || '', ws, bees: [], total: ws.length, done: ws.filter(wsDone).length}); });
+      threads.forEach(t => {
+        const ws = t.workstreams.map(id => wsById.get(id)).filter(Boolean);
+        const directBees = t.workstreams.filter(id => !wsById.has(id) && workers.includes(id));
+        const total = ws.length > 0 ? ws.length : directBees.length;
+        const done = ws.length > 0 ? ws.filter(wsDone).length : directBees.filter(settled).length;
+        cells.push({id: t.id, title: t.title, goal: t.goal || '', ws, directBees, bees: [], total, done});
+      });
       const homed = new Set();
       // A bee lives in the first thread where it still has open work, else in its first thread.
-      workers.forEach(n => { const mine = cells.filter(c => c.ws.some(w => w.owners.includes(n))); if (!mine.length) return;
-        (mine.find(c => c.ws.some(w => w.owners.includes(n) && !wsDone(w))) || mine[0]).bees.push(n); homed.add(n); });
+      workers.forEach(n => {
+        const mine = cells.filter(c => c.ws.some(w => w.owners.includes(n)) || c.directBees.includes(n));
+        if (!mine.length) return;
+        (mine.find(c => c.ws.some(w => w.owners.includes(n) && !wsDone(w)) || (c.directBees.includes(n) && !settled(n))) || mine[0]).bees.push(n);
+        homed.add(n);
+      });
       const rest = workers.filter(n => !homed.has(n));
       if (rest.length) cells.push({id: '_other', title: 'Other', bees: rest, total: rest.length, done: rest.filter(settled).length});
     } else {
@@ -1153,7 +1263,10 @@
     const {root} = HV, sc = S.live; if (!root || !sc || !HV.args) return;
     const stage = root.querySelector('.hv-stage'), svg = root.querySelector('.hv-svg'), layer = root.querySelector('.hv-bees'), sum = root.querySelector('.hv-sum'), view = root.querySelector('.hv-view');
     const W = Math.floor(root.querySelector('.hv').clientWidth); if (W < 40) return;
-    const seq = HV.args.seq, key = `${S.etag}|${seq}|${W}|${HV.zoom}|${HV.sel}`;
+    const seq = HV.args.seq;
+    const hlRaw = HV.args.highlightMember || state.o2who || null;
+    const hl = hlRaw ? (hlRaw === (window.ColonyHive.leadName || 'coordinator') ? 'coordinator' : hlRaw) : null;
+    const key = `${S.etag}|${seq}|${W}|${HV.zoom}|${HV.sel}|${hl || ''}`;
     if (key === HV.key) return;
     HV.key = key;
     const hs = hiveStates(sc, seq), cells = hiveCells(sc, hs), K = Math.sqrt(3) / 2;
@@ -1172,15 +1285,15 @@
     // cells bring back their names, counts and bees.
     const Rfit = Math.max(12, Math.min(108, fit - gap / 2)), zmax = 108 / Rfit;
     HV.zmax = zmax; HV.zoom = Math.max(1, Math.min(zmax, HV.zoom));
-    HV.key = `${S.etag}|${seq}|${W}|${HV.zoom}|${HV.sel}`;  // the zoom and selection as drawn, so a clamp is not redrawn
+    HV.key = `${S.etag}|${seq}|${W}|${HV.zoom}|${HV.sel}|${hl || ''}`;  // the zoom and selection as drawn, so a clamp is not redrawn
     const R = Math.min(108, Rfit * HV.zoom), G = R + gap / 2;
-    const mode = R >= 76 ? 'full' : R >= 40 ? 'mid' : 'tiny';
+    const mode = R >= (cells.length <= 4 ? 64 : 76) ? 'full' : R >= 40 ? 'mid' : 'tiny';
     const CW = Math.max(W, Math.ceil(spanX * G + 8));
     const ox = CW / 2 - (Math.max(...xs) + Math.min(...xs)) / 2 * G, oy = 4 + K * R - Math.min(...ys) * G, H = Math.ceil(spanY * G + 8);
     const hex = (x, y, r, a0) => { let d = ''; for (let k = 0; k < 6; k++) { const a = (a0 + 60 * k) * Math.PI / 180; d += (k ? 'L' : 'M') + (x + r * Math.cos(a)).toFixed(1) + ' ' + (y + r * Math.sin(a)).toFixed(1); } return d + 'Z'; };
     const wrap = (t, max) => { const out = []; let cur = ''; String(t).split(' ').forEach(w => { if (cur && (cur + ' ' + w).length > max) { out.push(cur); cur = w; } else cur = (cur + ' ' + w).trim(); }); if (cur) out.push(cur); if (out.length > 2) { out.length = 2; out[1] = out[1].replace(/.$/, '…'); } return out; };
     const clip = (t, max) => { const s = String(t); return s.length > max ? s.slice(0, Math.max(1, max - 1)).trimEnd() + '…' : s; };
-    const names = R >= 92, pos = {}, tucked = new Set();
+    const names = R >= (cells.length <= 4 ? 68 : 92), pos = {}, tucked = new Set();
     const agg = c => { const s = c.bees.map(n => hs.st[n].st); return s.includes('issue') ? 'bad' : s.includes('wait') ? 'warn' : s.includes('working') ? 'busy' : ''; };
     let cellSvg = '', textSvg = '', selSvg = '';
     const cell = (x, y, f, cls, tip, k) => { cellSvg += `<path class="hv-cell${f >= 1 && !/busy|warn|bad/.test(cls) ? ' full' : ''}${cls ? ' ' + cls : ''}" data-c="${k}" d="${hex(x, y, R, 0)}"><title>${esc(tip)}</title></path>` + (f > 0 && f < 1 || (f >= 1 && mode !== 'tiny') ? `<path class="hv-prog" pathLength="1" stroke-dasharray="${Math.min(1, f).toFixed(3)} 1" d="${hex(x, y, R - 2, -120)}"/>` : ''); };
@@ -1257,7 +1370,9 @@
     sum.hidden = !many;
     if (many) sum.innerHTML = `<span><b>${cells.length}</b> thread${cells.length === 1 ? '' : 's'}</span>` +
         [['busy', 'working'], ['warn', 'waiting'], ['bad', 'stuck']].map(([k, l]) => tally(k) ? `<span class="${k}"><i></i>${tally(k)} ${l}</span>` : '').join('') + (doneT ? `<span class="ok"><i></i>${doneT} done</span>` : '');
-    root.querySelector('.hv').dataset.size = mode;
+    const hvEl = root.querySelector('.hv');
+    hvEl.dataset.size = mode;
+    hvEl.classList.toggle('filtered', !!hl);
     stage.style.height = H + 'px';
     stage.style.width = CW + 'px';
     svg.setAttribute('viewBox', `0 0 ${CW} ${H}`);
@@ -1289,7 +1404,7 @@
       have.delete(n);
       const queen = n === 'coordinator', art = s.st === 'working' ? 'working' : s.st === 'wait' ? 'waiting_on' : 'landed', size = pos[n].size;
       if (b.dataset.art !== art) { b.dataset.art = art; b.querySelectorAll('.beebox, .beewrap').forEach(e => { e.dataset.state = art; }); paintSprites(b); }
-      b.className = `hv-bee ${s.st} sz-${size}${queen ? ' q' : ''}`;
+      b.className = `hv-bee ${s.st} sz-${size}${queen ? ' q' : ''}${hl && n === hl ? ' match' : ''}`;
       b.tabIndex = s.st === 'unborn' ? -1 : 0; b.setAttribute('aria-hidden', String(s.st === 'unborn'));
       const [w, h] = {q: [66, 54], m: [44, 36], xs: [22, 18]}[size];
       b.style.transform = `translate(${Math.round(pos[n].x - w / 2)}px,${Math.round(pos[n].y - h / 2)}px)`;
@@ -1363,7 +1478,10 @@
       HV.ro = new ResizeObserver(() => { try { hiveDraw(); } catch (e) { console.warn('ColonyHive', e); } });
       HV.ro.observe(HV.root);
     }
-    HV.args = {seq: opts && opts.seq != null ? Number(opts.seq) : null};
+    HV.args = {
+      seq: opts && opts.seq != null ? Number(opts.seq) : null,
+      highlightMember: opts && opts.highlightMember ? String(opts.highlightMember) : null,
+    };
     try {
       if (S.etag !== snap.etag) { S.live = toModel(snap); S.etag = snap.etag; }
       hiveDraw();
@@ -1385,6 +1503,18 @@
     beeSrc(name) { return beeImg(name === (window.ColonyHive.leadName || 'coordinator') ? 'coordinator' : String(name || '?')); },
     // Draw the hive map into `el`; `opts.seq` steps back to that board post (null: live).
     map(snap, el, opts) { hiveMap(snap, el, opts); },
+    // Sync external member filter (from app.js) back into Overview and Hive map.
+    setFilterMember(name) {
+      const next = name ? String(name) : null;
+      if (state.o2who !== next) {
+        state.o2who = next;
+        sync();
+      }
+      if (HV.root && HV.root.isConnected && HV.args) {
+        HV.args.highlightMember = next;
+        try { hiveDraw(); } catch (e) { console.warn('ColonyHive', e); }
+      }
+    },
     // Render the colony into `el` as `opts.view` ('overview' | 'cards').
     update(snap, el, opts) {
       if (!snap || !el) return;

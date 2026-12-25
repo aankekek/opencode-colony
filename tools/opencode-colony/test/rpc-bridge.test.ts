@@ -115,7 +115,7 @@ async function withBridgeHarness(
 }
 
 describe("COLONY_RPC_DEF and RPC bridge", () => {
-  test("COLONY_RPC_DEF defines id, 10 methods, and changed event", () => {
+  test("COLONY_RPC_DEF defines id, 12 methods, and changed event", () => {
     expect(COLONY_RPC_DEF.id).toBe("local.opencode-colony");
     expect(Object.keys(COLONY_RPC_DEF.methods)).toEqual([
       "getBoardInfo",
@@ -126,10 +126,107 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       "getRoleConfig",
       "setRoleModel",
       "setAutoSpawnVerifier",
+      "setAutoAllowShell",
+      "setAutoSpawnMonitor",
       "previewUninstall",
       "executeUninstall",
     ]);
     expect(COLONY_RPC_DEF.events.changed).toBeDefined();
+  });
+
+  test("setAutoAllowShell and setAutoSpawnMonitor update runtime policy and surface in snapshot and role config", async () => {
+    await withBridgeHarness(async ({ registeredHandlers, registeredTools, emittedEvents }) => {
+      // Defaults when no colony exists yet
+      const emptySnap = (await registeredHandlers.getColonySnapshot({})) as {
+        autoAllowShell?: boolean;
+        autoSpawnMonitor?: boolean;
+      };
+      expect(emptySnap.autoAllowShell).toBe(false);
+      expect(emptySnap.autoSpawnMonitor).toBe(false);
+
+      const initialCfg = (await registeredHandlers.getRoleConfig({})) as {
+        autoAllowShell?: boolean;
+        autoSpawnMonitor?: boolean;
+      };
+      expect(initialCfg.autoAllowShell).toBe(false);
+      expect(initialCfg.autoSpawnMonitor).toBe(false);
+
+      // Initialize a colony so snapshot with active colony is also verified
+      const colonyTool = registeredTools.get("colony")!;
+      await colonyTool.execute({ action: "title", title: "Policy RPC Colony" }, { sessionID: "coord-sess-1" });
+
+      // Enable autoAllowShell
+      const shellOn = (await registeredHandlers.setAutoAllowShell({ enabled: true })) as {
+        ok: boolean;
+        autoAllowShell: boolean;
+      };
+      expect(shellOn).toEqual({ ok: true, autoAllowShell: true });
+      expect(
+        emittedEvents.some(
+          (e) =>
+            e.event === "changed" &&
+            (e.payload as { reason?: string; handle?: string }).reason === "policy_changed" &&
+            (e.payload as { reason?: string; handle?: string }).handle === "autoAllowShell",
+        ),
+      ).toBe(true);
+
+      // Enable autoSpawnMonitor
+      const monitorOn = (await registeredHandlers.setAutoSpawnMonitor({ enabled: true })) as {
+        ok: boolean;
+        autoSpawnMonitor: boolean;
+      };
+      expect(monitorOn).toEqual({ ok: true, autoSpawnMonitor: true });
+      expect(
+        emittedEvents.some(
+          (e) =>
+            e.event === "changed" &&
+            (e.payload as { reason?: string; handle?: string }).reason === "policy_changed" &&
+            (e.payload as { reason?: string; handle?: string }).handle === "autoSpawnMonitor",
+        ),
+      ).toBe(true);
+
+      const activeSnap = (await registeredHandlers.getColonySnapshot({ sessionId: "coord-sess-1" })) as {
+        autoAllowShell?: boolean;
+        autoSpawnMonitor?: boolean;
+      };
+      expect(activeSnap.autoAllowShell).toBe(true);
+      expect(activeSnap.autoSpawnMonitor).toBe(true);
+
+      const updatedCfg = (await registeredHandlers.getRoleConfig({ sessionId: "coord-sess-1" })) as {
+        autoAllowShell?: boolean;
+        autoSpawnMonitor?: boolean;
+      };
+      expect(updatedCfg.autoAllowShell).toBe(true);
+      expect(updatedCfg.autoSpawnMonitor).toBe(true);
+
+      // Disable both again and verify state reflects false
+      expect(await registeredHandlers.setAutoAllowShell({ enabled: false })).toEqual({
+        ok: true,
+        autoAllowShell: false,
+      });
+      expect(await registeredHandlers.setAutoSpawnMonitor({ enabled: false })).toEqual({
+        ok: true,
+        autoSpawnMonitor: false,
+      });
+
+      const finalSnap = (await registeredHandlers.getColonySnapshot({ sessionId: "coord-sess-1" })) as {
+        autoAllowShell?: boolean;
+        autoSpawnMonitor?: boolean;
+      };
+      expect(finalSnap.autoAllowShell).toBe(false);
+      expect(finalSnap.autoSpawnMonitor).toBe(false);
+
+      const finalCfg = (await registeredHandlers.getRoleConfig({ sessionId: "coord-sess-1" })) as {
+        autoAllowShell?: boolean;
+        autoSpawnMonitor?: boolean;
+      };
+      expect(finalCfg.autoAllowShell).toBe(false);
+      expect(finalCfg.autoSpawnMonitor).toBe(false);
+
+      // Reject non-boolean arguments
+      await expect(registeredHandlers.setAutoAllowShell({ enabled: "true" })).rejects.toThrow(/boolean/);
+      await expect(registeredHandlers.setAutoSpawnMonitor({ enabled: 1 })).rejects.toThrow(/boolean/);
+    });
   });
 
   test("registers all 5 RPC handlers and emits changed events", async () => {

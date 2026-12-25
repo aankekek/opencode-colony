@@ -166,6 +166,8 @@ function registerColonyPanel(deps) {
   let lastNavUrl = "";
   let reloadNonce = 0;
   let preferNative = false;
+  let expanded = false;
+  let savedSideWidth = 480;
   /** @type {string | null} */
   let embedError = null;
   let disposed = false;
@@ -770,6 +772,9 @@ function registerColonyPanel(deps) {
       const st = getState();
       return Boolean(st.activeForThisSession && st.sidebarShow);
     },
+    onFocus: () => {
+      onRefresh();
+    },
     render(view, _props) {
       const st = getState();
       const snap = st.snapshot;
@@ -865,6 +870,32 @@ function registerColonyPanel(deps) {
         );
       }
 
+      headerChildren.push(
+        ui.button({
+          key: "colony-expand",
+          icon: expanded ? "collapse" : "expand",
+          label: expanded ? "Restore panel width" : "Expand panel width",
+          help: expanded ? "Restore panel width" : "Expand panel width",
+          size: "small",
+          variant: "ghost",
+          onPress: () => {
+            if (Layout && typeof Layout.ResizeSide === "function") {
+              if (!expanded) {
+                const currentW =
+                  typeof Layout.SideWidth === "function" ? Number(Layout.SideWidth()) : 480;
+                savedSideWidth = Number.isFinite(currentW) && currentW > 0 ? currentW : 480;
+                expanded = true;
+                Layout.ResizeSide(Math.max(840, savedSideWidth + 320));
+              } else {
+                expanded = false;
+                Layout.ResizeSide(savedSideWidth);
+              }
+              notifyPanelChanged();
+            }
+          },
+        }),
+      );
+
       if (snap && snap.status === "running") {
         headerChildren.push(
           ui.button({
@@ -934,6 +965,57 @@ function registerColonyPanel(deps) {
           w: "full",
           grow: 1,
         });
+      } else if (targetUrl && !preferNative && creating && !embedError) {
+        body = ui.col(
+          {
+            key: "colony-embed-loading",
+            w: "full",
+            grow: 1,
+            pad: 24,
+            gap: 12,
+            align: "center",
+            justify: "center",
+          },
+          [
+            ui.row({ gap: 8, align: "center" }, [
+              ui.loader({ size: 16 }),
+              ui.text("Loading Colony Board...", {
+                size: 13,
+                weight: "medium",
+                color: "text-strong",
+              }),
+            ]),
+            ui.text("Connecting to the embedded live board for this session.", {
+              size: 12,
+              color: "text-weak",
+              textAlign: "center",
+              wrap: true,
+            }),
+            ui.row({ gap: 8, align: "center", wrap: true }, [
+              ui.button({
+                key: "colony-loading-switch-native",
+                text: "Switch to Native",
+                size: "small",
+                variant: "ghost",
+                onPress: () => {
+                  preferNative = true;
+                  notifyPanelChanged();
+                },
+              }),
+              ui.button({
+                key: "colony-loading-open-browser",
+                text: "Open in Browser",
+                size: "small",
+                variant: "outline",
+                onPress: () => {
+                  if (System && typeof System.OpenExternal === "function") {
+                    System.OpenExternal(targetUrl);
+                  }
+                },
+              }),
+            ]),
+          ],
+        );
       } else {
         body = renderNativeBoard(view, st, targetUrl, preferNative ? null : fallbackReason);
       }

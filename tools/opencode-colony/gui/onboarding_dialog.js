@@ -44,6 +44,8 @@ const {
  * @property {{ Fire(): void }} changed
  * @property {OnboardingModelPicker} modelPicker
  * @property {() => Promise<ColonyRoleConfig | null>} loadRoleConfig
+ * @property {(() => boolean) | undefined} [getAutoAllowShell]
+ * @property {((enabled: boolean) => void | Promise<void>) | undefined} [onToggleAutoAllowShell]
  * @property {(selections: Record<ColonyControlRole, string>) => Promise<{ ok: boolean, errors: string[] }>} onApplyModels
  * @property {() => void} onComplete
  * @property {() => void} onSkip
@@ -75,6 +77,8 @@ function registerOnboardingDialog(opts) {
     changed,
     modelPicker,
     loadRoleConfig,
+    getAutoAllowShell,
+    onToggleAutoAllowShell,
     onApplyModels,
     onComplete,
     onSkip,
@@ -175,6 +179,7 @@ function registerOnboardingDialog(opts) {
    */
   function renderIntro(view) {
     const recommended = getRecommended();
+    const turboOn = typeof getAutoAllowShell === "function" ? Boolean(getAutoAllowShell()) : false;
     return ui.col({ gap: 14, w: "full" }, [
       ui.text(
         "Welcome to Colony! How would you like to configure models for your 4 Colony roles?",
@@ -274,6 +279,52 @@ function registerOnboardingDialog(opts) {
           ],
         ),
       ]),
+      typeof onToggleAutoAllowShell === "function"
+        ? ui.frame(
+            {
+              key: "colony-onboard-shell-policy",
+              direction: "row",
+              w: "full",
+              pad: 12,
+              gap: 12,
+              align: "center",
+              justify: "between",
+              radius: 10,
+              fill: turboOn ? "accent-subtle" : "surface-1",
+              border: turboOn ? "accent" : "border-weak",
+              borderWidth: 1,
+            },
+            [
+              ui.col({ gap: 2, grow: 1, shrink: true, minW: 0 }, [
+                ui.row({ gap: 6, align: "center", wrap: true }, [
+                  ui.icon("shield", {
+                    size: 13,
+                    color: turboOn ? "accent" : "icon-weak",
+                  }),
+                  ui.text("Auto-allow colony shell in this workspace (Turbo)", {
+                    size: 12,
+                    weight: "semibold",
+                    color: "text-strong",
+                  }),
+                ]),
+                ui.text(
+                  "Default off. Scoped to this trusted workspace; file locks and read-only verifier edit guards stay enforced.",
+                  { size: 11, color: "text-weak", wrap: true },
+                ),
+              ]),
+              ui.switch({
+                key: "colony-onboard-shell-policy-switch",
+                label: "Auto-allow colony shell in this workspace (Turbo)",
+                checked: turboOn,
+                disabled: saving,
+                onChange: view.Handler((ev) => {
+                  void onToggleAutoAllowShell(Boolean(ev && ev.checked));
+                  redraw();
+                }),
+              }),
+            ],
+          )
+        : null,
       ui.row({ align: "center", justify: "between", pt: 4, w: "full" }, [
         ui.spacer({}),
         ui.button({

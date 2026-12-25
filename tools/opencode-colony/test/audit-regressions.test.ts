@@ -10,6 +10,7 @@ import { buildVerificationIncompleteNudge, findUnansweredMentionTarget, hasFresh
 import { parseMentionsFromText } from "../src/mentions.js";
 import { buildMemberOpeningPrompt, COORDINATOR_PROTOCOL } from "../src/prompts.js";
 import { validateChannelName, validateMemberName } from "../src/security.js";
+import { parseVerifierVerdict } from "../src/verdict.js";
 import { cleanupMemberWorkspace, DIRCOPY_MARKER_FILE, provisionMemberWorkspace } from "../src/workspace.js";
 
 function createHarness(repoDir: string, dbPath: string) {
@@ -2522,6 +2523,270 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
 
       const snapAfter = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
       expect(snapAfter.colony).toBeNull();
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("verifier opening prompt includes baseline-at-spawn, handoff-ref comparison, and Markdown table guidance; coordinator protocol links board", () => {
+    expect(COORDINATOR_PROTOCOL).toContain("[Open the Colony Board](colony://board)");
+
+    const verifierPrompt = buildMemberOpeningPrompt({
+      colonyId: "sw_verify_prompt",
+      name: "verifier",
+      role: "verifier",
+      brief: "Verify implementation",
+      workspaceMode: "inherit",
+      workspaceDir: "/repo",
+      ownedGlobs: [],
+      channels: ["main"],
+    });
+    expect(verifierPrompt).toContain("[baseline]");
+    expect(verifierPrompt).toContain("#seq");
+    expect(verifierPrompt).toContain("Baseline-at-spawn");
+    expect(verifierPrompt).toContain("Handoff-ref comparison");
+    expect(verifierPrompt).toContain("| Check | Result |");
+  });
+
+  test("parseVerifierVerdict parses PASS and FAIL posts containing Markdown | Check | Result | verification tables", () => {
+    const passPost = [
+      "@coordinator PASS — independent verification matches #4 against [baseline] #2.",
+      "",
+      "| Check | Result |",
+      "| --- | --- |",
+      "| Exists | OK (created after baseline) |",
+      "| Tests | 28 passed, 0 failed |",
+      "| Baseline vs Handoff #4 | Hash matches new artifact |",
+      "| Verdict | PASS |",
+    ].join("\n");
+    expect(parseVerifierVerdict(passPost)).toBe("PASS");
+
+    const failPost = [
+      "@w1 FAIL — regression detected comparing #7 against [baseline] #1.",
+      "",
+      "| Check | Result |",
+      "| --- | --- |",
+      "| Typecheck | PASS |",
+      "| Unit tests | 1 failing in src/parser.ts:44 |",
+      "| Verdict | FAIL |",
+      "",
+      "Verdict: FAIL",
+    ].join("\n");
+    expect(parseVerifierVerdict(failPost)).toBe("FAIL");
+
+    const labeledPassAfterTable = [
+      "@coordinator Verification report for #9:",
+      "",
+      "| Check | Result |",
+      "| --- | --- |",
+      "| Diff | Clean |",
+      "| Suite | Green |",
+      "",
+      "Final Verdict: PASS",
+    ].join("\n");
+    expect(parseVerifierVerdict(labeledPassAfterTable)).toBe("PASS");
+  });
+
+  test("colony tool actions (title, plan, status, complete) return board_link and numeric elapsed_ms", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-board-link-elapsed-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const coordCtx = { sessionID: "sess_coord" };
+
+      const titleRes = JSON.parse(
+        (await colonyTool.execute({ action: "title", title: "Link & Elapsed Test" }, coordCtx)).content,
+      );
+      expect(titleRes.ok).toBe(true);
+      const colonyId = titleRes.colony_id as string;
+      expect(titleRes.board_link).toBe(`colony://board/${colonyId}`);
+      expect(typeof titleRes.elapsed_ms).toBe("number");
+      expect(titleRes.elapsed_ms).toBeGreaterThanOrEqual(0);
+
+      const planRes = JSON.parse(
+        (await colonyTool.execute({ action: "plan", tasks: ["Unit A", "Unit B"] }, coordCtx)).content,
+      );
+      expect(planRes.ok).toBe(true);
+      expect(planRes.board_link).toBe(`colony://board/${colonyId}`);
+      expect(typeof planRes.elapsed_ms).toBe("number");
+      expect(planRes.elapsed_ms).toBeGreaterThanOrEqual(0);
+
+      const statusRes = JSON.parse((await colonyTool.execute({ action: "status" }, coordCtx)).content);
+      expect(statusRes.ok).toBe(true);
+      expect(statusRes.board_link).toBe(`colony://board/${colonyId}`);
+      expect(typeof statusRes.elapsed_ms).toBe("number");
+      expect(statusRes.elapsed_ms).toBeGreaterThanOrEqual(0);
+
+      const completeRes = JSON.parse(
+        (await colonyTool.execute({ action: "complete", summary: "All done" }, coordCtx)).content,
+      );
+      expect(completeRes.ok).toBe(true);
+      expect(completeRes.board_link).toBe(`colony://board/${colonyId}`);
+      expect(typeof completeRes.elapsed_ms).toBe("number");
+      expect(completeRes.elapsed_ms).toBeGreaterThanOrEqual(0);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("autoSpawnMonitor defaults to false and auto-spawns @monitor on first worker add when enabled via setAutoSpawnMonitor", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-auto-monitor-"));
+    const repoDir = join(root, "repo");
+    const dataDir = join(root, "data");
+    const dbPath = join(dataDir, "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    // Phase 1: default false -> adding a worker does NOT spawn @monitor
+    const h1 = createHarness(repoDir, dbPath);
+    const cleanup1 = (await colonyRuntimePlugin.setup(h1.ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = h1.tools.get("colony");
+      const handlers = (h1.ctx as any)._rpcHandlers;
+      expect((await handlers.getRoleConfig({})).autoSpawnMonitor).toBe(false);
+
+      const add1 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w1", brief: "First task" }, { sessionID: "sess_coord" }))
+          .content,
+      );
+      expect(add1.ok).toBe(true);
+
+      const snap1 = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap1.members.some((m: any) => m.role === "monitor")).toBe(false);
+
+      // Enable autoSpawnMonitor -> persisted to workspace-policy.json
+      const setRes = await handlers.setAutoSpawnMonitor({ enabled: true });
+      expect(setRes).toEqual({ ok: true, autoSpawnMonitor: true });
+
+      const policyPath = join(dataDir, "workspace-policy.json");
+      expect(existsSync(policyPath)).toBe(true);
+      const savedPolicy = JSON.parse(readFileSync(policyPath, "utf8")) as {
+        autoAllowShell: boolean;
+        autoSpawnMonitor: boolean;
+      };
+      expect(savedPolicy.autoSpawnMonitor).toBe(true);
+
+      await handlers.completeColony({
+        colonyId: snap1.colony.id,
+        callerSessionId: "sess_coord",
+        summary: "phase 1 done",
+      });
+    } finally {
+      await cleanup1();
+    }
+
+    // Phase 2: fresh plugin instance loads persisted workspace-policy.json -> first worker add auto-spawns @monitor
+    const h2 = createHarness(repoDir, dbPath);
+    const cleanup2 = (await colonyRuntimePlugin.setup(h2.ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = h2.tools.get("colony");
+      const handlers = (h2.ctx as any)._rpcHandlers;
+      expect((await handlers.getRoleConfig({})).autoSpawnMonitor).toBe(true);
+
+      const addFirst = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w1", brief: "Work 1" }, { sessionID: "sess_coord" }))
+          .content,
+      );
+      expect(addFirst.ok).toBe(true);
+
+      let snap2 = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      const monitorsAfterFirst = snap2.members.filter((m: any) => m.role === "monitor");
+      expect(monitorsAfterFirst).toHaveLength(1);
+      expect(monitorsAfterFirst[0].name).toBe("monitor");
+
+      // Second worker add must NOT duplicate @monitor
+      const addSecond = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w2", brief: "Work 2" }, { sessionID: "sess_coord" }))
+          .content,
+      );
+      expect(addSecond.ok).toBe(true);
+
+      snap2 = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap2.members.filter((m: any) => m.role === "monitor")).toHaveLength(1);
+    } finally {
+      await cleanup2();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("per-workspace setAutoAllowShell(true) persists to workspace-policy.json and updates live member sessions with allow shell permissions", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-auto-shell-live-"));
+    const repoDir = join(root, "repo");
+    const dataDir = join(root, "data");
+    const dbPath = join(dataDir, "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools } = createHarness(repoDir, dbPath);
+    const sessionUpdates: Array<{
+      sessionID: string;
+      permissions?: Array<{ action: string; resource: string; effect: string }>;
+    }> = [];
+    ctx.session.update = async (input: {
+      sessionID: string;
+      permissions?: Array<{ action: string; resource: string; effect: string }>;
+    }) => {
+      sessionUpdates.push(input);
+    };
+
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const handlers = (ctx as any)._rpcHandlers;
+
+      const addW1 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w1", brief: "Work 1" }, { sessionID: "sess_coord" })).content,
+      );
+      const addVer = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "verifier", role: "verifier", brief: "Verify work" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addW1.ok).toBe(true);
+      expect(addVer.ok).toBe(true);
+      const w1Sess = addW1.spawned[0].session_id as string;
+      const verSess = addVer.spawned[0].session_id as string;
+
+      sessionUpdates.length = 0;
+
+      const res = await handlers.setAutoAllowShell({ enabled: true });
+      expect(res).toEqual({ ok: true, autoAllowShell: true });
+
+      const policyPath = join(dataDir, "workspace-policy.json");
+      expect(existsSync(policyPath)).toBe(true);
+      const savedPolicy = JSON.parse(readFileSync(policyPath, "utf8")) as {
+        autoAllowShell: boolean;
+        autoSpawnMonitor: boolean;
+      };
+      expect(savedPolicy.autoAllowShell).toBe(true);
+
+      // Every live colony member receives a session.update with shell: allow
+      for (const sid of ["sess_coord", w1Sess, verSess]) {
+        const update = sessionUpdates.find((u) => u.sessionID === sid);
+        expect(update).toBeDefined();
+        const shellPerm = update?.permissions?.find((p) => p.action === "shell");
+        expect(shellPerm?.effect).toBe("allow");
+        const extPerm = update?.permissions?.find((p) => p.action === "external_directory");
+        expect(extPerm?.effect).toBe("deny");
+      }
+
+      // Verifier still keeps edit: deny
+      const verUpdate = sessionUpdates.find((u) => u.sessionID === verSess);
+      expect(verUpdate?.permissions?.find((p) => p.action === "edit")?.effect).toBe("deny");
     } finally {
       await cleanup();
       try {

@@ -215,14 +215,14 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
         const brief = incremental
           ? [
               `You are the colony verifier. Completed worker track(s) ready for incremental verification: ${doneNames} (latest #${latestPost.colony_seq} from ${latestPost.author_name}); still in progress: ${openNames}.`,
-              `Start verifying the completed track(s) NOW — do not wait for remaining workers. Read the board with read_board, inspect diffs and run concrete checks.`,
-              `Post FAIL naming the owning @worker with exact file:line if you find issues, or an incremental OK/VERIFIED summary to @${coord.name} (reserve final PASS until all worker tracks are complete).`,
+              `Note in your report that you were spawned post-write (after worker [done] #${latestPost.colony_seq}). Start verifying the completed track(s) NOW — do not wait for remaining workers. Read the board with read_board, compare directly against worker handoff #${latestPost.colony_seq} plus git diff/timestamps, and run concrete checks.`,
+              `Include a concise \`| Check | Result |\` Markdown table. Start with FAIL naming the owning @worker with exact file:line if you find issues, or lead with VERIFIED/OK (without leading PASS/FAIL) for an incremental summary to @${coord.name} (reserve final PASS until all worker tracks are complete).`,
               `Read-only: do not edit workspace files.`,
             ].join(" ")
           : [
               `You are the colony verifier. All worker tracks are complete (latest #${latestPost.colony_seq} from ${latestPost.author_name}).`,
-              `Verify completed worker output against the colony objective: read board with read_board, independently verify each finished track, inspect diffs and run concrete checks (tests/builds/file review).`,
-              `Then post PASS to @${coord.name} if all checks pass, or FAIL with exact file:line issues naming the responsible @worker.`,
+              `Note in your report that you were spawned post-write (after worker [done] #${latestPost.colony_seq}). Verify completed worker output against the colony objective: read board with read_board, independently verify each finished track, compare directly against worker handoff #${latestPost.colony_seq} plus git diff/timestamps, and run concrete checks (tests/builds/file review).`,
+              `Include a concise \`| Check | Result |\` Markdown table with leading PASS to @${coord.name} if all checks pass, or leading FAIL with exact file:line issues naming the responsible @worker.`,
               `Read-only: do not edit workspace files.`,
             ].join(" ");
         await deps.spawnVerifier({
@@ -261,8 +261,8 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     verificationRequestsInFlight.add(colonyId);
     try {
       const verifyMsg = incremental
-        ? `@${fresh.name} [verify] Incremental verification ready: ${latestPost.author_name} finished (#${latestPost.colony_seq}; completed: ${doneNames}; still open: ${openNames}). Verify the completed track(s) now with read_board, diff inspection, and concrete checks — do not wait for remaining workers. Post FAIL to the owning @worker if issues are found, or an incremental OK/VERIFIED summary to @${coord.name} (reserve final PASS until all tracks are complete).`
-        : `@${fresh.name} [verify] All worker tracks are complete (latest #${latestPost.colony_seq}). Independently verify completed worker output against the colony objective: read board with read_board, inspect diffs and run concrete checks, then post PASS to @${coord.name} or FAIL with exact file:line issues naming the responsible @worker.`;
+        ? `@${fresh.name} [verify] Incremental verification ready: ${latestPost.author_name} finished (#${latestPost.colony_seq}; completed: ${doneNames}; still open: ${openNames}). Verify the completed track(s) now with read_board, compare against your [baseline] (if captured) and worker handoff #${latestPost.colony_seq} plus git diff/timestamps, and run concrete checks — do not wait for remaining workers. Include a concise \`| Check | Result |\` table; start with FAIL to the owning @worker if issues are found, or VERIFIED/OK to @${coord.name} (reserve final PASS until all tracks are complete).`
+        : `@${fresh.name} [verify] All worker tracks are complete (latest #${latestPost.colony_seq}). Independently verify completed worker output against the colony objective: read board with read_board, compare against your [baseline] (if captured) and worker handoff #${latestPost.colony_seq} plus git diff/timestamps, and run concrete checks. Include a concise \`| Check | Result |\` table with leading PASS to @${coord.name} or FAIL with exact file:line issues naming the responsible @worker.`;
       await postToBoard(
         colonyId,
         coord.name,

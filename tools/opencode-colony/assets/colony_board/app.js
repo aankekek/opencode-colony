@@ -28,6 +28,7 @@
     seenSeqs: new Set(),
     firstLoad: true,
     hiddenAgents: new Set(),
+    memberFilter: null,
     // The channel the feed narrows to: '' for every channel, 'main', or a
     // channel name. Only offered once the colony has a non-main channel.
     channel: '',
@@ -323,6 +324,7 @@
     state.snap = null;
     state.seenSeqs.clear();
     state.hiddenAgents.clear();
+    state.memberFilter = null;
     state.channel = '';
     state.expanded.clear();
     feedMarkup = '';
@@ -473,6 +475,12 @@
           renderFeed();
         }
       },
+      filterMember: (name) => {
+        state.memberFilter = name || null;
+        renderFilters();
+        renderFeed();
+        if (state.tab === 'graph' && state.snap) renderGraph();
+      },
     };
   }
 
@@ -514,6 +522,36 @@
     };
     fill('f-agent', 'From anyone', posters.map((n) => [n, `From ${n}`]));
     fill('f-mention', 'To anyone', [['@none', 'To no one'], ['@all', 'To @all'], ...names.map((n) => [n, `To ${n}`])]);
+    renderMemberFilterChip();
+  }
+
+  function renderMemberFilterChip() {
+    const toolbar = $('tab-feed')?.querySelector('.toolbar');
+    if (!toolbar) return;
+    let bar = $('f-member-bar');
+    if (!state.memberFilter) {
+      if (bar) bar.remove();
+      return;
+    }
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = 'f-member-bar';
+      bar.className = 'o2-mfilter-bar';
+      const searchbar = toolbar.querySelector('.searchbar');
+      if (searchbar && searchbar.nextSibling) toolbar.insertBefore(bar, searchbar.nextSibling);
+      else toolbar.appendChild(bar);
+    }
+    bar.innerHTML = `<button type="button" class="o2-mfilter-chip" data-clear-member-filter data-testid="colony-member-filter-chip" title="Clear member filter">Filtered: <b>@${esc(state.memberFilter)}</b> <span aria-hidden="true">×</span></button>`;
+    const btn = bar.querySelector('[data-clear-member-filter]');
+    if (btn) {
+      btn.onclick = () => {
+        state.memberFilter = null;
+        window.ColonyHive?.setFilterMember?.(null);
+        renderFilters();
+        renderFeed();
+        if (state.tab === 'graph' && state.snap) renderGraph();
+      };
+    }
   }
 
   // ---------- channels ----------
@@ -590,13 +628,13 @@
   }
 
   function filtersActive() {
-    return !!($('f-agent').value || $('f-mention').value || $('f-search').value.trim() || state.hiddenAgents.size || state.channel);
+    return !!($('f-agent').value || $('f-mention').value || $('f-search').value.trim() || state.hiddenAgents.size || state.channel || state.memberFilter);
   }
 
   // The filter panel is collapsed by default; a dot on its toggle shows that
   // a filter inside it is narrowing the feed.
   function updateFilterToggle() {
-    const hidden = !!($('f-agent').value || $('f-mention').value || state.hiddenAgents.size);
+    const hidden = !!($('f-agent').value || $('f-mention').value || state.hiddenAgents.size || state.memberFilter);
     const t = $('f-toggle');
     t.classList.toggle('active', hidden);
     t.title = hidden ? 'Filters (active)' : 'Filters';
@@ -615,6 +653,13 @@
     return s.messages.filter((m) => {
       if (ch && chanOf(m) !== ch) return false;
       if (state.hiddenAgents.has(m.agent)) return false;
+      if (state.memberFilter) {
+        const mf = state.memberFilter;
+        const mfLead = mf === 'coordinator' ? (window.ColonyHive?.leadName || 'coordinator') : mf;
+        const hit = m.agent === mf || m.agent === mfLead ||
+          (m.mentions || []).includes(mf) || (m.mentions || []).includes(mfLead);
+        if (!hit) return false;
+      }
       if (from && m.agent !== from) return false;
       if (to === '@none' && ((m.mentions || []).length || m.all || (m.channel_mentions || []).length)) return false;
       if (to === '@all' && !m.all) return false;
@@ -952,7 +997,7 @@
     const upto = replaying ? replay.idx : all.length;
     if (hiveOn) {
       const cur = replaying && upto > 0 ? all[upto - 1] : null;
-      window.ColonyHive.map(s, $('hive'), { seq: replaying ? (cur ? cur.seq : 0) : null });
+      window.ColonyHive.map(s, $('hive'), { seq: replaying ? (cur ? cur.seq : 0) : null, highlightMember: state.memberFilter });
       renderReplayBar(all, upto, cur);
       return;
     }
@@ -978,6 +1023,19 @@
     const newEdgeKeys = state.newEdgeKeys;
     state.newEdgeKeys = new Set();
 
+    const mfRaw = state.memberFilter;
+    const mfName = mfRaw ? (mfRaw === 'coordinator' ? (window.ColonyHive?.leadName || 'coordinator') : mfRaw) : null;
+    const mfRelated = mfName ? new Set([mfName]) : null;
+    if (mfRelated) {
+      for (const [k] of edges) {
+        const [from, to] = k.split('>');
+        if (from === mfName || to === mfName) {
+          mfRelated.add(from);
+          mfRelated.add(to);
+        }
+      }
+    }
+
     let edgesSvg = '', countsSvg = '', dots = '', curIdx = 0;
     for (const [k, e] of edges) {
       const [from, to] = k.split('>');
@@ -988,11 +1046,12 @@
       const w = 1 + (3 * n) / max;
       const cur = isCur(from, to);
       const pulse = replaying ? cur && animateCur : newEdgeKeys.has(k);
+      const mfDimEdge = !!mfName && from !== mfName && to !== mfName;
       const id = cur ? `cur-edge-${curIdx++}` : '';
-      edgesSvg += `<path ${id ? `id="${id}"` : ''} class="edge ${e.direct ? '' : 'via-all'} ${pulse ? 'pulse' : ''} ${cur ? 'cur' : ''} ${replaying && !cur ? 'past' : ''}" d="${d}" ` +
+      edgesSvg += `<path ${id ? `id="${id}"` : ''} class="edge ${e.direct ? '' : 'via-all'} ${pulse ? 'pulse' : ''} ${cur ? 'cur' : ''} ${replaying && !cur ? 'past' : ''} ${mfDimEdge ? 'mf-dim' : ''}" d="${d}" ` +
         `stroke-width="${w.toFixed(2)}" marker-end="url(#arrow)"><title>${esc(from)} → ${esc(to)}: ${e.direct} direct` +
         `${e.viaAll ? `, ${e.viaAll} via @all` : ''}</title></path>`;
-      if (n > 1) countsSvg += `<text class="count" x="${mx}" y="${my + 3}" text-anchor="middle">${n}</text>`;
+      if (n > 1) countsSvg += `<text class="count${mfDimEdge ? ' mf-dim' : ''}" x="${mx}" y="${my + 3}" text-anchor="middle">${n}</text>`;
       if (id && animateCur) {
         dots += `<circle class="msg-dot" r="4.5"><animateMotion class="dot-anim" dur="0.9s" begin="indefinite" fill="freeze"><mpath href="#${id}"/></animateMotion></circle>`;
       } else if (id) {
@@ -1021,7 +1080,8 @@
       const tip = n.m
         ? `${n.id} · ${n.m.role}${n.m.model ? ' · ' + n.m.model : ''} · ${statusLabel(status)} · ${n.m.steps || 0} steps · ${n.m.posts} posts · ${n.m.unread} unread${ring ? ` · ${ring} unaddressed` : ''}${broadcasts.get(n.id) ? ` · ${broadcasts.get(n.id)} @all` : ''}${n.m.activity && status === 'working' ? `\n${n.m.activity}` : ''}${n.m.owner ? `\non ${n.m.owner.label}` : ''}${n.m.conversation_id && n.m.local !== false && canOpenConversation() ? '\nClick to open conversation' : ''}`
         : `${n.id} (not on the roster)`;
-      const cls = ['node', isActive(n.id) ? '' : 'inactive', hot ? 'hot' : '', status === 'killed' ? 'killed' : '', n.m ? '' : 'outsider'].filter(Boolean).join(' ');
+      const mfNodeCls = mfName ? (n.id === mfName ? 'mf-match' : (mfRelated.has(n.id) ? '' : 'mf-dim')) : '';
+      const cls = ['node', isActive(n.id) ? '' : 'inactive', hot ? 'hot' : '', status === 'killed' ? 'killed' : '', n.m ? '' : 'outsider', mfNodeCls].filter(Boolean).join(' ');
       nodesSvg += `<g class="${cls}" data-conv="${esc(n.m?.conversation_id || '')}">` +
         `<title>${esc(tip)}</title>` +
         (ring ? `<rect class="ring" x="${p.x - p.w / 2 - 4}" y="${p.y - p.h / 2 - 4}" width="${p.w + 8}" height="${p.h + 8}" rx="${p.h / 2 + 4}"/>` : '') +
@@ -2338,9 +2398,13 @@
     $('f-mention').classList.remove('set');
     state.hiddenAgents.clear();
     state.channel = '';
+    state.memberFilter = null;
+    window.ColonyHive?.setFilterMember?.(null);
     renderAgents();
+    renderFilters();
     renderChannels();
     renderFeed();
+    if (state.tab === 'graph' && state.snap) renderGraph();
   }
 
   function goToPost(seq) {

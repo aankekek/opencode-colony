@@ -58,6 +58,8 @@ export interface ColonySnapshot {
   boardUrl: string;
   head: number;
   stalled?: boolean;
+  autoAllowShell?: boolean;
+  autoSpawnMonitor?: boolean;
   members: ColonySnapshotMember[];
   board_posts: ColonySnapshotPost[];
   file_locks: ColonySnapshotFileLock[];
@@ -93,6 +95,8 @@ export interface ColonyRoleConfig {
   colonyTitle: string | null;
   colonyStatus: string;
   autoSpawnVerifier?: boolean;
+  autoAllowShell?: boolean;
+  autoSpawnMonitor?: boolean;
   roleModels: {
     coordinator: string;
     worker: string;
@@ -304,6 +308,26 @@ export const COLONY_RPC_DEF = {
         isObject(v) && typeof v.ok === "boolean" && typeof v.autoSpawnVerifier === "boolean"
           ? null
           : "output must contain ok and autoSpawnVerifier booleans",
+      ),
+    },
+    setAutoAllowShell: {
+      input: optionalObjectSchema<{ enabled: boolean }>((v) =>
+        typeof v.enabled === "boolean" ? null : "enabled must be a boolean",
+      ),
+      output: standardSchema<{ ok: boolean; autoAllowShell: boolean }>((v) =>
+        isObject(v) && typeof v.ok === "boolean" && typeof v.autoAllowShell === "boolean"
+          ? null
+          : "output must contain ok and autoAllowShell booleans",
+      ),
+    },
+    setAutoSpawnMonitor: {
+      input: optionalObjectSchema<{ enabled: boolean }>((v) =>
+        typeof v.enabled === "boolean" ? null : "enabled must be a boolean",
+      ),
+      output: standardSchema<{ ok: boolean; autoSpawnMonitor: boolean }>((v) =>
+        isObject(v) && typeof v.ok === "boolean" && typeof v.autoSpawnMonitor === "boolean"
+          ? null
+          : "output must contain ok and autoSpawnMonitor booleans",
       ),
     },
     previewUninstall: {

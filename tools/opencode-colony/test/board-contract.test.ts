@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
-import { startBoardServer, TOKEN_COOKIE } from "../src/board-server.js";
+import { startBoardServer, synthesizeColonyPlan, TOKEN_COOKIE } from "../src/board-server.js";
 import { RAW_TAIL_BYTES, VIEW_MAX_BYTES } from "../src/board-snapshot.js";
 import { openSqliteDatabase, ColonyBoardDB } from "../src/db.js";
 
@@ -403,6 +403,150 @@ describe("board snapshot contract", () => {
     } finally {
       await board.close();
     }
+  });
+
+  test("/api/colony includes member brief and assignedTasks, synthesizes plan when absent, and prefers explicit plan.json", async () => {
+    const board = await makeBoard();
+    try {
+      const tasks = board.db.createPlan(board.colony.id, ["Implement parser", "Add contract tests"]);
+      const w1 = board.db.listMembers(board.colony.id, true).find((m) => m.name === "w1")!;
+      board.db.assignTasks(board.colony.id, w1.id, w1.name, [tasks[0].id]);
+
+      // Without plan.json on disk, /api/colony returns a synthesized plan plus member brief & assignedTasks
+      const snap = await board.get();
+      const w1Snap = snap.members.find((m: any) => m.name === "w1");
+      expect(w1Snap).toBeDefined();
+      expect(w1Snap.brief).toBe("work");
+      expect(w1Snap.assignedTasks).toEqual(["Implement parser"]);
+
+      expect(snap.plan).toBeDefined();
+      expect(snap.plan.goal).toEqual({
+        title: "Contract",
+        line: "Pin the pane contract",
+      });
+      expect(snap.plan.threads.map((t: any) => t.id)).toContain(`task-thread-${tasks[0].id}`);
+      expect(snap.plan.threads.map((t: any) => t.id)).toContain(`task-thread-${tasks[1].id}`);
+      expect(snap.plan.tasks.w1).toBe("Implement parser");
+
+      // Writing an explicit plan.json overrides the synthesized plan
+      const customPlan = {
+        goal: { title: "Explicit Disk Plan", line: "Custom narrator goal line" },
+        threads: [{ id: "custom-1", title: "Custom Thread", goal: "From disk", outcome: "Ready", tasks: ["w1"] }],
+        tasks: { w1: "Custom disk task" },
+      };
+      writeFileSync(join(board.colonyDir, "plan.json"), JSON.stringify(customPlan), "utf8");
+
+      const snapWithDiskPlan = await board.get();
+      expect(snapWithDiskPlan.plan).toEqual(customPlan);
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("hive.js and app.js expose member filter syncing, filter chip, and full-size hexagon thresholds", () => {
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const hiveSource = readFileSync(join(testDir, "..", "assets", "colony_board", "hive.js"), "utf8");
+    const appSource = readFileSync(join(testDir, "..", "assets", "colony_board", "app.js"), "utf8");
+
+    expect(hiveSource).toContain("setFilterMember(");
+    expect(hiveSource).toContain("hooks.filterMember");
+    expect(hiveSource).toContain("R >= (cells.length <= 4 ? 64 : 76)");
+    expect(hiveSource).toContain("R >= (cells.length <= 4 ? 68 : 92)");
+
+    expect(appSource).toContain("filterMember:");
+    expect(appSource).toContain("setFilterMember");
+    expect(appSource).toContain("o2-mfilter-chip");
+  });
+});
+
+describe("synthesizeColonyPlan", () => {
+  test("uses colony.objective as goal.line when distinct from title, and falls back when identical", () => {
+    const distinct = synthesizeColonyPlan({
+      colony: { title: "Auth Migration", objective: "Move session cookies to HttpOnly tokens", status: "running" },
+      members: [],
+      dbTasks: [],
+      posts: [],
+    });
+    expect(distinct.goal).toEqual({
+      title: "Auth Migration",
+      line: "Move session cookies to HttpOnly tokens",
+    });
+
+    const same = synthesizeColonyPlan({
+      colony: { title: "Auth Migration", objective: "auth migration", status: "running" },
+      members: [],
+      dbTasks: [{ id: 1, label: "Swap cookie flags", status: "open", assignee_member_id: null, assignee_name: null }],
+      posts: [],
+    });
+    expect(same.goal.title).toBe("Auth Migration");
+    expect(same.goal.line).toContain("1 task");
+    expect(same.goal.line).toContain("Swap cookie flags");
+  });
+
+  test("builds task threads + Verification thread for unassigned verifier with outcomes from [done] and PASS posts", () => {
+    const plan = synthesizeColonyPlan({
+      colony: { title: "Release Prep", objective: "Ship v2 safely", status: "running" },
+      members: [
+        { id: "m-coord", name: "coordinator", role: "coordinator", state: "working", brief: "Lead" },
+        { id: "m-w1", name: "w1", role: "worker", state: "waiting", brief: "You are responsible for updating parser logic." },
+        { id: "m-w2", name: "w2", role: "worker", state: "working", brief: "Assignment: Write regression suite for CLI." },
+        { id: "m-ver", name: "verifier", role: "verifier", state: "waiting", brief: "Verify release artifacts and tests." },
+      ],
+      dbTasks: [
+        { id: 10, label: "Update parser logic", status: "done", assignee_member_id: "m-w1", assignee_name: "w1" },
+        { id: 11, label: "Write regression suite", status: "assigned", assignee_member_id: "m-w2", assignee_name: "w2" },
+      ],
+      posts: [
+        { colony_seq: 1, author_name: "w1", body: "@coordinator [done] Updated parser and fixed edge cases." },
+        { colony_seq: 2, author_name: "verifier", body: "@coordinator PASS — all 42 tests green." },
+      ],
+    });
+
+    expect(plan.threads.map((t) => t.id)).toEqual([
+      "task-thread-10",
+      "task-thread-11",
+      "thread-verification",
+    ]);
+
+    const t10 = plan.threads.find((t) => t.id === "task-thread-10")!;
+    expect(t10.title).toBe("Update parser logic");
+    expect(t10.outcome).toContain("Updated parser and fixed edge cases");
+    expect(t10.tasks).toEqual(["task-10"]);
+
+    const t11 = plan.threads.find((t) => t.id === "task-thread-11")!;
+    expect(t11.outcome).toBe("");
+
+    const verThread = plan.threads.find((t) => t.id === "thread-verification")!;
+    expect(verThread.title).toBe("Verification");
+    expect(verThread.tasks).toEqual(["verifier"]);
+    expect(verThread.outcome).toContain("PASS");
+
+    // tasks maps members from assignedTasks or cleaned brief
+    expect(plan.tasks.w1).toBe("Update parser logic");
+    expect(plan.tasks.w2).toBe("Write regression suite");
+    expect(plan.tasks.verifier).toBe("Verify release artifacts and tests");
+    expect(plan.tasks.coordinator).toBeUndefined();
+  });
+
+  test("falls back cleanly to worker threads and cleaned briefs when dbTasks is empty", () => {
+    const plan = synthesizeColonyPlan({
+      colony: { title: "Quick Fix", objective: "", status: "running" },
+      members: [
+        { id: "m-coord", name: "coordinator", role: "coordinator", state: "working", brief: "Coordinate" },
+        { id: "m-a", name: "alpha", role: "worker", state: "working", brief: "You are responsible for fixing flaky timeout tests.\nExtra details here." },
+        { id: "m-v", name: "verifier", role: "verifier", state: "waiting", brief: "" },
+      ],
+      dbTasks: [],
+      posts: [
+        { colony_seq: 1, author_name: "alpha", body: "[done] Stabilized timeout tests" },
+      ],
+    });
+
+    expect(plan.threads.map((t) => t.id)).toEqual(["worker-thread-alpha", "worker-thread-verifier"]);
+    expect(plan.tasks.alpha).toBe("Fixing flaky timeout tests");
+    expect(plan.tasks.verifier).toBe("Independent verification");
+    expect(plan.threads[0].outcome).toBe("Stabilized timeout tests");
+    expect(plan.threads[1].title).toBe("Independent verification");
   });
 });
 

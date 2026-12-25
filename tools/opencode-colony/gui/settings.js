@@ -20,6 +20,8 @@ const { COLONY_SETTINGS_PAGE_ID, SETTINGS_ENTRIES } = require("./state.js");
  * @property {ColonyRpcStatus} rpcStatus
  * @property {number} colonyCount
  * @property {boolean | undefined} [autoSpawnVerifier]
+ * @property {boolean | undefined} [autoSpawnMonitor]
+ * @property {boolean | undefined} [autoAllowShell]
  */
 
 /**
@@ -29,6 +31,8 @@ const { COLONY_SETTINGS_PAGE_ID, SETTINGS_ENTRIES } = require("./state.js");
  * @property {() => ColonySettingsState} getState
  * @property {(key: keyof ColonySettings, value: boolean) => void} updateSetting
  * @property {(enabled: boolean) => void} [onToggleAutoSpawnVerifier]
+ * @property {(enabled: boolean) => void} [onToggleAutoSpawnMonitor]
+ * @property {(enabled: boolean) => void} [onToggleAutoAllowShell]
  * @property {() => void} onRefresh
  * @property {() => void} [onOpenSetupWizard]
  * @property {() => void} onOpenPanel
@@ -68,6 +72,8 @@ function registerColonySettings(deps) {
     getState,
     updateSetting,
     onToggleAutoSpawnVerifier,
+    onToggleAutoSpawnMonitor,
+    onToggleAutoAllowShell,
     onRefresh,
     onOpenSetupWizard,
     onOpenPanel,
@@ -159,6 +165,14 @@ function registerColonySettings(deps) {
           ),
           settingSwitchRow(
             view,
+            "colony-board.preferSplitPane",
+            "Open Colony Board in split pane",
+            "Open Colony Board alongside the session in a split pane when supported",
+            "preferSplitPane",
+            settings.preferSplitPane,
+          ),
+          settingSwitchRow(
+            view,
             "colony-board.pillbarShow",
             "Show titlebar status pill",
             "Show live active, waiting, and post counts in the window titlebar",
@@ -226,6 +240,47 @@ function registerColonySettings(deps) {
               onChange: view.Handler((/** @type {any} */ ev) => {
                 if (typeof onToggleAutoSpawnVerifier === "function") {
                   onToggleAutoSpawnVerifier(Boolean(ev && ev.checked));
+                }
+              }),
+            }),
+          ),
+          ui.settingsRow(
+            {
+              key: "colony-board.autoSpawnMonitor",
+              id: "colony-board.autoSpawnMonitor",
+              title: "Auto-spawn monitor",
+              description:
+                "Automatically spawn @monitor to detect stalls and nudge blocked colony threads",
+            },
+            ui.switch({
+              key: "colony-board.autoSpawnMonitor.switch",
+              label: "Auto-spawn monitor",
+              checked: state.autoSpawnMonitor ?? false,
+              onChange: view.Handler((/** @type {any} */ ev) => {
+                if (typeof onToggleAutoSpawnMonitor === "function") {
+                  onToggleAutoSpawnMonitor(Boolean(ev && ev.checked));
+                }
+              }),
+            }),
+          ),
+        ]),
+
+        ui.settingsList({ key: "colony-settings-permissions", title: "Permissions" }, [
+          ui.settingsRow(
+            {
+              key: "colony-board.autoAllowShell",
+              id: "colony-board.autoAllowShell",
+              title: "Auto-allow colony shell (Turbo)",
+              description:
+                "Automatically approve shell commands from colony workers in this trusted workspace (default off). File locks and external-directory isolation remain enforced.",
+            },
+            ui.switch({
+              key: "colony-board.autoAllowShell.switch",
+              label: "Auto-allow colony shell (Turbo)",
+              checked: state.autoAllowShell ?? false,
+              onChange: view.Handler((/** @type {any} */ ev) => {
+                if (typeof onToggleAutoAllowShell === "function") {
+                  onToggleAutoAllowShell(Boolean(ev && ev.checked));
                 }
               }),
             }),

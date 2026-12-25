@@ -43,6 +43,10 @@ export interface RpcHandlerDeps {
   persistRoleModels: () => void;
   getAutoSpawnVerifier: () => boolean;
   setAutoSpawnVerifier: (enabled: boolean) => void;
+  getAutoAllowShell?: () => boolean;
+  setAutoAllowShell?: (enabled: boolean) => Promise<boolean> | boolean;
+  getAutoSpawnMonitor?: () => boolean;
+  setAutoSpawnMonitor?: (enabled: boolean) => Promise<boolean> | boolean;
   emitColonyChanged: (event: ColonyChangedEvent) => void;
   resolveWaiterAborted: (memberId: string) => void;
   waitForQuiesce: (sessionId: string, timeoutMs?: number) => Promise<boolean>;
@@ -66,6 +70,10 @@ export interface RpcHandlerDeps {
 
 export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: Record<string, unknown>) => Promise<unknown>> {
   const { ctx, db } = deps;
+  const getAutoAllowShell = deps.getAutoAllowShell ?? (() => false);
+  const setAutoAllowShell = deps.setAutoAllowShell ?? (() => false);
+  const getAutoSpawnMonitor = deps.getAutoSpawnMonitor ?? (() => false);
+  const setAutoSpawnMonitor = deps.setAutoSpawnMonitor ?? (() => false);
   let uninstallConfirmation: { nonce: string; expiresAt: number } | undefined;
 
   const uninstallRejected = (error: string): UninstallResult => ({
@@ -96,7 +104,17 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
     },
     getColonySnapshot: async (args?: Record<string, unknown>) => {
       if (deps.isDbClosed()) {
-        return { colony: null, boardUrl: "", head: 0, stalled: false, members: [], board_posts: [], file_locks: [] };
+        return {
+          colony: null,
+          boardUrl: "",
+          head: 0,
+          stalled: false,
+          autoAllowShell: getAutoAllowShell(),
+          autoSpawnMonitor: getAutoSpawnMonitor(),
+          members: [],
+          board_posts: [],
+          file_locks: [],
+        };
       }
       const colonyIdArg = typeof args?.colonyId === "string" ? args.colonyId : undefined;
       const sessionIdArg = typeof args?.sessionId === "string" ? args.sessionId : undefined;
@@ -119,6 +137,8 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           boardUrl: deps.getBoardUrl(),
           head: 0,
           stalled: false,
+          autoAllowShell: getAutoAllowShell(),
+          autoSpawnMonitor: getAutoSpawnMonitor(),
           members: [],
           board_posts: [],
           file_locks: [],
@@ -183,6 +203,8 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         boardUrl: withColonyId(deps.getBoardUrl(), colony.id),
         head,
         stalled,
+        autoAllowShell: getAutoAllowShell(),
+        autoSpawnMonitor: getAutoSpawnMonitor(),
         members,
         board_posts,
         file_locks,
@@ -443,6 +465,8 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           colonyTitle: null,
           colonyStatus: "idle",
           autoSpawnVerifier: deps.getAutoSpawnVerifier(),
+          autoAllowShell: getAutoAllowShell(),
+          autoSpawnMonitor: getAutoSpawnMonitor(),
           roleModels: {
             coordinator: deps.roleModels.coordinator ?? "",
             worker: deps.roleModels.worker ?? "",
@@ -497,6 +521,8 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         colonyTitle: colony?.title ?? null,
         colonyStatus: colony?.status ?? "idle",
         autoSpawnVerifier: deps.getAutoSpawnVerifier(),
+        autoAllowShell: getAutoAllowShell(),
+        autoSpawnMonitor: getAutoSpawnMonitor(),
         roleModels: {
           coordinator: pickRoleModel("coordinator"),
           worker: pickRoleModel("worker"),
@@ -662,6 +688,26 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
       return {
         ok: true,
         autoSpawnVerifier: deps.getAutoSpawnVerifier(),
+      };
+    },
+    setAutoAllowShell: async (args?: Record<string, unknown>) => {
+      if (typeof args?.enabled !== "boolean") {
+        throw new Error("enabled must be a boolean");
+      }
+      const next = await setAutoAllowShell(args.enabled);
+      return {
+        ok: true,
+        autoAllowShell: typeof next === "boolean" ? next : getAutoAllowShell(),
+      };
+    },
+    setAutoSpawnMonitor: async (args?: Record<string, unknown>) => {
+      if (typeof args?.enabled !== "boolean") {
+        throw new Error("enabled must be a boolean");
+      }
+      const next = await setAutoSpawnMonitor(args.enabled);
+      return {
+        ok: true,
+        autoSpawnMonitor: typeof next === "boolean" ? next : getAutoSpawnMonitor(),
       };
     },
     previewUninstall: async () => {

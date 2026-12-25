@@ -26,6 +26,13 @@ description = "Display the Colony Board panel in the session side pane"
 keywords = "colony sidebar panel tab"
 
 [[settings_search]]
+id = "colony-board.preferSplitPane"
+page = "colony-board"
+title = "Open Colony Board in split pane"
+description = "Open Colony Board alongside the session in a split pane when supported"
+keywords = "colony split pane side panel layout"
+
+[[settings_search]]
 id = "colony-board.pillbarShow"
 page = "colony-board"
 title = "Show titlebar status pill"
@@ -73,6 +80,20 @@ page = "colony-board"
 title = "Auto-spawn verifier"
 description = "Automatically spawn or wake @verifier when all worker tracks finish"
 keywords = "colony verifier auto spawn gate verification"
+
+[[settings_search]]
+id = "colony-board.autoSpawnMonitor"
+page = "colony-board"
+title = "Auto-spawn monitor"
+description = "Automatically spawn @monitor to watch for stalls and nudge blocked threads"
+keywords = "colony monitor auto spawn stall watchdog"
+
+[[settings_search]]
+id = "colony-board.autoAllowShell"
+page = "colony-board"
+title = "Auto-allow colony shell (Turbo)"
+description = "Automatically approve shell commands from colony workers in this workspace"
+keywords = "colony shell turbo auto allow permissions bash"
 
 [[settings_search]]
 id = "colony-board.status"
