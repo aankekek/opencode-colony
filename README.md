@@ -1,4 +1,4 @@
-# OpenCode Colony (`opencode-colony`)
+# opencode colony
 
 > **Note:** This project is 100% vibecoded — I really like how Colony Mode works in Antigravity, so I recreated it for OpenCode v2. Expect rough edges and feel free to fork or open issues!
 

@@ -137,7 +137,7 @@ describe("gui/init.js reconnect and RPC event handling", () => {
 
   test("Server.Connected.Connect triggers refresh() on reconnect", () => {
     const reconnect =
-      /Server\.Connected\.Connect\(\(up\)\s*=>\s*\{\s*if\s*\(!up\)\s*\{\s*readyRpcDirs\.clear\(\);\s*\}\s*else\s*\{\s*void\s+refresh\(\);\s*\}\s*\}\);/;
+      /Server\.Connected\.Connect\(\(up\)\s*=>\s*\{\s*if\s*\(!up\)\s*\{\s*readyRpcDirs\.clear\(\);\s*\}\s*else\s*\{\s*void\s+refresh\(\);\s*refreshTitlebar\(\);\s*\}\s*\}\);/;
     expect(reconnect.test(source)).toBe(true);
   });
 

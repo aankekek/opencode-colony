@@ -321,6 +321,26 @@ module.exports = plugin.defineWindow((ctx) => {
     if (messageFooterContrib) messageFooterContrib.Refresh();
   }
 
+  /** @type {ReturnType<typeof setTimeout>[]} */
+  const titlebarRetryTimers = [];
+
+  function refreshTitlebar() {
+    if (disposed) return;
+    if (titlebarContrib) titlebarContrib.Refresh();
+  }
+
+  function scheduleTitlebarRefreshRetries() {
+    // Fresh consent-enable mounts the plugin window after the shell layout is
+    // already live; re-request the titlebar pill on a few ticks so the host
+    // mounts it in Side-Tabs layout without needing a Tabs round-trip.
+    for (const delay of [0, 250, 1000, 3000]) {
+      const timer = setTimeout(() => {
+        if (!disposed) refreshTitlebar();
+      }, delay);
+      titlebarRetryTimers.push(timer);
+    }
+  }
+
   /**
    * @template {keyof ColonySettings} K
    * @param {K} key
@@ -724,6 +744,7 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       changed.Fire();
       refreshSurfaces();
+      refreshTitlebar();
     }
     void refresh();
   }
@@ -1125,26 +1146,23 @@ module.exports = plugin.defineWindow((ctx) => {
     onOpenUninstall: () => uninstallDialog.open(),
   }).settingsContrib;
 
-  titlebarContrib = ctx.AddSlot({
+  titlebarContrib = ctx.AddTitlebarItem({
     id: "colony-open",
-    at: "titlebar.end",
-    render(view) {
+    alwaysInTitlebar: true,
+    show() {
       const s = getSettings();
-      if (!s.pillbarShow) return null;
+      if (!s.pillbarShow) return undefined;
       const sid = currentSessionId();
       const sessionActive = activeForThisSession() && !isNonSessionRoute();
       if (!sessionActive) {
-        if (!s.showWhenIdle) return null;
-        if (sid && dismissedColonyBySession.has(sid)) return null;
-        return ui.pill({
-          key: "colony-titlebar-pill",
+        if (!s.showWhenIdle) return undefined;
+        if (sid && dismissedColonyBySession.has(sid)) return undefined;
+        return {
           icon: "colony",
-          text: "Colony: Idle",
-          label: "Open Colony Control",
-          help: "Open Colony Control",
+          label: "Colony: Idle",
+          title: "Open Colony Control",
           pressed: false,
-          onPress: view.Handler(() => controlDialog.open()),
-        });
+        };
       }
       const pressed = sid ? Layout.PanelState(COLONY_PANEL_ID, sid) === "visible" : false;
       const c = computeCounts(snapshot);
@@ -1155,23 +1173,24 @@ module.exports = plugin.defineWindow((ctx) => {
         : snapshot
           ? `Colony: Dozing (${c.posts} posts)${warn}`
           : "Colony: Dozing";
-      /** @type {Tone | undefined} */
-      const tone = c.paused ? "danger" : c.stalled ? "warning" : buzzing ? "accent" : undefined;
       const title = c.paused
         ? `${label} — paused on quota; click to open Colony Board`
         : c.stalled
           ? `${label} — stalled; click to open Colony Board`
           : `${label} — click to open Colony Board`;
-      return ui.pill({
-        key: "colony-titlebar-pill",
+      return {
         icon: "colony",
-        text: label,
-        ...(tone ? { tone } : {}),
+        label,
+        title,
         pressed,
-        label: title,
-        help: title,
-        onPress: view.Handler(() => openColonyPanel(true)),
-      });
+      };
+    },
+    run() {
+      if (activeForThisSession() && !isNonSessionRoute()) {
+        openColonyPanel(true);
+      } else {
+        controlDialog.open();
+      }
     },
   });
 
@@ -1432,6 +1451,7 @@ module.exports = plugin.defineWindow((ctx) => {
     readyRpcDirs.clear();
     consecutiveRpcFailures = 0;
     void refresh(false);
+    refreshTitlebar();
   });
 
   Server.OnEvent("session.tool.success").Connect(() => {
@@ -1443,6 +1463,7 @@ module.exports = plugin.defineWindow((ctx) => {
       readyRpcDirs.clear();
     } else {
       void refresh();
+      refreshTitlebar();
     }
   });
 
@@ -1453,6 +1474,7 @@ module.exports = plugin.defineWindow((ctx) => {
   if (Tabs && Tabs.Changed) {
     Tabs.Changed.Connect(() => {
       refreshSurfaces();
+      refreshTitlebar();
     });
   }
 
@@ -1470,11 +1492,16 @@ module.exports = plugin.defineWindow((ctx) => {
         handleSessionChange(routed);
       }
       refreshSurfaces();
+      refreshTitlebar();
     });
   }
 
   ctx.Disposing.Connect(() => {
     disposed = true;
+    for (const timer of titlebarRetryTimers) {
+      clearTimeout(timer);
+    }
+    titlebarRetryTimers.length = 0;
     clearPanelSyncTimer();
     if (pollTimer) {
       clearTimeout(pollTimer);
@@ -1483,4 +1510,5 @@ module.exports = plugin.defineWindow((ctx) => {
   });
 
   handleSessionChange(Sessions.Routed());
+  scheduleTitlebarRefreshRetries();
 });

@@ -699,7 +699,9 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       expect(harness.settingsPages).toHaveLength(1);
       expect(harness.settingsPages[0]!.id).toBe("colony-board");
 
-      expect(harness.titlebarItems).toHaveLength(0);
+      expect(harness.titlebarItems).toHaveLength(1);
+      expect(harness.titlebarItems[0]!.id).toBe("colony-open");
+      expect(harness.titlebarItems[0]!.alwaysInTitlebar).toBe(true);
 
       expect(harness.composerPills).toHaveLength(2);
       expect(harness.composerPills.map((p) => p.id)).toEqual([
@@ -710,9 +712,8 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       expect(harness.linkHandlers).toHaveLength(1);
       expect(harness.linkHandlers[0]!.id).toBe("colony-board-link");
 
-      expect(harness.slots).toHaveLength(3);
+      expect(harness.slots).toHaveLength(2);
       expect(harness.slots.map((s) => ({ id: s.id, at: s.at }))).toEqual([
-        { id: "colony-open", at: "titlebar.end" },
         { id: "colony-open-board-link", at: "session.message.footer" },
         { id: "bottom-strip", at: "window.bottom" },
       ]);
@@ -746,20 +747,17 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       const mockView = {
         Handler: (fn: (...args: unknown[]) => unknown) => fn,
       };
-      const titlebarSlot = harness.slots.find((s) => s.at === "titlebar.end")!;
+      const titlebarItem = harness.titlebarItems[0]!;
 
       // Verify live snapshot UI surfaces use bundled colony icon and clean labels
-      const titlebar = titlebarSlot.render(mockView);
+      const titlebar = titlebarItem.show();
       expect(titlebar).toBeDefined();
-      expect(titlebar.type).toBe("pill");
-      const titlebarProps = getNodeProps(titlebar);
-      expect(titlebarProps.icon).toBe("colony");
-      expect(titlebarProps.text).toContain("Colony: Buzzing (");
-      expect(titlebarProps.text).not.toContain("🐝");
-      expect(titlebarProps.help).toContain(titlebarProps.text);
-      expect(titlebarProps.tone).toBe("accent");
-      expect(titlebarProps.pressed).toBe(false);
-      expect(typeof titlebarProps.onPress).toBe("function");
+      expect(titlebar.icon).toBe("colony");
+      expect(titlebar.label).toContain("Colony: Buzzing (");
+      expect(titlebar.label).not.toContain("🐝");
+      expect(titlebar.title).toContain(titlebar.label);
+      expect(titlebar.pressed).toBe(false);
+      expect(typeof titlebarItem.run).toBe("function");
 
       const pill = harness.composerPills[0]!.show({ directory: "/tmp/test-repo" });
       expect(pill).toBeDefined();
@@ -797,7 +795,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       });
 
       expect(harness.hiddenPanels).toContainEqual({ id: "colony", opts: { sessionId: "ses_1" } });
-      expect(titlebarSlot.render(mockView)).toBeNull();
+      expect(titlebarItem.show()).toBeUndefined();
       expect(harness.composerPills[0]!.show({ directory: "/tmp/test-repo" })).toBeUndefined();
       expect(harness.composerPills[1]!.show({ directory: "/tmp/test-repo" })).toBeUndefined();
       expect(harness.menuItems[1]!.when()).toBe(false);
@@ -842,25 +840,23 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       const mockView = {
         Handler: (fn: (...args: unknown[]) => unknown) => fn,
       };
-      const titlebarSlot = harness.slots.find((s) => s.at === "titlebar.end")!;
+      const titlebarItem = harness.titlebarItems[0]!;
 
       // showWhenIdle defaults to false -> hidden when idle
-      expect(titlebarSlot.render(mockView)).toBeNull();
+      expect(titlebarItem.show()).toBeUndefined();
 
       // Turning showWhenIdle ON renders subtle Colony: Idle pill with colony icon
       const prev = harness.storeValues.get("settings") as Record<string, unknown>;
       harness.storeValues.set("settings", { ...prev, showWhenIdle: true });
       harness.storeSignals.get("settings")!.Fire();
 
-      const idlePill = titlebarSlot.render(mockView);
+      const idlePill = titlebarItem.show();
       expect(idlePill).toBeDefined();
-      expect(idlePill.type).toBe("pill");
-      const idleProps = getNodeProps(idlePill);
-      expect(idleProps.icon).toBe("colony");
-      expect(idleProps.text).toBe("Colony: Idle");
-      expect(idleProps.help).toBe("Open Colony Control");
-      expect(idleProps.pressed).toBe(false);
-      expect(typeof idleProps.onPress).toBe("function");
+      expect(idlePill.icon).toBe("colony");
+      expect(idlePill.label).toBe("Colony: Idle");
+      expect(idlePill.title).toBe("Open Colony Control");
+      expect(idlePill.pressed).toBe(false);
+      expect(typeof titlebarItem.run).toBe("function");
 
       // Connecting server triggers refresh cleanly
       harness.setServerLive(true);
@@ -2112,11 +2108,10 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       initExport(harness.ctx);
       await flushMicrotasks();
 
-      const titlebarSlotIdx = harness.slots.findIndex((s) => s.at === "titlebar.end");
-      const titlebarSlot = harness.slots[titlebarSlotIdx]!;
-      const titlebarContrib = harness.slotContribs[titlebarSlotIdx]!;
+      const titlebarItem = harness.titlebarItems[0]!;
+      const titlebarContrib = harness.titlebarContribs[0]!;
 
-      expect(getNodeProps(titlebarSlot.render(mockView)).pressed).toBe(false);
+      expect(titlebarItem.show().pressed).toBe(false);
       const refreshesBeforeMount = titlebarContrib._refreshes();
 
       // Simulate Rune mounting the restored panel on the next frame
@@ -2124,27 +2119,26 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       await new Promise((resolve) => setTimeout(resolve, 120));
 
       expect(titlebarContrib._refreshes()).toBeGreaterThan(refreshesBeforeMount);
-      expect(getNodeProps(titlebarSlot.render(mockView)).pressed).toBe(true);
+      expect(titlebarItem.show().pressed).toBe(true);
 
       // R5: Non-session route ("home") hides the titlebar pill when showWhenIdle is false
       // even if Sessions.Routed() still returns the previous session
       harness.setRoute({ kind: "home" });
-      expect(titlebarSlot.render(mockView)).toBeNull();
+      expect(titlebarItem.show()).toBeUndefined();
 
       // With showWhenIdle enabled on Home, renders subtle Colony: Idle pill
       const prevSettings = harness.storeValues.get("settings") as Record<string, unknown>;
       harness.storeValues.set("settings", { ...prevSettings, showWhenIdle: true });
       harness.storeSignals.get("settings")!.Fire();
-      const homeIdle = getNodeProps(titlebarSlot.render(mockView));
+      const homeIdle = titlebarItem.show();
       expect(homeIdle.icon).toBe("colony");
-      expect(homeIdle.text).toBe("Colony: Idle");
-      expect(homeIdle.help).toBe("Open Colony Control");
+      expect(homeIdle.label).toBe("Colony: Idle");
+      expect(homeIdle.title).toBe("Open Colony Control");
       expect(homeIdle.pressed).toBe(false);
-      expect(typeof homeIdle.onPress).toBe("function");
 
       // Return to session route
       harness.setRoute({ kind: "session", sessionId: "ses_r4" });
-      expect(getNodeProps(titlebarSlot.render(mockView)).text).toContain("Colony: Dozing");
+      expect(titlebarItem.show().label).toContain("Colony: Dozing");
 
       // preferSplitPane toggled from Home -> Settings (Sessions.Routed() === null) still targets lastActiveSessionId
       harness.setPanelState("visible");
@@ -2637,9 +2631,8 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       harness.storeValues.set("settings", { ...prevSettings, showWhenIdle: true });
       harness.storeSignals.get("settings")!.Fire();
 
-      const titlebarSlotIdx = harness.slots.findIndex((s) => s.at === "titlebar.end");
-      const titlebarSlot = harness.slots[titlebarSlotIdx]!;
-      const titlebarContrib = harness.slotContribs[titlebarSlotIdx]!;
+      const titlebarItem = harness.titlebarItems[0]!;
+      const titlebarContrib = harness.titlebarContribs[0]!;
 
       // Dismiss colony in ses_dismissed
       harness.eventSignals.get("rpc.local.opencode-colony.changed")!.Fire({
@@ -2654,9 +2647,9 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       await flushMicrotasks();
 
       expect(titlebarContrib._refreshes()).toBeGreaterThan(refreshesBeforeSwitch);
-      const rendered = titlebarSlot.render(mockView);
+      const rendered = titlebarItem.show();
       expect(rendered).toBeDefined();
-      expect(getNodeProps(rendered).text).toBe("Colony: Idle");
+      expect(rendered.label).toBe("Colony: Idle");
     } finally {
       harness.disposing.Fire();
     }
