@@ -196,9 +196,7 @@ const PRELOAD_JS = `(() => {
   if (window.matchMedia) {
     window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', applyTheme);
   }
-  window.addEventListener('message', (event) => {
-    if (event.source !== window.parent && event.source !== window.opener) return;
-    const data = event && event.data;
+  const applyThemeMessage = (data) => {
     if (!data || data.type !== 'colony:theme') return;
     if (data.mode === 'light' || data.mode === 'dark') {
       root.dataset.theme = data.mode;
@@ -211,6 +209,13 @@ const PRELOAD_JS = `(() => {
         }
       }
     }
+  };
+  window.addEventListener('opencode:message', (event) => {
+    applyThemeMessage(event && event.detail);
+  });
+  window.addEventListener('message', (event) => {
+    if (event.source !== window.parent && event.source !== window.opener) return;
+    applyThemeMessage(event && event.data);
   });
   // iframe fallback: a top-level load is redirected after swapping ?token= for
   // an HttpOnly cookie, but a cross-site iframe is not sent that cookie.
@@ -234,7 +239,12 @@ const PRELOAD_JS = `(() => {
     ui: {
       toggleConversation(sessionID, name) {
         if (!sessionID) return;
-        window.parent.postMessage({ type: 'colony:open_session', sessionID, name: name || sessionID }, '*');
+        const payload = { type: 'colony:open_session', sessionID, name: name || sessionID };
+        if (window.opencode && typeof window.opencode.postMessage === 'function') {
+          window.opencode.postMessage(payload);
+        } else if (window.parent && window.parent !== window) {
+          window.parent.postMessage(payload, '*');
+        }
       },
     },
   };
@@ -306,6 +316,7 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
 
         const members = deps.db.listMembers(colony.id, true);
         const channels = deps.db.listChannels(colony.id);
+        const dbTasks = deps.db.listTasks(colony.id);
         const { posts: rawPosts, hasMore } = deps.db.getLatestPostsWindow(colony.id, 500, "*");
         const latestPost = deps.db.getLatestPost(colony.id);
         const head = latestPost ? latestPost.colony_seq : 0;
@@ -364,6 +375,13 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
           builtinOverview: true,
           systemAttention: [],
           channels: channels.filter((c) => c.name !== "main"),
+          tasks: dbTasks.map((t) => ({
+            id: t.id,
+            seq: t.seq,
+            label: t.label,
+            status: t.status,
+            assignee: t.assignee_name,
+          })),
           members: members.map((m) => ({
             id: m.id,
             name: m.name,

@@ -1,5 +1,6 @@
 import type { ColonyBoardDB } from "./db.js";
 import type { BoardPostRow, MemberRow } from "./types.js";
+import { parseVerifierVerdict } from "./verdict.js";
 
 export interface MonitorConfig {
   stallTimeoutMs: number;
@@ -39,8 +40,9 @@ export function hasFreshVerifierPass(db: ColonyBoardDB, colonyId: string, member
       const post = posts[i];
       const member = byName.get(post.author_name);
       if (isVerifierAuthor(post.author_name, member)) {
-        if (/\bFAIL\b/i.test(post.body)) return false;
-        if (/\bPASS\b/i.test(post.body)) return true;
+        const verdict = parseVerifierVerdict(post.body);
+        if (verdict === "FAIL") return false;
+        if (verdict === "PASS") return true;
         continue;
       }
       if (post.author_name === "monitor" || post.author_name === "narrator") continue;

@@ -10,7 +10,14 @@ import { COLONY_RPC_DEF, type ColonyChangedEvent, type UninstallSelection } from
 import { openSqliteDatabase, ColonyBoardDB } from "./db.js";
 import { formatModelSpec, listAvailableModels, parseModelSpec, resolveAndValidateModel } from "./models.js";
 import { startStallMonitor } from "./monitor.js";
-import { buildRolePermissions, evaluateActionForMember, looksLikeWriteTool, SHELL_TOOLS, WRITE_TOOLS } from "./policy.js";
+import {
+  buildRolePermissions,
+  evaluateActionForMember,
+  evaluateActionForUnregisteredSession,
+  looksLikeWriteTool,
+  SHELL_TOOLS,
+  WRITE_TOOLS,
+} from "./policy.js";
 import { buildMemberOpeningPrompt, COORDINATOR_PROTOCOL } from "./prompts.js";
 import { createRpcHandlers } from "./rpc-handlers.js";
 import { extractTargetPaths, normalizeHandle, tightenEffect, validateMemberName } from "./security.js";
@@ -769,10 +776,20 @@ export const colonyRuntimePlugin = Plugin.define({
               }
             : await getSessionModel(args.caller.session_id);
 
-        const fallbackModel =
-          roleDefault?.providerID && roleDefault?.id
-            ? (roleDefault as ModelSelection)
-            : callerModel;
+        let fallbackModel: ModelSelection | undefined = callerModel;
+        if (!args.model && !args.variant && roleDefaultSpec && roleDefault?.providerID && roleDefault?.id) {
+          try {
+            fallbackModel = await resolveAndValidateModel(ctx, roleDefaultSpec, undefined, callerModel);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.warn(
+              `[opencode-colony] Ignoring unavailable roleModels.${args.role} "${roleDefaultSpec}": ${msg}; falling back to caller model`,
+            );
+            fallbackModel = callerModel;
+          }
+        } else if (roleDefault?.providerID && roleDefault?.id) {
+          fallbackModel = roleDefault as ModelSelection;
+        }
 
         const resolvedModel = await resolveAndValidateModel(ctx, args.model, args.variant, fallbackModel);
 
@@ -1372,7 +1389,8 @@ export const colonyRuntimePlugin = Plugin.define({
         });
       }
 
-      if (db.getActiveColonies().length === 0) return;
+      const activeColonies = db.getActiveColonies();
+      if (activeColonies.length === 0) return;
 
       // SEC-M4: Fail closed without sessionID when colonies are active
       if (!event.sessionID) {
@@ -1383,8 +1401,26 @@ export const colonyRuntimePlugin = Plugin.define({
       }
 
       const member = db.getMemberForActiveColonyPolicy(event.sessionID);
-      // SEC-M3: If session is not part of colony, only enforce if it is attempting write or shell in the workspace
       if (!member) {
+        if (
+          WRITE_TOOLS.has(toolName) ||
+          (options.lockUnregisteredSessions === true && SHELL_TOOLS.has(toolName))
+        ) {
+          const targets = extractTargetPaths(toolName, event.input);
+          const verdict = evaluateActionForUnregisteredSession(
+            db,
+            canonicalWorkspaceRoot,
+            activeColonies,
+            toolName,
+            targets,
+            options,
+          );
+          if (verdict.decision === "deny") {
+            throw new Error(
+              verdict.reason ?? `[COLONY] Blocked '${toolName}' from unregistered session while an active colony is running.`,
+            );
+          }
+        }
         return;
       }
 
@@ -1458,7 +1494,8 @@ export const colonyRuntimePlugin = Plugin.define({
       if (action !== "edit" && action !== "shell" && action !== "external_directory") return;
 
       const effectBefore = event.effect;
-      if (db.getActiveColonies().length === 0) return;
+      const activeColonies = db.getActiveColonies();
+      if (activeColonies.length === 0) return;
 
       const source = event.source as { id?: string } | undefined;
       const callId = typeof source?.id === "string" ? source.id : undefined;
@@ -1472,9 +1509,22 @@ export const colonyRuntimePlugin = Plugin.define({
       } else {
         const member = db.getMemberForActiveColonyPolicy(sessionId);
         if (!member) {
-          // If session is unregistered, fail closed for actions within active colonies
-          event.effect = tightenEffect(event.effect, "deny");
-          reason = "[COLONY] Denied action from unregistered session while an active colony is running.";
+          const targetSet = new Set<string>([
+            ...(event.resources ?? []),
+            ...(cached ? extractTargetPaths(cached.tool, cached.input) : []),
+          ]);
+          const verdict = evaluateActionForUnregisteredSession(
+            db,
+            canonicalWorkspaceRoot,
+            activeColonies,
+            action,
+            Array.from(targetSet),
+            options,
+          );
+          if (verdict.decision === "deny") {
+            event.effect = tightenEffect(event.effect, verdict.decision);
+          }
+          reason = verdict.reason;
         } else {
           const colony = db.getColony(member.colony_id);
           if (colony) {

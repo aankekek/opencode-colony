@@ -276,3 +276,50 @@ export function evaluateActionForMember(
     reason: `[COLONY SECURITY] Action '${action}' denied by default policy.`,
   };
 }
+
+export function evaluateActionForUnregisteredSession(
+  db: ColonyBoardDB,
+  canonicalWorkspaceRoot: string,
+  activeColonies: ColonyRow[],
+  toolOrAction: string,
+  rawTargets: string[],
+  options: PluginOptions,
+): { decision: PermissionEffect; reason?: string } {
+  if (options.lockUnregisteredSessions === true) {
+    return {
+      decision: "deny",
+      reason: "[COLONY] Denied action from unregistered session while an active colony is running.",
+    };
+  }
+
+  const action = toolOrAction.toLowerCase();
+  const isEdit = action === "edit" || WRITE_TOOLS.has(action);
+  if (!isEdit || rawTargets.length === 0) {
+    return { decision: "allow" };
+  }
+
+  for (const colony of activeColonies) {
+    const locks = db.listLocks(colony.id);
+    if (locks.length === 0) continue;
+
+    for (const rawPath of rawTargets) {
+      let repoRel: string;
+      try {
+        repoRel = resolveSafeWorkspacePath(canonicalWorkspaceRoot, rawPath);
+      } catch {
+        // Paths outside canonicalWorkspaceRoot are not inside this workspace's colony locks.
+        continue;
+      }
+
+      const lock = locks.find((l) => pathMatchesGlob(repoRel, l.glob_pattern));
+      if (lock) {
+        return {
+          decision: "deny",
+          reason: `[COLONY LOCK] Blocked '${action}' on "${repoRel}": locked by @${lock.owner_name} (${lock.glob_pattern}) in active colony '${colony.id}'. Complete the colony or edit outside locked globs.`,
+        };
+      }
+    }
+  }
+
+  return { decision: "allow" };
+}

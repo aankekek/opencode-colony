@@ -20,7 +20,7 @@ export const COORDINATOR_PROTOCOL = [
   "If `add` rejects on the cap or shard limit, regroup the units; do not retry blindly.",
   "When a plan exists, `add` assigns units and reports `unassigned_units`; use `plan` for any task with more than 2 units.",
   "## Finish",
-  "Call `colony_wait` or end your turn cleanly after spawning workers. Completed workers are verified incrementally as they finish (the auto-verifier spawns or notifies `@verifier` when workers post `[done]` while siblings are still running). Do not call `colony{action:\"complete\"}` until `@verifier` confirms `PASS` across all worker tracks (if auto-verifier is disabled or unavailable, spawn one yourself). Once `@verifier` posts `PASS`, post `[done] <summary>` (no `@`) and call `colony{action:\"complete\"}` immediately.",
+  "Call `colony_wait` or end your turn cleanly after spawning workers. Completed workers are verified incrementally as they finish (the auto-verifier spawns or notifies `@verifier` when workers post `[done]` while siblings are still running). Do not call `colony{action:\"complete\"}` until `@verifier` confirms `PASS` across all worker tracks (if auto-verifier is disabled or unavailable, spawn one yourself). Once `@verifier` posts final `PASS`, post `[done] <summary>` (no `@`) and call `colony{action:\"complete\"}` BEFORE writing your final user reply so the colony does not remain open after answering.",
 ].join("\n");
 
 export function buildMemberOpeningPrompt(args: {
@@ -48,8 +48,8 @@ export function buildMemberOpeningPrompt(args: {
   if (args.role === "verifier") {
     lines.push(
       `- You are read-only. Never edit workspace files.`,
-      `- Inspect diffs, run concrete checks, and use \`post_message\` to send failures to the owning \`@worker\` or PASS to \`@coordinator\`.`,
-      `- For incremental verification (some workers \`[done]\` while others are still running), verify the completed tracks now — do not wait for remaining workers; post \`FAIL\` naming \`@worker\` with \`file:line\` if issues are found, or an incremental \`OK\`/\`VERIFIED\` summary to \`@coordinator\`, and reserve final \`PASS\` until all worker tracks are complete.`,
+      `- Inspect diffs, run concrete checks, and use \`post_message\` to send failures to the owning \`@worker\` or final verdict to \`@coordinator\`. Start final verdict lines with \`PASS\` or \`FAIL\` (or \`Verdict: PASS\` / \`Verdict: FAIL\`).`,
+      `- For incremental verification (some workers \`[done]\` while others are still running), verify the completed tracks now — do not wait for remaining workers; start with \`FAIL\` naming \`@worker\` with \`file:line\` if issues are found, or use \`VERIFIED\` / \`OK\` without leading \`PASS\`/\`FAIL\` for incremental summaries to \`@coordinator\`, and reserve final \`PASS\` until all worker tracks are complete.`,
       `- Keep posts short and cite earlier posts by \`#seq\` instead of re-quoting them. Do not post greetings or acknowledgments; when finished with your check, call \`post_message\` and \`colony_wait\` in the same turn.`,
       `- Do NOT call \`colony_wait\` mid-verification before finishing checks on ready tracks and posting your report. Only call \`colony_wait\` when you have no pending verification work (and never pass seconds/timeouts to \`since\`).`,
     );

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import colonyRuntimePlugin from "../index.js";
 import { startBoardServer } from "../src/board-server.js";
 import { openSqliteDatabase, ColonyBoardDB } from "../src/db.js";
-import { normalizeColonySnapshot } from "../src/gui/types.js";
+import { normalizeColonySnapshot } from "../gui/state.js";
 import { checkPendingWakePosts } from "../src/mentions.js";
 import { startStallMonitor } from "../src/monitor.js";
 import { resolveSafeWorkspacePath, validateMemberName } from "../src/security.js";

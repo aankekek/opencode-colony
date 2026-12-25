@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { ColonyBoardDB } from "../src/db.js";
 import { openSqliteDatabase, ColonyBoardDB as BoardDB } from "../src/db.js";
 import { hasFreshVerifierPass, startStallMonitor } from "../src/monitor.js";
+import { parseVerifierVerdict } from "../src/verdict.js";
 import type { BoardPostRow, MemberRow, ColonyRow } from "../src/types.js";
 
 function makeColony(overrides: Partial<ColonyRow> = {}): ColonyRow {
@@ -450,5 +451,61 @@ describe("hasFreshVerifierPass", () => {
     } finally {
       board.close();
     }
+  });
+
+  test("ignores incremental VERIFIED posts that mention FAIL or withheld PASS", async () => {
+    const board = await makeBoard();
+    try {
+      board.post(
+        "verifier",
+        "@coordinator VERIFIED (incremental): @checker's initial FAIL was accurate due to race; file now verified. Final PASS withheld until all tracks finish.",
+      );
+      expect(hasFreshVerifierPass(board.db, board.colony.id)).toBe(false);
+
+      board.post("verifier", "PASS — all tracks verified");
+      board.post(
+        "verifier",
+        "@coordinator VERIFIED (incremental): @checker's initial FAIL was accurate due to race; file now verified. Final PASS withheld until all tracks finish.",
+      );
+      // An incremental non-verdict post neither satisfies nor breaks an existing PASS.
+      expect(hasFreshVerifierPass(board.db, board.colony.id)).toBe(true);
+    } finally {
+      board.close();
+    }
+  });
+});
+
+describe("parseVerifierVerdict", () => {
+  test("parses explicit line-start and labeled verdicts", () => {
+    expect(parseVerifierVerdict("PASS")).toBe("PASS");
+    expect(parseVerifierVerdict("PASS — verified the parser and the CLI")).toBe("PASS");
+    expect(parseVerifierVerdict("@coordinator PASS — verified both tracks")).toBe("PASS");
+    expect(parseVerifierVerdict("PASS @coordinator — verified both tracks")).toBe("PASS");
+    expect(parseVerifierVerdict("FAIL: the CLI still drops the flag")).toBe("FAIL");
+    expect(parseVerifierVerdict("@worker FAIL — src/foo.ts:12 missing check")).toBe("FAIL");
+    expect(parseVerifierVerdict("Previously saw FAIL in #3.\nVerdict: PASS")).toBe("PASS");
+    expect(parseVerifierVerdict("```text\nFAIL test/foo.test.ts\n```\nVerdict: PASS")).toBe("PASS");
+    expect(parseVerifierVerdict("- **PASS** — checked")).toBe("PASS");
+    expect(parseVerifierVerdict("## [verifier] Verdict: FAIL")).toBe("FAIL");
+  });
+
+  test("rejects incidental mentions, blockquotes, fenced blocks, and qualified phrasing", () => {
+    expect(
+      parseVerifierVerdict(
+        "@coordinator VERIFIED (incremental): @checker's initial FAIL was accurate due to race; file now verified. Final PASS withheld until all tracks finish.",
+      ),
+    ).toBeUndefined();
+    expect(parseVerifierVerdict("> @checker posted FAIL earlier\nVERIFIED incrementally")).toBeUndefined();
+    expect(parseVerifierVerdict("No FAIL found. Still checking before PASS or FAIL.")).toBeUndefined();
+    expect(parseVerifierVerdict("PASS withheld")).toBeUndefined();
+    expect(parseVerifierVerdict("PASS pending")).toBeUndefined();
+    expect(parseVerifierVerdict("PASS or FAIL")).toBeUndefined();
+    expect(parseVerifierVerdict("Verdict: PASS (deferred)")).toBeUndefined();
+    expect(parseVerifierVerdict("Status: FAIL not yet confirmed")).toBeUndefined();
+  });
+
+  test("uses the last explicit verdict when multiple verdicts appear", () => {
+    expect(parseVerifierVerdict("Verdict: FAIL\nAfter rerun:\nVerdict: PASS")).toBe("PASS");
+    expect(parseVerifierVerdict("PASS initially\nVerdict: FAIL")).toBe("FAIL");
   });
 });

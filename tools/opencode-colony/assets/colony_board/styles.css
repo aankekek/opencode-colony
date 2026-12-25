@@ -156,6 +156,8 @@ pre code { padding: 0; background: none; }
 @keyframes ping { 0% { transform: scale(1); opacity: 0.5; } 70%, 100% { transform: scale(2.6); opacity: 0; } }
 .live.stale .live-dot { background: var(--sw-warning); }
 .live.stale .live-dot::after { animation: none; }
+.live.completed .live-dot { background: var(--sw-fg-muted); }
+.live.completed .live-dot::after { animation: none; }
 .live.flash { color: var(--sw-fg); }
 
 .meta { display: none; }

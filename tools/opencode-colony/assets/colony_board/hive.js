@@ -458,6 +458,8 @@
       return `<span class="o2-mav bee" style="${hexBG(n)}" aria-hidden="true">${spriteTag(n, x.killed?'landed':(sc.finished?'landed':x.status))}${dot}</span>`;
     };
 
+    const showCompletedTeam = sc.finished && liveWorkers.length === 0 && retiredWorkers.length > 0;
+
     const rowHtml = (n, x) => {
       const isCoord = n==='coordinator';
       const st = (sc.finished || x.killed) ? 'parked' : x.status;
@@ -472,7 +474,7 @@
       if(isCoord){
         statTag = st==='needs_you' ? `<span class="o2-mstat warn">${ui('needs')}</span>` : st==='working' ? `<span class="o2-mstat info">Coordinator · Working</span>` : `<span class="o2-mstat">Coordinator</span>`;
       } else if(x.killed){
-        statTag = x.title ? `<span class="o2-mstat">${esc(x.title)}</span>` : `<span class="o2-mstat">Retired</span>`;
+        statTag = x.title ? `<span class="o2-mstat">${esc(x.title)}</span>` : `<span class="o2-mstat">${showCompletedTeam ? 'Completed' : 'Retired'}</span>`;
       } else if(x.issue && !sc.finished){
         statTag = `<span class="o2-mstat bad">${x.issue.kind==='stuck' ? 'Stuck' : 'Error'}</span>`;
       } else if(st==='working'){
@@ -527,7 +529,7 @@
       : '';
 
     const retOpen = !!state.o2mRetired;
-    const retiredHtml = retiredWorkers.length
+    const retiredHtml = !showCompletedTeam && retiredWorkers.length
       ? `<section class="o2-mgroup o2-mretgrp ${retOpen?'open':''}">
           <button type="button" class="o2-mret" data-o2="mRetired" aria-expanded="${retOpen}">
             <span>Retired</span><em>${retiredWorkers.length}</em><span class="o2-chev" aria-hidden="true"></span>
@@ -540,7 +542,7 @@
       ${topBar}
       <section class="o2-mgroup o2-mcoord">${rowHtml('coordinator', lead)}</section>
       ${groupHtml('Active', activeWorkers)}
-      ${groupHtml(sc.finished ? 'Team' : 'Standing by', standbyWorkers)}
+      ${groupHtml(sc.finished ? 'Team' : 'Standing by', showCompletedTeam ? retiredWorkers : standbyWorkers)}
       ${retiredHtml}
     </div>`;
   }
@@ -600,8 +602,11 @@
 
     // The team (Bees only, no style picker)
     const lead = M('coordinator');
-    const crew = [...people(sc)].filter(([n,x])=>n!=='coordinator' && !x.killed)
+    let crew = [...people(sc)].filter(([n,x])=>n!=='coordinator' && !x.killed)
       .sort((a,b)=>ORDER[a[1].status]-ORDER[b[1].status]);
+    if (sc.finished && crew.length === 0) {
+      crew = [...people(sc)].filter(([n])=>n!=='coordinator');
+    }
     const MAXT = 5; let shown = crew.length>MAXT+1 ? crew.slice(0,MAXT) : crew;
     if(who && !shown.some(([n])=>n===who)){ const sel=crew.find(([n])=>n===who); if(sel) shown=[...shown.slice(0,MAXT-1), sel]; }
     const extra = crew.length-shown.length;
@@ -880,8 +885,9 @@
     // (quota, error, stuck) keeps it open. Known before member status, so a stale
     // ask or question does not leave a worker waiting in a finished colony.
     const lastP = P[P.length-1];
-    const closed = !team.some(m=>!m.killed && m.status==='working') && !attention.some(a=>a.sys) &&
-      !!lastP && lastP.a==='coordinator' && /^(@[A-Za-z0-9_-]+[\s,:–—-]*)*(?:\*\*|\*|`|_)?\[done\]/i.test(lastP.x);
+    const closed = (snap.status === 'completed' || snap.status === 'interrupted') ||
+      (!team.some(m=>!m.killed && m.status==='working') && !attention.some(a=>a.sys) &&
+      !!lastP && lastP.a==='coordinator' && /^(@[A-Za-z0-9_-]+[\s,:–—-]*)*(?:\*\*|\*|`|_)?\[done\]/i.test(lastP.x));
     const needsYou = new Set(closed ? [] : askByFrom.keys());
     const members = {};
     team.forEach(m=>{ const n=key(m.name); const lp=lastPostBy(n);
@@ -905,9 +911,27 @@
           }
         }
       }
-      const rawNow = (m.status==='working' && m.activity) ? String(m.activity)
-          : wake ? `#${wake.s} from @${wake.a}` + (wake.x ? `: ${wake.x}` : '')
-          : (lp ? stripLead(lp.x) : 'No posts yet');
+      const coordPromptLike = n === 'coordinator' && lp && (
+        /^@[A-Za-z0-9_-]+/.test(lp.x) || /\[verify\]/i.test(lp.x) || /^you are the colony/i.test(stripLead(lp.x))
+      );
+      let rawNow;
+      if (m.status==='working' && m.activity) {
+        rawNow = String(m.activity);
+      } else if (wake) {
+        rawNow = `#${wake.s} from @${wake.a}` + (wake.x ? `: ${wake.x}` : '');
+      } else if (n === 'coordinator' && closed) {
+        rawNow = snap.status === 'interrupted' ? 'Colony stopped' : 'Colony completed';
+      } else if (coordPromptLike) {
+        if (/\[verify\]/i.test(lp.x)) {
+          rawNow = 'Requested verification' + (lp.to.length ? ' from @' + lp.to[0] : '');
+        } else if (lp.to.length) {
+          rawNow = 'Coordinating ' + lp.to.slice(0, 2).map(x => '@' + x).join(', ');
+        } else {
+          rawNow = 'Coordinating colony';
+        }
+      } else {
+        rawNow = lp ? stripLead(lp.x) : 'No posts yet';
+      }
       const now = cleanPath(rawNow).replace(/`([^`]+)`/g,'$1').slice(0,180);
       const live = (m.status==='working' && !m.killed && !m.failure && m.activity && (status==='working' || n==='coordinator'))
         ? {text: cleanPath(String(m.activity)).replace(/`([^`]+)`/g,'$1').slice(0,180), kind: m.activityKind==='thinking' ? 'thinking' : 'tool'}
@@ -944,7 +968,33 @@
     workstreams.forEach(w=>{ if(!w.owners.length) w.owners=['coordinator']; });
     const fallbackState = (x, lp) => x.killed ? 'done' : x.status==='waiting_on' ? 'blocked' :
         (x.status==='working' || x.status==='needs_you') ? 'active' : lp ? ((finished || isDonePost(lp)) ? 'done' : 'review') : 'queued';
-    if(!workstreams.length) workstreams = team.filter(m=>m.role!=='coordinator').map(m=>{ const n=key(m.name); const lp=lastPostBy(n); const st=fallbackState(members[n], lp); return {id:n, title: (typeof planTasks[m.name]==='string' && planTasks[m.name].trim()) ? String(planTasks[m.name]).slice(0,120) : (members[n].title||'Task'), owners:[n], state: st, rawState: st, blocked_on: members[n].waiting_on||null, note: members[n].now, seq: lp?lp.s:head}; });
+    if(!workstreams.length){
+      if(Array.isArray(snap.tasks) && snap.tasks.length > 0){
+        workstreams = snap.tasks.map(t=>{
+          const hasAssignee = t.assignee && byName.has(t.assignee);
+          const assigneeMember = hasAssignee ? members[key(t.assignee)] : null;
+          const st = t.status === 'done'
+            ? 'done'
+            : t.status === 'assigned'
+              ? (assigneeMember && assigneeMember.status === 'waiting_on' ? 'blocked' : 'active')
+              : 'queued';
+          return {
+            id: 'task-' + (t.id ?? t.seq),
+            title: String(t.label || 'Task').slice(0, 120),
+            owners: hasAssignee ? [key(t.assignee)] : ['coordinator'],
+            state: st,
+            rawState: st,
+            blocked_on: (st === 'blocked' && hasAssignee && assigneeMember?.waiting_on) || null,
+            note: (hasAssignee && assigneeMember?.now) || '',
+            seq: head,
+          };
+        });
+      } else {
+        const workerMembers = team.filter(m=>m.role==='worker');
+        const fallbackMembers = workerMembers.length > 0 ? workerMembers : team.filter(m=>m.role!=='coordinator');
+        workstreams = fallbackMembers.map(m=>{ const n=key(m.name); const lp=lastPostBy(n); const st=fallbackState(members[n], lp); return {id:n, title: (typeof planTasks[m.name]==='string' && planTasks[m.name].trim()) ? String(planTasks[m.name]).slice(0,120) : (members[n].title||'Task'), owners:[n], state: st, rawState: st, blocked_on: members[n].waiting_on||null, note: members[n].now, seq: lp?lp.s:head}; });
+      }
+    }
     Object.entries(members).forEach(([n,x])=>{
       if(!x.system && n!=='coordinator' && !x.title){
         const ow = workstreams.filter(w=>w.owners.includes(n));

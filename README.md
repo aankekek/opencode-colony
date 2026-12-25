@@ -2,7 +2,7 @@
 
 > **Note:** This project is 100% vibecoded — I really like how Colony Mode works in Antigravity, so I recreated it for OpenCode v2. Expect rough edges and feel free to fork or open issues!
 
-A colony plugin for **OpenCode v2** (`@opencode/plugin@2.3.2`): one coordinator session delegates to parallel workers, each in its own Git workspace, while an independent verifier checks the result before the colony is allowed to finish.
+A colony plugin for **OpenCode Desktop 2.6.7+** (`@opencode/plugin@2.6.7`, Rune GPU UI): one coordinator session delegates to parallel workers, each in its own Git workspace, while an independent verifier checks the result before the colony is allowed to finish.
 
 ## What a colony actually is
 
@@ -20,8 +20,8 @@ The **board** is the shared message log. Every post gets a sequence number (`#12
 
 | Requirement | Why |
 | --- | --- |
-| OpenCode v2 with `@opencode/plugin@2.3.2` | The plugin is built against this plugin API; older/newer majors may not load. |
-| [Bun](https://bun.sh) | Installs dependencies, runs tests, and builds the GUI bundle. |
+| OpenCode Desktop 2.6.7+ (`@opencode/plugin@2.6.7`) | The plugin uses the 2.6.7 plugin API and zero-build Psychoscript GUI (`gui/plugin.toml`, Rune GPU UI); older/newer majors may not load. |
+| [Bun](https://bun.sh) | Installs dependencies, runs tests, and validates/type-checks the GUI manifest (`gui/tsconfig.json`). |
 | Git | Required for `workspace:"share"` (worktrees) and Git-based `workspace:"branch"` (clones). `workspace:"branch"` also supports bounded non-git directory copies (`branchCopyMaxEntries` / `branchCopyMaxBytes`), and `workspace:"inherit"` shares one folder. |
 
 ## Install — pick one
@@ -32,9 +32,11 @@ The **board** is the shared message log. Every post gets a sequence number (`#12
 | **B** | Global | Edit one JSON file | Yes |
 | **C** | Project only | Edit one JSONC file | No, not in current builds |
 | **D** | Global + project | Both of the above | Yes; project options win for that repo |
-| **E** | Another clone/folder | Absolute path + build | Yes, after a one-time build |
+| **E** | Another clone/folder | Absolute path + install | Yes, after `bun install` |
 
-"Global" means OpenCode's user config: `~/.config/opencode/opencode.json` (Windows: `%USERPROFILE%\.config\opencode\opencode.json`). The desktop tab, composer pill, titlebar pill, and **Settings → Colony Board** load from the global entry.
+"Global" means OpenCode's user config: `~/.config/opencode/opencode.json` (Windows: `%USERPROFILE%\.config\opencode\opencode.json`). The desktop tab, composer pill, titlebar pill, and **Settings → Colony Board** load from the global entry via the zero-build Psychoscript manifest in `tools/opencode-colony/gui/` (`gui/plugin.toml` + `.js` modules, exported as `"./gui-experimental": "./gui/plugin.toml"`). There is no Vite/Electron build step and no compiled GUI bundle.
+
+`gui/plugin.toml` declares `capabilities = ["server-rpc", "embeds"]`. On first launch, OpenCode Desktop may prompt you to approve these capabilities in **Settings → Extensions → Plugins**.
 
 ### A. Global, one command
 
@@ -43,11 +45,11 @@ cd tools/opencode-colony
 bun run install:plugin
 ```
 
-This installs dependencies if `node_modules` is missing, builds the GUI bundle if `dist/gui-experimental.cjs` is missing, and registers this folder in your global config. Pass `--rebuild` to force the GUI build: `bun run install:plugin --rebuild`. Then **fully quit and reopen OpenCode Desktop** — a reload is not enough.
+This installs dependencies if `node_modules` is missing, validates the manifest and type-checks `gui/tsconfig.json`, and registers this folder in your global config. Pass `--rebuild` to force re-running validation/type-checking: `bun run install:plugin --rebuild`. Then **fully quit and reopen OpenCode Desktop** — a reload is not enough. (During development, OpenCode supports live GUI hot-reloading via `--plugin-hot`.)
 
 ### B. Global, by hand
 
-Build once, then add the entry:
+Install dependencies (and optionally validate/type-check the GUI), then add the entry:
 
 ```bash
 cd tools/opencode-colony
@@ -93,9 +95,11 @@ Do A or B, then add C as well. The project entry lets you change options per rep
 
 ### E. From another folder or clone
 
-Point `package` at the absolute path of that clone and run `bun install && bun run build:gui` inside it once. The GUI bundle is not published to a registry, so it must exist on disk.
+Point `package` at the absolute path of that clone and run `bun install` inside it once (optionally `bun run build:gui` to validate the manifest and type-check `gui/tsconfig.json`). The Desktop GUI loads directly from `gui/plugin.toml` and its zero-build `.js` modules — no Vite/Electron build artifact is needed.
 
 ### Check it worked
+
+- [ ] On first launch, approve `capabilities = ["server-rpc", "embeds"]` if OpenCode Desktop prompts in **Settings → Extensions → Plugins**.
 
 - [ ] `/colony-models` lists models and their variants.
 - [ ] **Settings → Colony Board** exists.
@@ -249,7 +253,7 @@ Interrupted colonies from a dead process are marked `interrupted` and their lock
 
 ## Troubleshooting
 
-**No pill and no Colony tab.** Restart OpenCode Desktop after building the bundle; a reload may keep the old GUI. Then run `/colony` in that session — the tab is per-session evidence, not a global panel.
+**No pill and no Colony tab.** Check that `capabilities = ["server-rpc", "embeds"]` are approved in **Settings → Extensions → Plugins**, then restart OpenCode Desktop. Run `/colony` in that session — the tab is per-session evidence, not a global panel.
 
 **Board is blank or 403.** The board URL carries a `?token=...`; open the exact `open_board` URL, not `127.0.0.1:<port>` by hand. Check `boardServer` is not `false`; the server only starts with it on.
 
@@ -263,7 +267,7 @@ Interrupted colonies from a dead process are marked `interrupted` and their lock
 
 **Windows path weirdness.** Use absolute paths in config, forward slashes or escaped `\\`. The runtime data path is under `%USERPROFILE%\.opencode-colony`. Path comparisons are case-insensitive on Windows.
 
-**GUI changes do not show up.** The committed bundle is what loads. Run `bun run build:gui` and restart.
+**GUI changes do not show up.** Run `bun run build:gui` to validate the manifest and type-check `gui/tsconfig.json`, then restart OpenCode Desktop — or launch OpenCode with `--plugin-hot` for live GUI hot-reloading.
 
 ## Development and tests
 

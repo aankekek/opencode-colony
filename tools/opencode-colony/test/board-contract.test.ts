@@ -233,6 +233,29 @@ describe("board snapshot contract", () => {
       await board.close();
     }
   });
+
+  test("returns SQLite plan tasks with exact count, labels, status, and assignee", async () => {
+    const board = await makeBoard();
+    try {
+      const created = board.db.createPlan(board.colony.id, ["Build parser", "Write tests", "Verify output"]);
+      expect(created).toHaveLength(3);
+
+      const snap = await board.get();
+      expect(Array.isArray(snap.tasks)).toBe(true);
+      expect(snap.tasks).toHaveLength(3);
+      expect(snap.tasks).toEqual(
+        created.map((t) => ({
+          id: t.id,
+          seq: t.seq,
+          label: t.label,
+          status: t.status,
+          assignee: t.assignee_name,
+        })),
+      );
+    } finally {
+      await board.close();
+    }
+  });
 });
 
 describe("board token exchange", () => {

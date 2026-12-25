@@ -1,0 +1,886 @@
+// @ts-check
+"use strict";
+
+const ui = require("@opencode/ui");
+const { createDismissGuard, shortModelLabel } = require("./state.js");
+const { buildSortedModelOptions } = require("./recommended_models.js");
+
+/**
+ * @typedef {import("./recommended_models.js").ColonyControlRole} ColonyControlRole
+ * @typedef {import("./recommended_models.js").ColonyModelCatalogItem} ColonyModelCatalogItem
+ * @typedef {import("./recommended_models.js").ModelOption} ModelOption
+ * @typedef {import("./state.js").ColonySnapshot} ColonySnapshot
+ * @typedef {import("./state.js").ColonyCounts} ColonyCounts
+ */
+
+/**
+ * @typedef {object} ColonyRoleConfig
+ * @property {Partial<Record<ColonyControlRole, string>>} roleModels
+ * @property {ColonyModelCatalogItem[]} models
+ */
+
+/**
+ * @typedef {object} SetRoleModelResult
+ * @property {boolean} ok
+ * @property {string | undefined} [model]
+ * @property {string[] | undefined} [rerunMembers]
+ * @property {string | undefined} [error]
+ */
+
+/**
+ * @typedef {object} ControlDialogState
+ * @property {ColonySnapshot | null} snapshot
+ * @property {ColonyCounts} counts
+ * @property {boolean} isBuzzing
+ */
+
+/**
+ * @typedef {object} ModelPickerApi
+ * @property {(props: {
+ *   key: string;
+ *   value: string;
+ *   options: ModelOption[];
+ *   disabled?: boolean;
+ *   label?: string;
+ *   onSelect: (spec: string) => void;
+ * }) => UiNode} renderTrigger
+ * @property {() => void} close
+ */
+
+/**
+ * @typedef {object} ControlDialogDeps
+ * @property {WindowContext} ctx
+ * @property {DialogService} Dialog
+ * @property {ToastService} Toast
+ * @property {ScriptSignal<[]>} changed
+ * @property {ModelPickerApi} modelPicker
+ * @property {() => ControlDialogState} getState
+ * @property {() => Promise<ColonyRoleConfig | null>} loadRoleConfig
+ * @property {(role: ColonyControlRole, modelSpec: string) => Promise<SetRoleModelResult | null>} onSetRoleModel
+ * @property {() => void} onOpenBoard
+ * @property {(() => void) | undefined} [onOpenSetupWizard]
+ * @property {((colonyId: string) => Promise<void>) | undefined} [onCompleteColony]
+ * @property {(() => Promise<void>) | undefined} [onExitColonyMode]
+ */
+
+/**
+ * @typedef {object} RoleMeta
+ * @property {ColonyControlRole} role
+ * @property {BuiltinIconName} icon
+ * @property {string} title
+ * @property {string} subtitle
+ */
+
+/** @type {readonly RoleMeta[]} */
+const ROLE_META = [
+  {
+    role: "coordinator",
+    icon: "workspace",
+    title: "Coordinator",
+    subtitle: "Plans, spawns & coordinates the board",
+  },
+  {
+    role: "worker",
+    icon: "code",
+    title: "Worker",
+    subtitle: "Executes assigned tasks & edits",
+  },
+  {
+    role: "verifier",
+    icon: "shield",
+    title: "Verifier",
+    subtitle: "Read-only independent PASS/FAIL gate",
+  },
+  {
+    role: "monitor",
+    icon: "monitor",
+    title: "Monitor",
+    subtitle: "Detects stalls & nudges blocked threads",
+  },
+];
+
+/**
+ * Register the Colony Control modal dialog.
+ *
+ * @param {ControlDialogDeps} deps
+ * @returns {{ open: () => void }}
+ */
+function registerControlDialog(deps) {
+  const {
+    ctx,
+    Dialog,
+    Toast,
+    changed,
+    modelPicker,
+    getState,
+    loadRoleConfig,
+    onSetRoleModel,
+    onOpenBoard,
+    onOpenSetupWizard,
+    onCompleteColony,
+    onExitColonyMode,
+  } = deps;
+
+  /** @type {ColonyRoleConfig | null} */
+  let config = null;
+  /** @type {Partial<Record<ColonyControlRole, string>>} */
+  let draftModels = {};
+  let loading = true;
+  let saving = false;
+  let confirmingExit = false;
+  let exiting = false;
+  let completing = false;
+  /** @type {string | null} */
+  let errorMsg = null;
+
+  const guard = createDismissGuard();
+
+  /**
+   * @param {ColonyControlRole} role
+   * @returns {string}
+   */
+  function savedModelFor(role) {
+    return (config && config.roleModels && config.roleModels[role]) || "";
+  }
+
+  /**
+   * @param {ColonyControlRole} role
+   * @returns {string}
+   */
+  function draftModelFor(role) {
+    return draftModels[role] || savedModelFor(role);
+  }
+
+  /**
+   * @param {ColonySnapshot | null} snapshot
+   * @param {ColonyControlRole} role
+   * @returns {{ working: number; waiting: number }}
+   */
+  function roleCounts(snapshot, role) {
+    if (!snapshot) return { working: 0, waiting: 0 };
+    let working = 0;
+    let waiting = 0;
+    for (const m of snapshot.members) {
+      if ((m.role || "").toLowerCase() !== role) continue;
+      const st = m.state.toLowerCase();
+      if (st === "working" || st === "active") working++;
+      else if (st === "waiting" || st === "idle") waiting++;
+    }
+    return { working, waiting };
+  }
+
+  /**
+   * @returns {RoleMeta[]}
+   */
+  function getChangedRoles() {
+    return ROLE_META.filter((item) => {
+      const saved = savedModelFor(item.role);
+      const draft = draftModelFor(item.role);
+      return Boolean(draft) && draft !== saved;
+    });
+  }
+
+  /**
+   * @param {ColonySnapshot | null} snapshot
+   * @param {RoleMeta[]} changes
+   * @returns {number}
+   */
+  function getAffectedWorkingCount(snapshot, changes) {
+    let total = 0;
+    for (const item of changes) {
+      if (item.role === "coordinator") continue;
+      total += roleCounts(snapshot, item.role).working;
+    }
+    return total;
+  }
+
+  /**
+   * @returns {Promise<void>}
+   */
+  async function fetchConfig() {
+    loading = true;
+    errorMsg = null;
+    changed.Fire();
+    try {
+      const res = await loadRoleConfig();
+      if (guard.isDismissed()) return;
+      config = res;
+      if (res && res.roleModels) {
+        draftModels = { ...res.roleModels };
+      }
+    } catch (err) {
+      if (guard.isDismissed()) return;
+      errorMsg = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (!guard.isDismissed()) {
+        loading = false;
+        changed.Fire();
+      }
+    }
+  }
+
+  /**
+   * @returns {void}
+   */
+  function handleReset() {
+    if (config && config.roleModels) {
+      draftModels = { ...config.roleModels };
+    }
+    errorMsg = null;
+    changed.Fire();
+  }
+
+  /**
+   * @param {string} colonyId
+   * @returns {Promise<void>}
+   */
+  async function handleCompleteColony(colonyId) {
+    if (!onCompleteColony || completing || !colonyId) return;
+    completing = true;
+    errorMsg = null;
+    changed.Fire();
+    try {
+      await onCompleteColony(colonyId);
+      if (guard.isDismissed()) return;
+      Toast.Show({
+        title: "Colony completed",
+        description: "Workspace locks have been released.",
+        variant: "success",
+      });
+      Dialog.Close();
+    } catch (err) {
+      if (guard.isDismissed()) return;
+      errorMsg = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (!guard.isDismissed()) {
+        completing = false;
+        changed.Fire();
+      }
+    }
+  }
+
+  /**
+   * @returns {Promise<void>}
+   */
+  async function handleExitColony() {
+    if (!onExitColonyMode || exiting) return;
+    exiting = true;
+    changed.Fire();
+    try {
+      await onExitColonyMode();
+      if (guard.isDismissed()) return;
+      Dialog.Close();
+    } catch (err) {
+      if (guard.isDismissed()) return;
+      errorMsg = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (!guard.isDismissed()) {
+        exiting = false;
+        changed.Fire();
+      }
+    }
+  }
+
+  /**
+   * @returns {Promise<void>}
+   */
+  async function handleApply() {
+    const changes = getChangedRoles();
+    if (changes.length === 0 || saving) return;
+    saving = true;
+    errorMsg = null;
+    changed.Fire();
+
+    /** @type {Partial<Record<ColonyControlRole, string>>} */
+    const updatedRoleModels = {
+      ...(config && config.roleModels ? config.roleModels : {}),
+    };
+    /** @type {string[]} */
+    const appliedSummaries = [];
+    /** @type {string[]} */
+    const rerunHandles = [];
+    /** @type {string[]} */
+    const errors = [];
+
+    try {
+      for (const item of changes) {
+        const nextSpec = draftModelFor(item.role);
+        const res = await onSetRoleModel(item.role, nextSpec);
+        if (guard.isDismissed()) return;
+        if (!res || !res.ok) {
+          errors.push(`${item.title}: ${(res && res.error) || "failed"}`);
+          continue;
+        }
+        const appliedModel = res.model || nextSpec;
+        updatedRoleModels[item.role] = appliedModel;
+        appliedSummaries.push(`${item.title} → ${appliedModel}`);
+        for (const h of res.rerunMembers || []) {
+          if (!rerunHandles.includes(h)) rerunHandles.push(h);
+        }
+      }
+
+      if (config) {
+        config = {
+          ...config,
+          roleModels: {
+            ...config.roleModels,
+            ...updatedRoleModels,
+          },
+        };
+      }
+
+      if (errors.length > 0) {
+        const msg = errors.join("; ");
+        errorMsg = msg;
+        Toast.Show({
+          title: "Some role switches failed",
+          description: msg,
+          variant: "error",
+        });
+      } else {
+        Toast.Show({
+          title: `Updated ${appliedSummaries.length} role${appliedSummaries.length === 1 ? "" : "s"}`,
+          description:
+            rerunHandles.length > 0
+              ? `Switched & rerunning: ${rerunHandles.map((h) => `@${h}`).join(", ")}`
+              : appliedSummaries.join(" · "),
+          variant: "success",
+        });
+      }
+    } catch (err) {
+      if (guard.isDismissed()) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      errorMsg = msg;
+      Toast.Show({
+        title: "Failed to apply role models",
+        description: msg,
+        variant: "error",
+      });
+    } finally {
+      if (!guard.isDismissed()) {
+        saving = false;
+        changed.Fire();
+      }
+    }
+  }
+
+  /**
+   * @param {View} view
+   * @returns {UiNode}
+   */
+  function renderContent(view) {
+    const state = getState();
+    const { snapshot, counts, isBuzzing } = state;
+    const isAlert = counts.paused || counts.stalled;
+    const isRunning = Boolean(snapshot && snapshot.status === "running");
+    const members = snapshot ? snapshot.members : [];
+    const changes = getChangedRoles();
+    const hasChanges = changes.length > 0;
+    const affectedWorking = getAffectedWorkingCount(snapshot, changes);
+    const catalog = config && Array.isArray(config.models) ? config.models : [];
+
+    /** @type {UiNode[]} */
+    const statNodes = [
+      ui.text(`${counts.active} active`, { size: 12, color: "text-weak", tabular: true }),
+      ui.text(`${counts.waiting} waiting`, { size: 12, color: "text-weak", tabular: true }),
+      ui.text(`${counts.posts} posts`, { size: 12, color: "text-weak", tabular: true }),
+    ];
+    if (counts.paused) {
+      statNodes.push(ui.badge({ text: "Quota paused", variant: "danger" }));
+    } else if (counts.stalled) {
+      statNodes.push(ui.badge({ text: "Stalled", variant: "warning" }));
+    }
+
+    /** @type {UiNode[]} */
+    const topActionNodes = [];
+    if (isRunning && snapshot && typeof onCompleteColony === "function") {
+      topActionNodes.push(
+        ui.button({
+          key: "control-complete-btn",
+          text: completing ? "Completing..." : "Complete Colony",
+          variant: (snapshot.verifierStatus || "").toUpperCase() === "PASS" ? "primary" : "neutral",
+          size: "small",
+          disabled: saving || exiting || completing,
+          onPress: view.Handler(() => {
+            void handleCompleteColony(snapshot.colonyId);
+          }),
+        }),
+      );
+    }
+    if (onExitColonyMode) {
+      topActionNodes.push(
+        ui.button({
+          key: "control-exit-btn",
+          text: exiting ? "Exiting..." : isRunning ? "Stop & Exit" : "Exit Colony",
+          variant: "danger",
+          size: "small",
+          disabled: saving || exiting || completing,
+          onPress: view.Handler(() => {
+            if (isRunning) {
+              confirmingExit = true;
+              changed.Fire();
+              return;
+            }
+            void handleExitColony();
+          }),
+        }),
+      );
+    }
+    if (onOpenSetupWizard) {
+      topActionNodes.push(
+        ui.button({
+          key: "control-setup-wizard-btn",
+          text: "Setup Wizard",
+          variant: "ghost",
+          size: "small",
+          onPress: view.Handler(() => {
+            onOpenSetupWizard();
+          }),
+        }),
+      );
+    }
+    topActionNodes.push(
+      ui.button({
+        key: "control-open-board-btn",
+        text: "Open Board",
+        variant: "contrast",
+        size: "small",
+        onPress: view.Handler(() => {
+          onOpenBoard();
+          Dialog.Close();
+        }),
+      }),
+    );
+
+    const statusCard = ui.row(
+      {
+        key: "control-status-card",
+        pad: 12,
+        gap: 12,
+        align: "center",
+        justify: "between",
+        wrap: true,
+        fill: isAlert ? "status-danger-bg" : isBuzzing ? "accent-subtle" : "surface-1",
+        border: isAlert ? "status-danger" : isBuzzing ? "accent" : "border-weak",
+        radius: 8,
+      },
+      [
+        ui.row({ gap: 10, align: "center", grow: 1, shrink: true, minW: 0, wrap: true }, [
+          ui.badge({
+            text: isBuzzing ? "Colony: Buzzing" : "Colony: Dozing",
+            variant: isBuzzing ? "accent" : "neutral",
+            standard: true,
+          }),
+          ui.col({ gap: 2, grow: 1, shrink: true, minW: 0 }, [
+            ui.text((snapshot && snapshot.title) || "No active colony", {
+              size: 13,
+              weight: "semibold",
+              color: "text-strong",
+              truncate: true,
+            }),
+            ui.row({ gap: 8, align: "center", wrap: true }, statNodes),
+          ]),
+        ]),
+        ui.row({ gap: 6, align: "center", shrink: false }, topActionNodes),
+      ],
+    );
+
+    /** @type {UiNode[]} */
+    const bodyChildren = [statusCard];
+
+    if (isRunning && snapshot && (snapshot.verifierStatus || "").toUpperCase() === "PASS") {
+      /** @type {UiNode[]} */
+      const passChildren = [
+        ui.text(
+          "@verifier posted PASS — ready to complete colony and release workspace locks.",
+          {
+            size: 12,
+            color: "text-strong",
+            grow: 1,
+            shrink: true,
+            minW: 0,
+          },
+        ),
+      ];
+      if (typeof onCompleteColony === "function") {
+        passChildren.push(
+          ui.button({
+            key: "control-pass-complete-btn",
+            text: completing ? "Completing..." : "Complete Colony",
+            variant: "primary",
+            size: "small",
+            disabled: saving || exiting || completing,
+            onPress: view.Handler(() => {
+              void handleCompleteColony(snapshot.colonyId);
+            }),
+          }),
+        );
+      }
+      bodyChildren.push(
+        ui.row(
+          {
+            key: "control-verifier-pass-banner",
+            pad: 10,
+            gap: 10,
+            align: "center",
+            justify: "between",
+            wrap: true,
+            fill: "status-success-bg",
+            border: "status-success",
+            radius: 8,
+          },
+          passChildren,
+        ),
+      );
+    }
+
+    if (confirmingExit) {
+      bodyChildren.push(
+        ui.row(
+          {
+            key: "control-exit-confirm",
+            pad: 12,
+            gap: 12,
+            align: "center",
+            justify: "between",
+            wrap: true,
+            fill: "status-danger-bg",
+            border: "status-danger",
+            radius: 8,
+          },
+          [
+            ui.text(
+              "Stop active workers, release file locks, restore original composer, and remove all Colony UI from this session?",
+              {
+                size: 12,
+                color: "status-danger-strong",
+                grow: 1,
+                shrink: true,
+                minW: 0,
+              },
+            ),
+            ui.row({ gap: 6, align: "center" }, [
+              ui.button({
+                key: "control-exit-cancel-btn",
+                text: "Cancel",
+                variant: "ghost",
+                size: "small",
+                disabled: exiting,
+                onPress: view.Handler(() => {
+                  confirmingExit = false;
+                  changed.Fire();
+                }),
+              }),
+              ui.button({
+                key: "control-exit-confirm-btn",
+                text: exiting ? "Stopping..." : "Confirm Stop & Exit",
+                variant: "danger",
+                size: "small",
+                disabled: exiting,
+                onPress: view.Handler(() => {
+                  void handleExitColony();
+                }),
+              }),
+            ]),
+          ],
+        ),
+      );
+    }
+
+    if (members.length > 0) {
+      const chipNodes = members.map((m) => {
+        const st = m.state.toLowerCase();
+        const isWorking = st === "working" || st === "active";
+        const isKilled = st === "killed";
+        const modelTag = shortModelLabel(m.model, m.variant);
+        /** @type {UiNode[]} */
+        const chipChildren = [
+          ui.box({
+            w: 6,
+            h: 6,
+            radius: 99,
+            fill: isKilled
+              ? "status-danger"
+              : isWorking
+                ? "status-success"
+                : "text-weaker",
+          }),
+          ui.text(`@${m.handle}`, {
+            size: 11,
+            weight: "medium",
+            color: isKilled ? "text-weaker" : "text-strong",
+            mono: true,
+            noWrap: true,
+          }),
+        ];
+        if (modelTag) {
+          chipChildren.push(
+            ui.text(modelTag, {
+              size: 11,
+              color: "text-weak",
+              mono: true,
+              noWrap: true,
+            }),
+          );
+        }
+        return ui.row(
+          {
+            key: `control-member-${m.handle}`,
+            px: 8,
+            py: 3,
+            gap: 5,
+            align: "center",
+            fill: isWorking ? "status-success-bg" : "surface-1",
+            border: isWorking ? "status-success" : "border-weak",
+            radius: 99,
+            opacity: isKilled ? 0.6 : 1,
+          },
+          chipChildren,
+        );
+      });
+      bodyChildren.push(
+        ui.row(
+          {
+            key: "control-roster",
+            role: "list",
+            label: "Active colony members",
+            wrap: true,
+            gap: 6,
+          },
+          chipNodes,
+        ),
+      );
+    }
+
+    if (errorMsg) {
+      bodyChildren.push(
+        ui.box(
+          {
+            key: "control-error",
+            role: "alert",
+            pad: 10,
+            fill: "status-danger-bg",
+            border: "status-danger",
+            radius: 6,
+          },
+          [ui.text(errorMsg, { size: 12, color: "status-danger-strong" })],
+        ),
+      );
+    }
+
+    if (loading && config === null) {
+      bodyChildren.push(
+        ui.row(
+          {
+            key: "control-loading",
+            grow: 1,
+            center: true,
+            gap: 8,
+            pad: 24,
+          },
+          [
+            ui.loader({ size: 16 }),
+            ui.text("Loading role models...", { size: 13, color: "text-weak" }),
+          ],
+        ),
+      );
+    } else {
+      const roleCards = ROLE_META.map((item) => {
+        const rc = roleCounts(snapshot, item.role);
+        const draftSpec = draftModelFor(item.role);
+        const isDirty = Boolean(draftSpec) && draftSpec !== savedModelFor(item.role);
+        const options = buildSortedModelOptions(catalog, draftSpec);
+
+        /** @type {UiNode[]} */
+        const badgeNodes = [];
+        if (isDirty) {
+          badgeNodes.push(ui.badge({ text: "Modified", variant: "accent" }));
+        }
+        if (rc.working > 0) {
+          badgeNodes.push(
+            ui.badge({ text: `${rc.working} working`, variant: "success" }),
+          );
+        } else if (rc.waiting > 0) {
+          badgeNodes.push(
+            ui.badge({ text: `${rc.waiting} waiting`, variant: "neutral" }),
+          );
+        }
+
+        /** @type {UiNode[]} */
+        const cardChildren = [
+          ui.row({ gap: 12, align: "center", justify: "between", wrap: true }, [
+            ui.col({ gap: 2, grow: 1, shrink: true, minW: 0 }, [
+              ui.row({ gap: 6, align: "center", wrap: true }, [
+                ui.icon(item.icon, { size: 14, color: "icon-weak" }),
+                ui.text(item.title, {
+                  size: 13,
+                  weight: "semibold",
+                  color: "text-strong",
+                }),
+                ...badgeNodes,
+              ]),
+              ui.text(item.subtitle, { size: 12, color: "text-weak" }),
+            ]),
+            modelPicker.renderTrigger({
+              key: `control-role-select-${item.role}`,
+              value: draftSpec,
+              options,
+              disabled: saving,
+              label: `${item.title} model`,
+              onSelect: (spec) => {
+                if (!spec) return;
+                draftModels[item.role] = spec;
+                errorMsg = null;
+                changed.Fire();
+              },
+            }),
+          ]),
+        ];
+
+        if (isDirty && item.role !== "coordinator" && rc.working > 0) {
+          cardChildren.push(
+            ui.text(
+              `Applying will interrupt & rerun ${rc.working} working ${item.role}${rc.working === 1 ? "" : "s"}`,
+              { size: 11, color: "status-warning" },
+            ),
+          );
+        }
+
+        return ui.col(
+          {
+            key: `control-role-card-${item.role}`,
+            pad: 12,
+            gap: 6,
+            fill: isDirty ? "accent-subtle" : "surface-1",
+            border: isDirty ? "accent" : "border-weak",
+            radius: 8,
+          },
+          cardChildren,
+        );
+      });
+
+      bodyChildren.push(
+        ui.col(
+          {
+            key: "control-roles-list",
+            gap: 8,
+            grow: 1,
+            shrink: true,
+            minH: 0,
+            scrollY: true,
+          },
+          roleCards,
+        ),
+      );
+    }
+
+    const footerNote = hasChanges
+      ? `${changes.length} role change${changes.length === 1 ? "" : "s"} ready${
+          affectedWorking > 0
+            ? ` · interrupts ${affectedWorking} working member${affectedWorking === 1 ? "" : "s"}`
+            : ""
+        }`
+      : "No pending model changes — running members are untouched.";
+
+    /** @type {UiNode[]} */
+    const footerActions = [];
+    if (hasChanges) {
+      footerActions.push(
+        ui.button({
+          key: "control-reset-btn",
+          text: "Reset",
+          variant: "ghost",
+          size: "small",
+          disabled: saving,
+          onPress: view.Handler(() => {
+            handleReset();
+          }),
+        }),
+      );
+    }
+    footerActions.push(
+      ui.button({
+        key: "control-close-btn",
+        text: "Close",
+        variant: "ghost",
+        size: "small",
+        disabled: saving,
+        onPress: view.Handler(() => {
+          Dialog.Close();
+        }),
+      }),
+    );
+    footerActions.push(
+      ui.button({
+        key: "control-apply-btn",
+        text: saving ? "Applying..." : "Apply Changes",
+        variant: "contrast",
+        size: "small",
+        disabled: !hasChanges || saving,
+        onPress: view.Handler(() => {
+          void handleApply();
+        }),
+      }),
+    );
+
+    const footer = ui.row(
+      {
+        key: "control-footer",
+        pt: 8,
+        gap: 12,
+        align: "center",
+        justify: "between",
+        wrap: true,
+      },
+      [
+        ui.text(footerNote, {
+          size: 12,
+          color: hasChanges ? "text-base" : "text-weak",
+          grow: 1,
+          shrink: true,
+          minW: 0,
+        }),
+        ui.row({ gap: 6, align: "center" }, footerActions),
+      ],
+    );
+
+    return ui.col({ w: "full", h: "full", minH: 0 }, [
+      ui.dialogHeader({ title: "Colony Control", wrapTitle: false }),
+      ui.col({ px: 16, pb: 16, gap: 12, grow: 1, shrink: true, minH: 0 }, [
+        ...bodyChildren,
+        footer,
+      ]),
+    ]);
+  }
+
+  ctx.AddDialog({
+    id: "colony-control",
+    title: "Colony Control",
+    size: "large",
+    onDismiss() {
+      guard.dismiss();
+      modelPicker.close();
+    },
+    render(view) {
+      return renderContent(view);
+    },
+  });
+
+  return {
+    open() {
+      confirmingExit = false;
+      exiting = false;
+      completing = false;
+      saving = false;
+      errorMsg = null;
+      loading = true;
+      guard.reset();
+      Dialog.Open("colony-control");
+      void fetchConfig();
+    },
+  };
+}
+
+module.exports = {
+  registerControlDialog,
+};

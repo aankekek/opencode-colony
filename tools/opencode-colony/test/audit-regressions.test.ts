@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import colonyRuntimePlugin from "../index.js";
 import { parseQuotaRetryDelayMs } from "../src/plugin.js";
-import { buildSortedModelOptions, resolveRecommendedRoleModels } from "../src/gui/recommendedModels.js";
+import { buildSortedModelOptions, resolveRecommendedRoleModels } from "../gui/recommended_models.js";
 import { buildVerificationIncompleteNudge, findUnansweredMentionTarget, hasFreshVerifierPass } from "../src/monitor.js";
 import { parseMentionsFromText } from "../src/mentions.js";
 import { buildMemberOpeningPrompt, COORDINATOR_PROTOCOL } from "../src/prompts.js";
@@ -458,9 +458,9 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
   test("buildSortedModelOptions sorts A-Z and resolveRecommendedRoleModels picks expected defaults", () => {
     const catalog = [
       { providerID: "zeta", id: "z-model", variants: ["low"] },
-      { providerID: "opencode-go", id: "glm-5.3-flash", variants: ["fast"] },
+      { providerID: "opencode-go", id: "iceman-contributor-free", variants: ["fast"] },
       { providerID: "opencode-go", id: "deepseek-v4.1-flash", variants: ["low", "high", "max"] },
-      { providerID: "opencode-go", id: "muse-spark-1.3-contributor", variants: ["default", "xhigh"] },
+      { providerID: "opencode-go", id: "muse-ember-1.1", variants: ["high", "max"] },
       { providerID: "alpha", id: "a-model", variants: [] },
     ];
 
@@ -470,14 +470,30 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
     expect(labels).toEqual(expected);
 
     const rec = resolveRecommendedRoleModels(catalog);
-    expect(rec.coordinator).toBe("opencode-go/muse-spark-1.3-contributor#xhigh");
-    expect(rec.worker).toBe("opencode-go/deepseek-v4.1-flash#high");
+    expect(rec.coordinator).toBe("opencode-go/deepseek-v4.1-flash#high");
+    expect(rec.worker).toBe("opencode-go/muse-ember-1.1#max");
     expect(rec.verifier).toBe("opencode-go/deepseek-v4.1-flash#max");
-    expect(rec.monitor).toBe("opencode-go/glm-5.3-flash");
+    expect(rec.monitor).toBe("opencode-go/iceman-contributor-free");
 
     const manualOpts = buildSortedModelOptions(catalog, undefined, rec.worker);
     expect(manualOpts[0].spec).toBe(rec.worker);
     expect(manualOpts[0].isRecommended).toBe(true);
+  });
+
+  test("resolveRecommendedRoleModels prefers exact id match over earlier fast/free variants", () => {
+    const catalog = [
+      { providerID: "opencode-go", id: "deepseek-v4.1-flash-fast", name: "DeepSeek V4.1 Flash", variants: ["high", "max"] },
+      { providerID: "opencode-go", id: "deepseek-v4.1-flash-free", name: "DeepSeek V4.1 Flash", variants: ["high", "max"] },
+      { providerID: "opencode-go", id: "deepseek-v4.1-flash", variants: ["low", "high", "max"] },
+      { providerID: "opencode-go", id: "muse-ember-1.1", variants: ["high", "max"] },
+      { providerID: "opencode-go", id: "iceman-contributor-free" },
+    ];
+
+    const rec = resolveRecommendedRoleModels(catalog);
+    expect(rec.coordinator).toBe("opencode-go/deepseek-v4.1-flash#high");
+    expect(rec.verifier).toBe("opencode-go/deepseek-v4.1-flash#max");
+    expect(rec.worker).toBe("opencode-go/muse-ember-1.1#max");
+    expect(rec.monitor).toBe("opencode-go/iceman-contributor-free");
   });
 
   test("A: no verifier + worker [done] auto-spawns verifier, no coordinator complete handoff", async () => {

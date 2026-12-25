@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripJsonComments } from "../src/uninstall.js";
 
@@ -13,44 +13,119 @@ const COLONY_MATCH_RE = /(?:^|[\\/])opencode-colony(?:$|[\\/])|local\.opencode-c
  */
 const DEFAULT_PLUGIN_OPTIONS = { boardServer: true } as const;
 
+export interface GuiManifestValidationResult {
+  ok: boolean;
+  error?: string;
+  manifestPath: string;
+  entryPath?: string;
+}
+
 /**
- * True when `dist/gui-experimental.cjs` is missing or older than any file that
- * feeds it. The installer used to rebuild only when the bundle was absent, so a
- * checkout with a committed-but-stale bundle never picked up GUI fixes.
+ * Validates that `package.json` exports `./gui-experimental` pointing to a
+ * `plugin.toml` inside `pluginRoot`, that the manifest exists on disk, and that
+ * its declared `entry` (defaulting to `init.js`) exists inside the manifest
+ * directory without path traversal.
  */
-export function guiBundleIsStale(pluginRoot: string): boolean {
-  const bundlePath = join(pluginRoot, "dist", "gui-experimental.cjs");
-  let bundleMtime: number;
-  try {
-    bundleMtime = statSync(bundlePath).mtimeMs;
-  } catch {
-    return true;
+export function validateGuiManifest(pluginRoot: string): GuiManifestValidationResult {
+  const resolvedRoot = resolve(pluginRoot);
+  const defaultManifestPath = join(resolvedRoot, "gui", "plugin.toml");
+  const pkgPath = join(resolvedRoot, "package.json");
+
+  if (!existsSync(pkgPath)) {
+    return {
+      ok: false,
+      error: `Missing package.json at ${pkgPath}`,
+      manifestPath: defaultManifestPath,
+    };
   }
 
-  const newestMtime = (path: string): number => {
-    let stat;
-    try {
-      stat = statSync(path);
-    } catch {
-      return 0;
-    }
-    if (!stat.isDirectory()) return stat.mtimeMs;
-    let entries: string[];
-    try {
-      entries = readdirSync(path);
-    } catch {
-      return 0;
-    }
-    let newest = 0;
-    for (const entry of entries) {
-      newest = Math.max(newest, newestMtime(join(path, entry)));
-    }
-    return newest;
-  };
+  let pkg: unknown;
+  try {
+    pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as unknown;
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Failed to parse package.json: ${err instanceof Error ? err.message : String(err)}`,
+      manifestPath: defaultManifestPath,
+    };
+  }
 
-  return ["src", "index.ts", "vite.config.ts", "package.json"].some(
-    (rel) => newestMtime(join(pluginRoot, rel)) > bundleMtime,
-  );
+  const exportsField =
+    pkg && typeof pkg === "object" && !Array.isArray(pkg)
+      ? (pkg as { exports?: unknown }).exports
+      : undefined;
+  const guiExport =
+    exportsField && typeof exportsField === "object" && !Array.isArray(exportsField)
+      ? (exportsField as Record<string, unknown>)["./gui-experimental"]
+      : undefined;
+
+  if (typeof guiExport !== "string" || !guiExport.trim()) {
+    return {
+      ok: false,
+      error: 'package.json exports["./gui-experimental"] must point to "./gui/plugin.toml"',
+      manifestPath: defaultManifestPath,
+    };
+  }
+
+  const manifestPath = resolve(resolvedRoot, guiExport);
+  const relManifest = relative(resolvedRoot, manifestPath);
+  if (
+    relManifest === "" ||
+    relManifest.startsWith("..") ||
+    isAbsolute(relManifest) ||
+    basename(manifestPath) !== "plugin.toml"
+  ) {
+    return {
+      ok: false,
+      error: `package.json exports["./gui-experimental"] (${guiExport}) must point to a plugin.toml file inside ${resolvedRoot}`,
+      manifestPath: defaultManifestPath,
+    };
+  }
+
+  if (!existsSync(manifestPath)) {
+    return {
+      ok: false,
+      error: `Missing Psychoscript GUI manifest at ${manifestPath}`,
+      manifestPath,
+    };
+  }
+
+  let manifestText: string;
+  try {
+    manifestText = readFileSync(manifestPath, "utf8");
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Failed to read ${manifestPath}: ${err instanceof Error ? err.message : String(err)}`,
+      manifestPath,
+    };
+  }
+
+  const entryMatch = /^\s*entry\s*=\s*["']([^"']+)["']\s*(?:#.*)?$/m.exec(manifestText);
+  const entry = entryMatch ? entryMatch[1] : "init.js";
+  const manifestDir = dirname(manifestPath);
+  const entryPath = resolve(manifestDir, entry);
+  const relEntry = relative(manifestDir, entryPath);
+
+  if (relEntry === "" || relEntry.startsWith("..") || isAbsolute(relEntry)) {
+    return {
+      ok: false,
+      error: `GUI manifest entry "${entry}" must resolve inside ${manifestDir}`,
+      manifestPath,
+      entryPath,
+    };
+  }
+
+  if (!existsSync(entryPath)) {
+    return {
+      ok: false,
+      error: `Missing Psychoscript GUI entry file at ${entryPath} (referenced by ${manifestPath})`,
+      manifestPath,
+      entryPath,
+    };
+  }
+
+  return { ok: true, manifestPath, entryPath };
 }
 
 function samePath(a: string, b: string): boolean {
@@ -148,9 +223,15 @@ function main() {
     execFileSync("bun", ["install"], { cwd: pluginRoot, stdio: "inherit" });
   }
 
-  if (forceRebuild || guiBundleIsStale(pluginRoot)) {
-    console.log("[install:plugin] Building Desktop GUI bundle (bun run build:gui)...");
-    execFileSync("bun", ["run", "build:gui"], { cwd: pluginRoot, stdio: "inherit" });
+  const manifest = validateGuiManifest(pluginRoot);
+  if (!manifest.ok) {
+    console.error(`[install:plugin] ERROR: ${manifest.error}`);
+    process.exit(1);
+  }
+
+  if (forceRebuild) {
+    console.log("[install:plugin] Verifying plugin and Psychoscript GUI types (bun run typecheck)...");
+    execFileSync("bun", ["run", "typecheck"], { cwd: pluginRoot, stdio: "inherit" });
   }
 
   const reg = registerColonyInGlobalConfig(globalConfigPath, pluginRoot);
@@ -160,7 +241,7 @@ function main() {
     console.log(`[install:plugin] opencode-colony is already registered in ${globalConfigPath}.`);
   }
 
-  console.log("\nDone! Fully quit and restart OpenCode Desktop to load the Colony Board GUI, pills, and settings.");
+  console.log("\nDone! Fully quit and restart OpenCode Desktop to load the Colony Board Psychoscript GUI, pills, and settings (approve server-rpc & embeds capabilities in Settings -> Extensions -> Plugins if prompted).");
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {

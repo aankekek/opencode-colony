@@ -1,6 +1,6 @@
 # opencode-colony
 
-The runtime package behind this repo's colony mode: four tools (`colony`, `post_message`, `read_board`, `colony_wait`), a SQLite board, Git worktree/clone isolation, a stall monitor, slash commands, and the OpenCode Desktop GUI bundle.
+The runtime package behind this repo's colony mode: four tools (`colony`, `post_message`, `read_board`, `colony_wait`), a SQLite board, Git worktree/clone isolation, a stall monitor, slash commands, and the zero-build Psychoscript GUI for **OpenCode Desktop 2.6.7+** (`@opencode/plugin@2.6.7`, Rune GPU UI).
 
 Plans are stored as unit rows in `colony_tasks`: `add` assigns units to workers and reports coverage counts, and the monitor emits `@coordinator [coverage]` nudges when units are left unassigned.
 
@@ -16,7 +16,7 @@ Start at the [root README](../../README.md) for what a colony is and how to use 
 | `src/workspace.ts` | Worktree (`share`) and clone (`branch`) provisioning. |
 | `src/board-server.ts` | Local board HTTP server on `127.0.0.1` with a bearer token. |
 | `src/db.ts` | SQLite schema, locks, mirrors. |
-| `src/gui.tsx`, `src/gui/` | Desktop surfaces; built to `dist/gui-experimental.cjs`. |
+| `gui/` | Zero-build Psychoscript Desktop GUI (`gui/plugin.toml` + `.js` modules, exported via `"./gui-experimental": "./gui/plugin.toml"`). Declares `capabilities = ["server-rpc", "embeds"]`. |
 
 ## Options
 
@@ -48,11 +48,11 @@ Set these under the plugin entry's `options` in `opencode.json` / `opencode.json
 
 | Script | Does |
 | --- | --- |
-| `bun run typecheck` | `tsc --noEmit`. |
+| `bun run typecheck` | `tsc --noEmit && tsc --noEmit -p gui/tsconfig.json`. |
 | `bun test` | Bun test suite. |
-| `bun run build:gui` | Builds `dist/gui-experimental.cjs`. |
-| `bun run install:plugin` | Installs deps, builds if needed, registers the global config. |
+| `bun run build:gui` | Validates the manifest and type-checks `gui/tsconfig.json` (zero-build; no Vite/Electron bundle). |
+| `bun run install:plugin` | Installs deps, validates/type-checks the GUI (force with `--rebuild`), registers the global config. |
 | `bun run uninstall:dry-run` | Lists what uninstall would remove. |
 | `bun run uninstall` | Removes registration, workspaces, runtime data, artifacts. |
 
-The GUI bundle is **committed**. Editing anything under `src/gui.tsx` or `src/gui/` changes nothing in the running app until you run `bun run build:gui` and restart OpenCode Desktop.
+The Desktop GUI is **zero-build** — there is no Vite/Electron build step and no compiled GUI bundle. After editing files under `gui/`, run `bun run build:gui` to validate the manifest and type-check `gui/tsconfig.json`. Restart OpenCode Desktop (and approve `capabilities = ["server-rpc", "embeds"]` in **Settings → Extensions → Plugins** if prompted on first launch), or run OpenCode with `--plugin-hot` for live GUI hot-reloading.

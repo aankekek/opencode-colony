@@ -4,10 +4,12 @@ Long form of the install options in the [root README](../README.md). Pick one op
 
 ## Before you start
 
-- **OpenCode v2** using `@opencode/plugin@2.3.2`.
+- **OpenCode Desktop 2.6.7+** using `@opencode/plugin@2.6.7` (zero-build Psychoscript `gui/plugin.toml`, Rune GPU UI).
 - **Bun** on your `PATH` (`bun --version`).
 - **Git** if you want isolated workspaces (`share` or `branch`).
 - A checkout of this repo. The plugin lives in `tools/opencode-colony`.
+
+The Desktop GUI lives in `tools/opencode-colony/gui/` (`gui/plugin.toml` + zero-build `.js` modules), exported via `"./gui-experimental": "./gui/plugin.toml"`. There is no Vite/Electron build step and no compiled GUI bundle. `gui/plugin.toml` declares `capabilities = ["server-rpc", "embeds"]`; on first launch, OpenCode Desktop may prompt you to approve them in **Settings → Extensions → Plugins**.
 
 Config file locations:
 
@@ -30,17 +32,17 @@ bun run install:plugin
 What the script does:
 
 1. Runs `bun install` if `node_modules` is missing.
-2. Runs `bun run build:gui` if `dist/gui-experimental.cjs` is missing, or always when you pass `--rebuild` (`bun run install:plugin --rebuild`).
+2. Runs `bun run build:gui` to validate the manifest and type-check `gui/tsconfig.json` (force re-running it anytime with `bun run install:plugin --rebuild`).
 3. Adds or updates one entry in the global config, pointing `package` at this folder's absolute path.
 4. Prints the config path it touched.
 
 If an existing opencode-colony entry is found, it is replaced in place and its `options` are preserved. If none exists, a new entry with `{ "overrideShellAllow": true, "boardServer": true }` is appended. The file is created if missing.
 
-Then **fully quit and reopen OpenCode Desktop**. Use Quit, not "reload window".
+Then **fully quit and reopen OpenCode Desktop**. Use Quit, not "reload window". On first launch, approve `capabilities = ["server-rpc", "embeds"]` if prompted in **Settings → Extensions → Plugins**.
 
 ## Option B — global, by hand
 
-Build once:
+Install dependencies and validate/type-check the GUI:
 
 ```bash
 cd tools/opencode-colony
@@ -107,7 +109,7 @@ Copy or clone the repo anywhere, then point both paths at that location:
 }
 ```
 
-Run `bun install && bun run build:gui` inside that folder once. Nothing is published to a registry, so the built `dist/gui-experimental.cjs` must exist locally.
+Run `bun install` inside that folder once (and optionally `bun run build:gui` to validate the manifest and type-check `gui/tsconfig.json`). The plugin is not published to a registry, so the `tools/opencode-colony/gui/` directory must exist locally. No Vite/Electron build artifact is required.
 
 ## Which config wins
 
@@ -121,7 +123,7 @@ Run `bun install && bun run build:gui` inside that folder once. Nothing is publi
 2. **GUI loaded.** **Settings → Colony Board** exists, and after `/colony` a **Colony** side tab and composer pill appear. Before any colony, no pill is expected — that is per-session on purpose.
 3. **Board up.** The `open_board` value returned by `colony{action:"status"}` (also `add`/`title`) looks like `http://127.0.0.1:<port>/?token=<hex>`. Open that exact URL. Without the token you get 403, by design.
 
-If a layer fails, restart the app first; a built GUI bundle is only read at startup.
+If a layer fails, confirm `capabilities = ["server-rpc", "embeds"]` are approved in **Settings → Extensions → Plugins** and restart the app.
 
 ## Updating
 
@@ -132,7 +134,7 @@ bun install
 bun run build:gui
 ```
 
-Restart OpenCode Desktop. If you use the installer, `bun run install:plugin` also re-registers the path, but it skips the rebuild when `dist/gui-experimental.cjs` already exists — run `bun run build:gui` yourself after GUI changes, or force the build with `bun run install:plugin --rebuild`.
+Restart OpenCode Desktop (or run OpenCode with `--plugin-hot` for live GUI hot-reloading). `bun run build:gui` and `bun run install:plugin --rebuild` validate the manifest and type-check `gui/tsconfig.json`.
 
 ## Uninstalling
 

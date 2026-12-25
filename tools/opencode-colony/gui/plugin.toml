@@ -1,0 +1,89 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "opencode-colony"
+name = "Colony Board"
+version = "1.0.0"
+contract = "1.22"
+description = "Live Colony Board side panel, titlebar and composer status pills, role model setup, and settings."
+entry = "init.js"
+capabilities = ["server-rpc", "embeds"]
+
+[[stores]]
+name = "settings"
+scope = "global"
+
+[[settings_search]]
+id = "colony-board"
+page = "colony-board"
+title = "Colony Board"
+description = "Configure Colony Board side tab, pills, bottom strip, and event toasts"
+keywords = "colony board agents coordinator verifier"
+
+[[settings_search]]
+id = "colony-board.sidebarShow"
+page = "colony-board"
+title = "Show Colony side tab"
+description = "Display the Colony Board panel in the session side pane"
+keywords = "colony sidebar panel tab"
+
+[[settings_search]]
+id = "colony-board.pillbarShow"
+page = "colony-board"
+title = "Show titlebar status pill"
+description = "Show live active, waiting, and post counts in the window titlebar"
+keywords = "colony titlebar pill status"
+
+[[settings_search]]
+id = "colony-board.showWhenIdle"
+page = "colony-board"
+title = "Show titlebar pill when idle"
+description = "Keep a subtle Colony: Idle pill in the titlebar when no colony is active"
+keywords = "colony titlebar idle"
+
+[[settings_search]]
+id = "colony-board.composerPill"
+page = "colony-board"
+title = "Show composer pill"
+description = "Show active handles and verifier status above the message composer"
+keywords = "colony composer pill"
+
+[[settings_search]]
+id = "colony-board.bottomStrip"
+page = "colony-board"
+title = "Show bottom summary strip"
+description = "Display a compact one-line colony summary bar at the bottom of the window"
+keywords = "colony bottom strip status bar"
+
+[[settings_search]]
+id = "colony-board.withSidePanel"
+page = "colony-board"
+title = "Keep bottom strip when side panel is open"
+description = "Show the bottom summary strip even while the Colony side panel is visible"
+keywords = "colony bottom strip side panel"
+
+[[settings_search]]
+id = "colony-board.toastEnabled"
+page = "colony-board"
+title = "Event toasts"
+description = "Show toast alerts for quota pauses, @verifier PASS/FAIL, @monitor stall nudges, and colony completion"
+keywords = "colony toast notifications"
+
+[[settings_search]]
+id = "colony-board.autoSpawnVerifier"
+page = "colony-board"
+title = "Auto-spawn verifier"
+description = "Automatically spawn or wake @verifier when all worker tracks finish"
+keywords = "colony verifier auto spawn gate verification"
+
+[[settings_search]]
+id = "colony-board.status"
+page = "colony-board"
+title = "Setup Role Models"
+description = "Choose recommended or custom models for Coordinator, Worker, Verifier, and Monitor"
+keywords = "colony models onboarding wizard setup"
+
+[[settings_search]]
+id = "colony-board.uninstall"
+page = "colony-board"
+title = "Uninstall Colony Plugin"
+description = "Review removal checklist and completely uninstall Colony Runtime"
+keywords = "colony uninstall remove cleanup reset"

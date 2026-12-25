@@ -1,6 +1,7 @@
 import type { ColonyBoardDB } from "./db.js";
 import { checkPendingWakePosts, parseMentionsFromText, resolveWakeTargets } from "./mentions.js";
 import { hasFreshVerifierPass, isVerifierAuthor } from "./monitor.js";
+import { parseVerifierVerdict } from "./verdict.js";
 import type { ColonyChangedEvent } from "./rpc.js";
 import type { BoardPostRow, MemberRow } from "./types.js";
 
@@ -301,7 +302,9 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     const allWorkDone = allWorkersDone && openPlanUnits === 0;
     const latestAuthorMember = latestPost ? db.getMemberByName(colonyId, latestPost.author_name) : undefined;
     const isVerifierAuthorFlag = latestPost ? isVerifierAuthor(latestPost.author_name, latestAuthorMember) : false;
-    const isVerifierReport = Boolean(latestPost && isVerifierAuthorFlag && /\b(PASS|FAIL)\b/i.test(latestPost.body));
+    const isVerifierReport = Boolean(
+      latestPost && isVerifierAuthorFlag && parseVerifierVerdict(latestPost.body) !== undefined,
+    );
     const isMonitorStall = latestPost?.author_name === "monitor";
     const hasFreshPass = hasFreshVerifierPass(db, colonyId, members);
     if (hasFreshPass) {
@@ -376,7 +379,9 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     }
     const mentionsCoord = parsedMentions.includes(coord.name);
     const isExplicitHandoff =
-      mentionsCoord && /\[done\]|\[blocked\]|\[question\]|\bPASS\b|\bFAIL\b/i.test(latestPost.body);
+      mentionsCoord &&
+      (/\[done\]|\[blocked\]|\[question\]/i.test(latestPost.body) ||
+        parseVerifierVerdict(latestPost.body) !== undefined);
 
     const shouldWake =
       (!anyWorking && (allWorkersDone || isVerifierReport)) ||
@@ -392,7 +397,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     const completeReady = hasFreshPass && allWorkDone && !anyWorking;
 
     const handoffText = completeReady
-      ? `All colony members finished (latest #${latestPost.colony_seq} from @${latestPost.author_name}). Read board updates since #${prevReadSeq} with read_board, present the final summary to the user, and call colony{action:"complete"}.`
+      ? `All colony members finished (latest #${latestPost.colony_seq} from @${latestPost.author_name}). Read board updates since #${prevReadSeq} with read_board, post [done] <summary> (no @), call colony{action:"complete"} BEFORE writing your final user reply so the workspace releases immediately, and then present the final summary to the user.`
       : allWorkDone && !anyWorking && !hasFreshPass && !isVerifierReport
         ? `Colony handoff ready on board (latest #${latestPost.colony_seq} from @${latestPost.author_name}). Verification is NOT done: no verifier PASS yet. Call read_board(since: ${prevReadSeq}) to review, spawn or repair a verifier (@verifier) to independently verify worker output, and do NOT call colony{action:"complete"} until a verifier posts PASS.`
         : allWorkersDone && openPlanUnits > 0 && !anyWorking

@@ -1,80 +1,90 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { guiBundleIsStale, registerColonyInGlobalConfig } from "../scripts/install.js";
-
-const OLD = new Date("2020-01-01T00:00:00Z");
-const NEW = new Date("2021-01-01T00:00:00Z");
-
-function writeAt(path: string, contents: string, at: Date) {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, contents, "utf8");
-  utimesSync(path, at, at);
-}
+import { registerColonyInGlobalConfig, validateGuiManifest } from "../scripts/install.js";
 
 function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "colony-install-stale-"));
+  const root = mkdtempSync(join(tmpdir(), "colony-install-manifest-"));
   return {
     root,
-    write: (rel: string, at: Date) => writeAt(join(root, rel), "// file\n", at),
+    write: (rel: string, contents: string) => {
+      const full = join(root, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, contents, "utf8");
+    },
     cleanup: () => rmSync(root, { recursive: true, force: true }),
   };
 }
 
-describe("guiBundleIsStale", () => {
-  test("is stale when the bundle is missing", () => {
+describe("validateGuiManifest", () => {
+  test("returns ok when package.json, gui/plugin.toml, and gui/init.js are valid", () => {
     const f = fixture();
     try {
-      f.write("src/gui.tsx", OLD);
-      expect(guiBundleIsStale(f.root)).toBe(true);
+      f.write("package.json", JSON.stringify({ exports: { "./gui-experimental": "./gui/plugin.toml" } }));
+      f.write("gui/plugin.toml", 'id = "opencode-colony"\nentry = "init.js"\n');
+      f.write("gui/init.js", "export default {};\n");
+
+      const res = validateGuiManifest(f.root);
+      expect(res.ok).toBe(true);
+      expect(res.manifestPath).toBe(join(f.root, "gui", "plugin.toml"));
+      expect(res.entryPath).toBe(join(f.root, "gui", "init.js"));
     } finally {
       f.cleanup();
     }
   });
 
-  test("is fresh when the bundle is newer than every input", () => {
+  test("fails when gui/plugin.toml is missing", () => {
     const f = fixture();
     try {
-      f.write("src/gui.tsx", OLD);
-      f.write("src/gui/types.ts", OLD);
-      f.write("index.ts", OLD);
-      f.write("vite.config.ts", OLD);
-      f.write("package.json", OLD);
-      f.write("dist/gui-experimental.cjs", NEW);
+      f.write("package.json", JSON.stringify({ exports: { "./gui-experimental": "./gui/plugin.toml" } }));
 
-      expect(guiBundleIsStale(f.root)).toBe(false);
+      const res = validateGuiManifest(f.root);
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain("plugin.toml");
     } finally {
       f.cleanup();
     }
   });
 
-  test("is stale when a nested src file is newer than the bundle", () => {
+  test("fails when the entry file referenced by plugin.toml is missing", () => {
     const f = fixture();
     try {
-      f.write("index.ts", OLD);
-      f.write("vite.config.ts", OLD);
-      f.write("package.json", OLD);
-      f.write("dist/gui-experimental.cjs", OLD);
-      f.write("src/gui.tsx", OLD);
-      f.write("src/gui/ColonyPanelView.tsx", NEW);
+      f.write("package.json", JSON.stringify({ exports: { "./gui-experimental": "./gui/plugin.toml" } }));
+      f.write("gui/plugin.toml", 'id = "opencode-colony"\nentry = "init.js"\n');
 
-      expect(guiBundleIsStale(f.root)).toBe(true);
+      const res = validateGuiManifest(f.root);
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain("init.js");
     } finally {
       f.cleanup();
     }
   });
 
-  test("is stale when the vite config is newer than the bundle", () => {
+  test("fails when ./gui-experimental export points to a .cjs bundle", () => {
     const f = fixture();
     try {
-      f.write("src/gui.tsx", OLD);
-      f.write("index.ts", OLD);
-      f.write("package.json", OLD);
-      f.write("dist/gui-experimental.cjs", OLD);
-      f.write("vite.config.ts", NEW);
+      f.write("package.json", JSON.stringify({ exports: { "./gui-experimental": "./dist/gui-experimental.cjs" } }));
+      f.write("dist/gui-experimental.cjs", "// legacy bundle\n");
 
-      expect(guiBundleIsStale(f.root)).toBe(true);
+      const res = validateGuiManifest(f.root);
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain("plugin.toml");
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  test("fails when plugin.toml entry attempts path traversal", () => {
+    const f = fixture();
+    try {
+      f.write("package.json", JSON.stringify({ exports: { "./gui-experimental": "./gui/plugin.toml" } }));
+      f.write("gui/plugin.toml", 'id = "opencode-colony"\nentry = "../index.ts"\n');
+      f.write("index.ts", "export {};\n");
+
+      const res = validateGuiManifest(f.root);
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain("../index.ts");
     } finally {
       f.cleanup();
     }

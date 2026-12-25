@@ -479,7 +479,7 @@ export function buildUninstallPlan(env?: UninstallEnvOptions): UninstallPlan {
     {
       id: "buildArtifacts",
       title: "4. Build Artifacts (node_modules & dist)",
-      description: "Delete installed dependencies and built GUI bundle inside tools/opencode-colony.",
+      description: "Delete installed dependencies and any legacy dist build artifacts inside tools/opencode-colony.",
       defaultChecked: true,
       items: buildItems,
     },
@@ -507,7 +507,7 @@ export function buildUninstallPlan(env?: UninstallEnvOptions): UninstallPlan {
     runtimeDataDir,
     categories,
     preserved: [
-      "Source files: tools/opencode-colony/{src,test,assets,docs,scripts,index.ts,package.json,tsconfig.json,vite.config.ts,bun.lock}",
+      "Source files: tools/opencode-colony/{src,gui,test,assets,docs,scripts,index.ts,package.json,tsconfig.json,bun.lock}",
       "Audit reports & docs: docs/issues/, README.md, .gitignore",
       "Existing backups in ~/.config/opencode/",
     ],

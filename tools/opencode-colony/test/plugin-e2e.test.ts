@@ -1704,4 +1704,104 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       } catch {}
     }
   });
+
+  test("unregistered sessions can run shell and edit unlocked files while locked edits are blocked", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-unreg-lock-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    mkdirSync(join(repoDir, "docs"), { recursive: true });
+    writeFileSync(join(repoDir, "README.md"), "hello\n", "utf8");
+    writeFileSync(join(repoDir, "docs", "notes.md"), "notes\n", "utf8");
+
+    const { ctx, tools, hooks, commands } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({ sessionID: "sess_coord", prompt: "Lock policy test", delivery: "queue" });
+      const addRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "w1", brief: "edit readme", owned_globs: ["README.md"] },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(addRes.ok).toBe(true);
+
+      const permHook = hooks["permission.evaluate"];
+      const unregSession = "sess_unrelated";
+
+      const shellAllow = { action: "shell", effect: "allow", sessionID: unregSession, resources: [] as string[] };
+      await permHook(shellAllow);
+      expect(shellAllow.effect).toBe("allow");
+
+      const shellAsk = { action: "shell", effect: "ask", sessionID: unregSession, resources: [] as string[] };
+      await permHook(shellAsk);
+      expect(shellAsk.effect).toBe("ask");
+
+      const unlockedEdit = {
+        action: "edit",
+        effect: "allow",
+        sessionID: unregSession,
+        resources: [join(repoDir, "docs", "notes.md")],
+      };
+      await permHook(unlockedEdit);
+      expect(unlockedEdit.effect).toBe("allow");
+
+      const lockedEdit = {
+        action: "edit",
+        effect: "allow",
+        sessionID: unregSession,
+        resources: [join(repoDir, "README.md")],
+        message: undefined as string | undefined,
+      };
+      await permHook(lockedEdit);
+      expect(lockedEdit.effect).toBe("deny");
+      expect(lockedEdit.message).toContain("[COLONY LOCK]");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("lockUnregisteredSessions: true denies shell from an unregistered session", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-unreg-strict-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    mkdirSync(repoDir, { recursive: true });
+    writeFileSync(join(repoDir, "README.md"), "hello\n", "utf8");
+
+    const { ctx, tools, hooks, commands } = createMockContext(repoDir, dbPath, {
+      lockUnregisteredSessions: true,
+    });
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({ sessionID: "sess_coord", prompt: "Strict lock test", delivery: "queue" });
+      const addRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "w1", brief: "edit readme", owned_globs: ["README.md"] },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(addRes.ok).toBe(true);
+
+      const permHook = hooks["permission.evaluate"];
+      const shellEvent = {
+        action: "shell",
+        effect: "allow",
+        sessionID: "sess_unrelated",
+        resources: [] as string[],
+        message: undefined as string | undefined,
+      };
+      await permHook(shellEvent);
+      expect(shellEvent.effect).toBe("deny");
+      expect(shellEvent.message).toContain("[COLONY]");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
 });

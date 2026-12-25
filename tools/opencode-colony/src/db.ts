@@ -297,7 +297,7 @@ export class ColonyBoardDB {
       const workspaceActive = this.getActiveColonies();
       if (workspaceActive.length > 0) {
         throw new Error(
-          `Workspace already has an active colony '${workspaceActive[0].id}' (${workspaceActive[0].title}). Complete it first.`,
+          `Workspace already has an active colony '${workspaceActive[0].id}' (${workspaceActive[0].title}). Complete it first with colony{action:"complete"} in its coordinator session or via the Colony Board Complete button.`,
         );
       }
 

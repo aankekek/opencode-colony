@@ -108,7 +108,7 @@ curl.exe -s -o NUL -w "%{http_code}" http://127.0.0.1:51546/api/colony
 ```
 
 ### 6. Preserved by Default (No Runtime Effect)
-- `tools/opencode-colony/{src,test,assets,docs,scripts,index.ts,package.json,tsconfig.json,vite.config.ts,bun.lock}`
+- `tools/opencode-colony/{src,gui,test,assets,docs,scripts,index.ts,package.json,tsconfig.json,bun.lock}`
 - `docs/issues/`, `README.md`, `.gitignore`
 - Existing backups in `~/.config/opencode/`
 

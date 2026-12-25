@@ -4,6 +4,4 @@ node_modules/
 *.db-shm
 *.debug.jsonl
 dist/
-!tools/opencode-colony/dist/
-!tools/opencode-colony/dist/gui-experimental.cjs
 .DS_Store

@@ -367,10 +367,13 @@
   function setLive(ok) {
     const live = $('live');
     const stale = !ok;
+    const colStatus = state.snap?.status;
+    const isFinished = ok && (colStatus === 'completed' || colStatus === 'interrupted');
     live.classList.toggle('stale', stale);
-    const label = stale ? 'Reconnecting' : 'Live';
+    live.classList.toggle('completed', isFinished);
+    const label = stale ? 'Reconnecting' : colStatus === 'completed' ? 'Completed' : colStatus === 'interrupted' ? 'Stopped' : 'Live';
     if ($('live-label').textContent !== label) $('live-label').textContent = label;
-    live.title = stale ? 'Lost contact with the colony sidecar; retrying' : 'Updates automatically';
+    live.title = stale ? 'Lost contact with the colony sidecar; retrying' : colStatus === 'completed' ? 'Colony completed' : colStatus === 'interrupted' ? 'Colony stopped' : 'Updates automatically';
   }
 
   async function poll() {
@@ -421,6 +424,7 @@
       }
     }
     state.snap = snap;
+    setLive(true);
     // Seqs this conversation's member does not see (channels only).
     state.unseen = Array.isArray(snap.unseen) ? new Set(snap.unseen) : null;
     const newSet = state.firstLoad ? new Set() : new Set(newSeqs);

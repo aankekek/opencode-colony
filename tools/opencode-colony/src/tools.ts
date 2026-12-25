@@ -3,6 +3,7 @@ import { KILL_LOCK_GRACE_MS, type ColonyBoardDB } from "./db.js";
 import { checkPendingWakePosts, parseMentionsFromText } from "./mentions.js";
 import { formatModelSpec, listAvailableModels } from "./models.js";
 import { hasFreshVerifierPass } from "./monitor.js";
+import { parseVerifierVerdict } from "./verdict.js";
 import type { ColonyChangedEvent } from "./rpc.js";
 import { normalizeHandle, validateMemberName } from "./security.js";
 import type {
@@ -906,8 +907,9 @@ export async function registerColonyTools(
           Boolean(input.mark_done) ||
           /^\s*\[done\]/i.test(text) ||
           /@\S+\s+\[done\]/i.test(text);
-        const isVerifierPass = caller.role === "verifier" && /\bPASS\b/i.test(text);
-        const isVerifierFail = caller.role === "verifier" && /\bFAIL\b/i.test(text);
+        const verifierVerdict = caller.role === "verifier" ? parseVerifierVerdict(text) : undefined;
+        const isVerifierPass = verifierVerdict === "PASS";
+        const isVerifierFail = verifierVerdict === "FAIL";
 
         let post: BoardPostRow;
         try {

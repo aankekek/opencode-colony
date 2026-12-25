@@ -22,11 +22,11 @@
         // Durable $60+ / ZDR assignments (shared Go pool friendly).
         // Coordinator inherits the session model; set it explicitly if you want to change it.
         "roleModels": {
-          "coordinator": "opencode-go/deepseek-v4.1-flash#max",
-          "worker":   "opencode-go/deepseek-v4.1-flash#high",
-          "verifier": "opencode-go/glm-5.3-flash#high",
-          "monitor":  "opencode-go/mimo-v2.6-flash",
-          "narrator": "opencode-go/mimo-v2.6-flash"
+          "coordinator": "opencode-go/deepseek-v4.1-flash#high",
+          "worker":      "opencode-go/muse-ember-1.1#max",
+          "verifier":    "opencode-go/deepseek-v4.1-flash#max",
+          "monitor":     "opencode-go/iceman-contributor-free",
+          "narrator":    "opencode-go/beam-contributor#high"
         }
 
         // Optional manual model defaults per role (never auto-picked):

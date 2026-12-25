@@ -352,6 +352,70 @@ describe("board-server", () => {
     }
   });
 
+  test("preload supports Psychoscript opencode:message and opencode.postMessage with legacy fallback", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-preload-oc-"));
+    const { sqlite, deps } = await createTestDeps(dir);
+    const handle = await startBoardServer(deps, 0);
+    try {
+      const source = await (await fetch(`http://127.0.0.1:${handle.port}/preload.js`)).text();
+      const applied: string[] = [];
+      const listeners = new Map<string, (event: unknown) => void>();
+      const opencodePosts: unknown[] = [];
+      const parentPosts: Array<{ payload: unknown; targetOrigin: string }> = [];
+      const parent = {
+        postMessage: (payload: unknown, targetOrigin: string) => {
+          parentPosts.push({ payload, targetOrigin });
+        },
+      };
+      const windowWithOpencode: Record<string, unknown> = {
+        parent,
+        opener: null,
+        opencode: {
+          postMessage: (payload: unknown) => opencodePosts.push(payload),
+        },
+        location: { search: "", origin: "http://127.0.0.1" },
+        addEventListener: (type: string, fn: (event: unknown) => void) => {
+          listeners.set(type, fn);
+        },
+      };
+      const document = {
+        documentElement: {
+          dataset: {} as Record<string, string>,
+          style: {
+            colorScheme: "",
+            setProperty: (key: string, value: string) => applied.push(`${key}=${value}`),
+          },
+        },
+      };
+      runInNewContext(source, { window: windowWithOpencode, document, URLSearchParams, Headers });
+      applied.length = 0;
+
+      listeners.get("opencode:message")?.({
+        detail: { type: "colony:theme", mode: "light", tokens: { "--background": "#ffffff" } },
+      });
+      expect(document.documentElement.dataset.theme).toBe("light");
+      expect(document.documentElement.style.colorScheme).toBe("light");
+      expect(applied).toEqual(["--background=#ffffff"]);
+
+      const sidecar = windowWithOpencode.sidecar as { ui: { toggleConversation: (id: string, name?: string) => void } };
+      sidecar.ui.toggleConversation("ses_1", "worker-1");
+      expect(opencodePosts).toEqual([{ type: "colony:open_session", sessionID: "ses_1", name: "worker-1" }]);
+      expect(parentPosts).toEqual([]);
+
+      // Fallback to window.parent.postMessage when window.opencode is absent
+      delete windowWithOpencode.opencode;
+      sidecar.ui.toggleConversation("ses_1", "worker-1");
+      expect(opencodePosts).toEqual([{ type: "colony:open_session", sessionID: "ses_1", name: "worker-1" }]);
+      expect(parentPosts).toEqual([
+        { payload: { type: "colony:open_session", sessionID: "ses_1", name: "worker-1" }, targetOrigin: "*" },
+      ]);
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("sets Referrer-Policy: no-referrer on JSON and auth failures, and validates role-model writes", async () => {
     const dir = mkdtempSync(join(tmpdir(), "colony-board-refpol-"));
     const { sqlite, deps } = await createTestDeps(dir);

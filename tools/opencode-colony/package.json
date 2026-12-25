@@ -7,26 +7,21 @@
     ".": "./index.ts",
     "./server": "./index.ts",
     "./rpc": "./src/rpc.ts",
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p gui/tsconfig.json",
     "test": "bun test",
-    "build:gui": "vite build",
-    "dev:gui": "vite build --watch",
+    "build:gui": "tsc --noEmit -p gui/tsconfig.json",
     "install:plugin": "bun run scripts/install.ts",
     "uninstall": "bun run scripts/uninstall.ts",
     "uninstall:dry-run": "bun run scripts/uninstall.ts --dry-run"
   },
   "dependencies": {
-    "@opencode/plugin": "2.3.2"
+    "@opencode/plugin": "2.6.7"
   },
   "devDependencies": {
-    "@opencode/theme": "2.3.2",
     "@types/node": "^22.0.0",
-    "solid-js": "1.9.17",
-    "typescript": "^5.8.0",
-    "vite": "7.3.7",
-    "vite-plugin-solid": "2.11.10"
+    "typescript": "^5.8.0"
   }
 }

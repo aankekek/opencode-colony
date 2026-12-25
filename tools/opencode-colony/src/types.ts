@@ -29,7 +29,13 @@ export interface ModelSelection {
 export interface PluginOptions {
   stallTimeoutMs?: number;
   monitorIntervalMs?: number;
+  /** Allow coordinator to edit files directly while a colony is active. */
   allowCoordinatorEdits?: boolean;
+  /**
+   * When true, fail closed and deny edit/shell/external_directory from non-member sessions while a colony is active.
+   * Defaults to false (only edits colliding with active worker file_locks are blocked for non-member sessions).
+   */
+  lockUnregisteredSessions?: boolean;
   /**
    * Let a resolved shell policy of "allow" override the host's own permission
    * (default: false). Without this, the plugin only ever tightens the host's
