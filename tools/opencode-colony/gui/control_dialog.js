@@ -37,6 +37,7 @@ const { buildSortedModelOptions } = require("./recommended_models.js");
 /**
  * @typedef {object} ModelPickerApi
  * @property {(props: {
+ *   view?: View;
  *   key: string;
  *   value: string;
  *   options: ModelOption[];
@@ -44,6 +45,22 @@ const { buildSortedModelOptions } = require("./recommended_models.js");
  *   label?: string;
  *   onSelect: (spec: string) => void;
  * }) => UiNode} renderTrigger
+ * @property {(props: {
+ *   view?: View;
+ *   key: string;
+ *   value?: string;
+ *   disabled?: boolean;
+ *   label?: string;
+ *   fullWidth?: boolean;
+ * }) => UiNode} renderTriggerButton
+ * @property {(props: {
+ *   view?: View;
+ *   key: string;
+ *   value?: string;
+ *   options?: ModelOption[];
+ *   onSelect: (spec: string) => void;
+ * }) => UiNode} renderDropdownPanel
+ * @property {(key: string) => boolean} isOpen
  * @property {() => void} close
  */
 
@@ -706,6 +723,9 @@ function registerControlDialog(deps) {
           );
         }
 
+        const pickerKey = `control-role-select-${item.role}`;
+        const pickerOpen = !saving && modelPicker.isOpen(pickerKey);
+
         /** @type {UiNode[]} */
         const cardChildren = [
           ui.row({ gap: 12, align: "center", justify: "between", wrap: true }, [
@@ -721,18 +741,13 @@ function registerControlDialog(deps) {
               ]),
               ui.text(item.subtitle, { size: 12, color: "text-weak" }),
             ]),
-            modelPicker.renderTrigger({
-              key: `control-role-select-${item.role}`,
+            modelPicker.renderTriggerButton({
+              view,
+              key: pickerKey,
               value: draftSpec,
-              options,
               disabled: saving,
               label: `${item.title} model`,
-              onSelect: (spec) => {
-                if (!spec) return;
-                draftModels[item.role] = spec;
-                errorMsg = null;
-                changed.Fire();
-              },
+              fullWidth: false,
             }),
           ]),
         ];
@@ -743,6 +758,23 @@ function registerControlDialog(deps) {
               `Applying will interrupt & rerun ${rc.working} working ${item.role}${rc.working === 1 ? "" : "s"}`,
               { size: 11, color: "status-warning" },
             ),
+          );
+        }
+
+        if (pickerOpen) {
+          cardChildren.push(
+            modelPicker.renderDropdownPanel({
+              view,
+              key: pickerKey,
+              value: draftSpec,
+              options,
+              onSelect: (spec) => {
+                if (!spec) return;
+                draftModels[item.role] = spec;
+                errorMsg = null;
+                changed.Fire();
+              },
+            }),
           );
         }
 

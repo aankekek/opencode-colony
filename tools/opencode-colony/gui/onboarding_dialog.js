@@ -25,6 +25,7 @@ const {
 /**
  * @typedef {object} OnboardingModelPicker
  * @property {(args: {
+ *   view?: View,
  *   key: string,
  *   value?: string,
  *   options?: ModelOption[],
@@ -381,6 +382,7 @@ function registerOnboardingDialog(opts) {
               }),
             ]),
             modelPicker.renderTrigger({
+              view,
               key: `colony-onboard-picker-${role}`,
               value: pickedSpec,
               options,

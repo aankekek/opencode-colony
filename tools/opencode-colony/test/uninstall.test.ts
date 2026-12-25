@@ -198,7 +198,7 @@ describe("Colony Uninstall Checklist & Complete Removal", () => {
   });
 
   test("CLI scripts/uninstall.ts --dry-run exits 0 and deletes nothing", () => {
-    const out = execFileSync("bun", ["run", "scripts/uninstall.ts", "--dry-run"], {
+    const out = execFileSync(process.execPath, ["run", "scripts/uninstall.ts", "--dry-run"], {
       cwd: join(dirname(fileURLToPath(import.meta.url)), ".."),
       encoding: "utf8",
     });

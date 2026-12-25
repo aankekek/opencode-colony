@@ -503,6 +503,7 @@ export class ColonyBoardDB {
 
   setColonyStatus(colonyId: string, status: ColonyStatus) {
     this.db.prepare(`UPDATE colonies SET status = ?, updated_at = ? WHERE id = ?`).run(status, Date.now(), colonyId);
+    this.syncMembersJson(colonyId);
   }
 
   updateMonitorNudge(colonyId: string, seq: number, count: number) {

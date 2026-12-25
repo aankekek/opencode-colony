@@ -1312,4 +1312,39 @@ describe("Colony unit plan", () => {
       } catch {}
     }
   });
+
+  test("setColonyStatus immediately syncs status to members.json on disk", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-status-sync-"));
+    try {
+      const sqlite = await openSqliteDatabase(join(dir, "board.db"));
+      const db = new ColonyBoardDB(sqlite, dir);
+      const { colony, coordinator } = db.createColonyWithCoordinator({
+        title: "Status Sync",
+        objective: "Verify members.json status stays in sync",
+        coordinatorSessionId: "sess_status_sync",
+        workspaceDir: dir,
+      });
+
+      const membersJsonPath = join(dir, "colonies", colony.id, "members.json");
+      const readStatus = () => JSON.parse(readFileSync(membersJsonPath, "utf8")).status;
+
+      db.setColonyStatus(colony.id, "completing");
+      expect(readStatus()).toBe("completing");
+
+      db.setMemberState(coordinator.id, "killed");
+      expect(readStatus()).toBe("completing");
+
+      db.setColonyStatus(colony.id, "completed");
+      expect(readStatus()).toBe("completed");
+
+      db.setColonyStatus(colony.id, "interrupted");
+      expect(readStatus()).toBe("interrupted");
+
+      db.close();
+    } finally {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
 });

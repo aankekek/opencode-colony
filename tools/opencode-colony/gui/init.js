@@ -46,7 +46,6 @@ module.exports = plugin.defineWindow((ctx) => {
   const Store = ctx.GetService("Store");
   const Toast = ctx.GetService("Toast");
   const Dialog = ctx.GetService("Dialog");
-  const Popover = ctx.GetService("Popover");
   const Tabs = ctx.GetService("Tabs");
   const Layout = ctx.GetService("Layout");
   const Theme = ctx.GetService("Theme");
@@ -349,11 +348,16 @@ module.exports = plugin.defineWindow((ctx) => {
       scheduleNextPoll();
       return;
     }
+    if (!currentDirectory() && !currentSessionId()) {
+      scheduleNextPoll();
+      return;
+    }
     if (refreshInFlight) {
       refreshQueued = true;
       return;
     }
     refreshInFlight = true;
+    let lastRefreshFailed = false;
     const mySeq = ++refreshSeq;
     try {
       const rawList = await callRpc("listColonies", {});
@@ -445,6 +449,7 @@ module.exports = plugin.defineWindow((ctx) => {
         maybeNotify(snap);
       }
     } catch (err) {
+      lastRefreshFailed = true;
       if (mySeq !== refreshSeq) return;
       consecutiveRpcFailures += 1;
       const isUnavailable = Boolean(
@@ -464,10 +469,11 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     } finally {
       refreshInFlight = false;
-      if (refreshQueued && !disposed) {
+      if (refreshQueued && !disposed && !lastRefreshFailed) {
         refreshQueued = false;
         void refresh(false);
       } else {
+        refreshQueued = false;
         scheduleNextPoll();
       }
     }
@@ -521,6 +527,13 @@ module.exports = plugin.defineWindow((ctx) => {
       Layout.HidePanel(COLONY_PANEL_ID, { sessionId: sid });
       refreshSurfaces();
       return;
+    }
+    if (Browser && typeof Browser.Prepare === "function") {
+      try {
+        Browser.Prepare(15);
+      } catch {
+        // Ignore prepare errors
+      }
     }
     Layout.OpenPanel(COLONY_PANEL_ID, { sessionId: sid });
     refreshSurfaces();
@@ -590,7 +603,7 @@ module.exports = plugin.defineWindow((ctx) => {
     return undefined;
   }
 
-  const modelPicker = registerModelPicker({ ctx, Popover, changed });
+  const modelPicker = registerModelPicker({ ctx, changed });
 
   const onboardingDialog = registerOnboardingDialog({
     ctx,
@@ -678,6 +691,7 @@ module.exports = plugin.defineWindow((ctx) => {
     Browser,
     Theme,
     Tabs,
+    Layout,
     System,
     Dialog,
     Toast,
@@ -775,18 +789,19 @@ module.exports = plugin.defineWindow((ctx) => {
       const c = computeCounts(snapshot);
       const warn = c.paused ? " · Paused" : c.stalled ? " · Stalled" : "";
       const buzzing = isColonyBuzzing(snapshot, c);
+      const label = buzzing
+        ? `Colony: Buzzing (${c.active} active · ${c.posts} posts)${warn}`
+        : snapshot
+          ? `Colony: Dozing (${c.posts} posts)${warn}`
+          : "Colony: Dozing";
       return {
         icon: "colony",
-        label: buzzing
-          ? `Colony: Buzzing (${c.active} active · ${c.posts} posts)${warn}`
-          : snapshot
-            ? `Colony: Dozing (${c.posts} posts)${warn}`
-            : "Colony: Dozing",
+        label,
         title: c.paused
-          ? "Colony paused on quota — click to open Colony Board"
+          ? `${label} — paused on quota; click to open Colony Board`
           : c.stalled
-            ? "Colony stalled — click to open Colony Board"
-            : "Open Colony Board",
+            ? `${label} — stalled; click to open Colony Board`
+            : `${label} — click to open Colony Board`,
         pressed,
       };
     },
@@ -952,6 +967,17 @@ module.exports = plugin.defineWindow((ctx) => {
     Tabs.Changed.Connect(() => {
       refreshSurfaces();
     });
+  }
+
+  try {
+    const App = ctx.GetService("App");
+    if (App && App.RouteChanged) {
+      App.RouteChanged.Connect(() => {
+        refreshSurfaces();
+      });
+    }
+  } catch {
+    // App service optional in older/mocked contexts
   }
 
   ctx.Disposing.Connect(() => {

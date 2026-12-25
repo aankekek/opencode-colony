@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSqliteDatabase, ColonyBoardDB } from "../src/db.js";
@@ -1235,5 +1235,38 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       expect(res.ok).toBe(true);
       expect(res.switchedMembers).toEqual([]);
     });
+  });
+
+  test("completeColony syncs members.json status to completed on disk", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-rpc-members-sync-"));
+    const prevUserProfile = process.env.USERPROFILE;
+    const prevHome = process.env.HOME;
+    process.env.USERPROFILE = tempDir;
+    process.env.HOME = tempDir;
+    try {
+      const harness = await createBridgeHarness(tempDir, { dbPath: join(tempDir, "board.db") });
+      const colonyTool = harness.registeredTools.get("colony")!;
+      await colonyTool.execute({ action: "title", title: "Sync on complete" }, { sessionID: "coord-sess-1" });
+      const info = (await harness.registeredHandlers.getBoardInfo()) as { colonyId: string };
+
+      const completed = (await harness.registeredHandlers.completeColony({
+        colonyId: info.colonyId,
+        callerSessionId: "coord-sess-1",
+        summary: "done",
+      })) as { ok: boolean };
+      expect(completed.ok).toBe(true);
+
+      const membersJsonPath = join(tempDir, "colonies", info.colonyId, "members.json");
+      const mirrored = JSON.parse(readFileSync(membersJsonPath, "utf8")) as { status: string };
+      expect(mirrored.status).toBe("completed");
+
+      await (harness.hooks as { dispose?: () => Promise<void> } | undefined)?.dispose?.();
+    } finally {
+      process.env.USERPROFILE = prevUserProfile;
+      process.env.HOME = prevHome;
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+      } catch {}
+    }
   });
 });

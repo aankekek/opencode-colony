@@ -436,7 +436,12 @@
 
   function membersView(sc){
     state.style = 'bees';
-    const fmtMod = m => String(m||'').replace(/-(?:dropdown|high|medium)$/i,'');
+    const fmtMod = (m, v) => {
+      const base = String(m||'').replace(/-dropdown$/i,'');
+      const variant = String(v||'').trim();
+      if(!base) return '';
+      return variant && !base.endsWith(`#${variant}`) ? `${base}#${variant}` : base;
+    };
     const allEntries = Object.entries(sc.members).filter(([,x])=>!x.system);
     const lead = sc.members.coordinator || {rawName:'coordinator', role:'coordinator', title:'Coordinator', status:'parked', now:'', posts:0};
     const workers = allEntries.filter(([n])=>n!=='coordinator');
@@ -464,7 +469,7 @@
       const isCoord = n==='coordinator';
       const st = (sc.finished || x.killed) ? 'parked' : x.status;
       const metaParts = [];
-      const mod = fmtMod(x.model);
+      const mod = fmtMod(x.model, x.variant);
       if(mod) metaParts.push(mod);
       if(x.last && x.last.seq) metaParts.push('#'+x.last.seq);
       else if(x.posts) metaParts.push(x.posts + (x.posts===1?' post':' posts'));
@@ -498,7 +503,7 @@
       }
 
       const wsMode = x.workspace_mode && x.workspace_mode!=='inherit' ? x.workspace_mode : '';
-      const hay = `${n} ${n} ${x.title||''} ${x.model||''} ${wsMode} ${x.workspace||''} ${bodyLine||''} ${st}`;
+      const hay = `${n} ${n} ${x.title||''} ${x.model||''} ${x.variant||''} ${wsMode} ${x.workspace||''} ${bodyLine||''} ${st}`;
       // A working member's live step, set apart from the last-post fallback.
       // toModel sets `live` only for members still at work (and the
       // coordinator, which an unattributed ask marks needs_you).
@@ -938,7 +943,7 @@
         : null;
       const ask = !m.killed ? (askByFrom.get(n) || null) : null;
       const issue = !m.killed ? (issueByFrom.get(n) || null) : null;
-      members[n] = { rawName:m.name, role:m.role, title: n==='coordinator' ? 'Coordinator' : ((typeof planTasks[m.name]==='string' && planTasks[m.name].trim()) ? String(planTasks[m.name]).trim().slice(0,120) : (briefOf(m.name) || '')), model:m.model||'', status, waiting_on, waiting_seq, waiting_for:'', now, live, ask, issue, steps:m.steps||0, posts:m.posts||0, killed:!!m.killed, last: lp?{seq:lp.s,time:lp.t,text:cleanPath(lp.x)}:null,
+      members[n] = { rawName:m.name, role:m.role, title: n==='coordinator' ? 'Coordinator' : ((typeof planTasks[m.name]==='string' && planTasks[m.name].trim()) ? String(planTasks[m.name]).trim().slice(0,120) : (briefOf(m.name) || '')), model:m.model||'', variant:m.variant||'', status, waiting_on, waiting_seq, waiting_for:'', now, live, ask, issue, steps:m.steps||0, posts:m.posts||0, killed:!!m.killed, last: lp?{seq:lp.s,time:lp.t,text:cleanPath(lp.x)}:null,
         owner: m.owner && m.owner.label ? {label:String(m.owner.label), kind:String(m.owner.kind||'')} : null, local: m.local!==false,
         workspace: typeof m.workspace==='string' ? m.workspace.trim() : '', workspace_mode: typeof m.workspace_mode==='string' ? m.workspace_mode.trim() : '',
         last_seen: Number.isFinite(m.last_seen) ? m.last_seen : null, channels: Array.isArray(m.channels) ? m.channels.map(String) : [] }; });

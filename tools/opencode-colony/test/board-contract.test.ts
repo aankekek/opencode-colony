@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { startBoardServer, TOKEN_COOKIE } from "../src/board-server.js";
 import { RAW_TAIL_BYTES, VIEW_MAX_BYTES } from "../src/board-snapshot.js";
 import { openSqliteDatabase, ColonyBoardDB } from "../src/db.js";
@@ -252,6 +254,152 @@ describe("board snapshot contract", () => {
           assignee: t.assignee_name,
         })),
       );
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("returns member model/variant and renders model#variant in hive.js Members view", async () => {
+    const board = await makeBoard();
+    try {
+      board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "w-var",
+        sessionId: "sess-contract-w-var",
+        role: "worker",
+        addedBy: "coordinator",
+        model: { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "high" },
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "variant work",
+        channels: ["main"],
+      });
+      board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "w-drop",
+        sessionId: "sess-contract-w-drop",
+        role: "worker",
+        addedBy: "coordinator",
+        model: { providerID: "anthropic", id: "claude-sonnet-4-5-dropdown", variant: "max" },
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "dropdown work",
+        channels: ["main"],
+      });
+      board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "w-suffix",
+        sessionId: "sess-contract-w-suffix",
+        role: "worker",
+        addedBy: "coordinator",
+        model: { providerID: "openai", id: "gpt-5-high" },
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "suffix work",
+        channels: ["main"],
+      });
+
+      const snap = await board.get();
+      const byName = new Map<string, any>(snap.members.map((m: any) => [m.name, m]));
+      expect(byName.get("w-var")?.model).toBe("opencode-go/deepseek-v4.1-flash");
+      expect(byName.get("w-var")?.variant).toBe("high");
+      expect(byName.get("w-drop")?.model).toBe("anthropic/claude-sonnet-4-5-dropdown");
+      expect(byName.get("w-drop")?.variant).toBe("max");
+      expect(byName.get("w-suffix")?.model).toBe("openai/gpt-5-high");
+      expect(byName.get("w-suffix")?.variant).toBeNull();
+
+      // Load hive.js in a minimal DOM sandbox and render the Members tab ('cards').
+      const makeEl = () => {
+        const el: any = {
+          innerHTML: "",
+          className: "",
+          isConnected: true,
+          parentNode: null,
+          dataset: {},
+          style: {},
+          appendChild(child: any) {
+            child.parentNode = el;
+            return child;
+          },
+          closest() {
+            return null;
+          },
+          querySelector() {
+            return null;
+          },
+          querySelectorAll() {
+            return [];
+          },
+          addEventListener() {},
+          setAttribute() {},
+          getAttribute() {
+            return null;
+          },
+          classList: {
+            add() {},
+            remove() {},
+            toggle() {},
+            contains() {
+              return false;
+            },
+          },
+        };
+        return el;
+      };
+
+      const windowMock: any = {
+        addEventListener() {},
+        removeEventListener() {},
+        devicePixelRatio: 1,
+        matchMedia: () => ({ matches: false, addEventListener() {} }),
+      };
+      const documentMock: any = {
+        createElement: () => makeEl(),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        documentElement: makeEl(),
+        body: makeEl(),
+      };
+      const ctx = vm.createContext({
+        window: windowMock,
+        document: documentMock,
+        location: { search: "", href: "http://127.0.0.1/" },
+        ResizeObserver: class {
+          observe() {}
+          disconnect() {}
+        },
+        navigator: { userAgent: "bun" },
+        requestAnimationFrame: () => 0,
+        cancelAnimationFrame: () => {},
+        setTimeout: () => 0,
+        clearTimeout: () => {},
+        URL,
+        URLSearchParams,
+        console,
+      });
+      const testDir = dirname(fileURLToPath(import.meta.url));
+      const hiveSource = readFileSync(join(testDir, "..", "assets", "colony_board", "hive.js"), "utf8");
+      vm.runInContext(hiveSource, ctx, { filename: "hive.js" });
+
+      const container = makeEl();
+      let capturedRoot: any = null;
+      container.appendChild = (child: any) => {
+        child.parentNode = container;
+        capturedRoot = child;
+        return child;
+      };
+      windowMock.ColonyHive.update(snap, container, { view: "cards" });
+
+      const html = String(capturedRoot?.innerHTML ?? "");
+      // Preserves #variant and strips only -dropdown, not -high.
+      expect(html).toContain("opencode-go/deepseek-v4.1-flash#high");
+      expect(html).toContain("anthropic/claude-sonnet-4-5#max");
+      expect(html).toContain("openai/gpt-5-high");
+      // Search haystack includes variant.
+      expect(html).toMatch(/data-mhay="[^"]*w-var[^"]*high[^"]*"/);
+      expect(html).toMatch(/data-mhay="[^"]*w-drop[^"]*max[^"]*"/);
     } finally {
       await board.close();
     }

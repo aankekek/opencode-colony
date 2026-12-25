@@ -220,7 +220,7 @@ function main() {
 
   if (!existsSync(join(pluginRoot, "node_modules"))) {
     console.log("[install:plugin] Installing dependencies (bun install)...");
-    execFileSync("bun", ["install"], { cwd: pluginRoot, stdio: "inherit" });
+    execFileSync(process.execPath, ["install"], { cwd: pluginRoot, stdio: "inherit" });
   }
 
   const manifest = validateGuiManifest(pluginRoot);
@@ -231,7 +231,7 @@ function main() {
 
   if (forceRebuild) {
     console.log("[install:plugin] Verifying plugin and Psychoscript GUI types (bun run typecheck)...");
-    execFileSync("bun", ["run", "typecheck"], { cwd: pluginRoot, stdio: "inherit" });
+    execFileSync(process.execPath, ["run", "typecheck"], { cwd: pluginRoot, stdio: "inherit" });
   }
 
   const reg = registerColonyInGlobalConfig(globalConfigPath, pluginRoot);

@@ -119,6 +119,7 @@ function colonyBadgeVariant(status) {
  * @property {BrowserService} Browser
  * @property {ThemeService} Theme
  * @property {TabsService} Tabs
+ * @property {LayoutService} [Layout]
  * @property {SystemService} System
  * @property {DialogService} Dialog
  * @property {ToastService} Toast
@@ -144,6 +145,7 @@ function registerColonyPanel(deps) {
     Browser,
     Theme,
     Tabs,
+    Layout,
     System,
     Dialog,
     Toast,
@@ -156,6 +158,8 @@ function registerColonyPanel(deps) {
     onOpenSettings,
   } = deps;
 
+  /** @type {Contribution | null} */
+  let panelContrib = null;
   /** @type {string | null} */
   let embedId = null;
   let creating = false;
@@ -165,6 +169,65 @@ function registerColonyPanel(deps) {
   /** @type {string | null} */
   let embedError = null;
   let disposed = false;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let coldStartTimer = null;
+  let coldStartRetried = false;
+
+  function notifyPanelChanged() {
+    changed.Fire();
+    if (panelContrib && typeof panelContrib.Refresh === "function") {
+      panelContrib.Refresh();
+    }
+  }
+
+  function clearColdStartTimer() {
+    if (coldStartTimer) {
+      clearTimeout(coldStartTimer);
+      coldStartTimer = null;
+    }
+  }
+
+  /**
+   * @param {string | undefined | null} u
+   * @returns {boolean}
+   */
+  function isLoopbackBoardUrl(u) {
+    return typeof u === "string" && /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(u);
+  }
+
+  /**
+   * Single-shot cold-start watchdog to recover from an initial blank embed load.
+   *
+   * @param {string} id
+   */
+  function scheduleColdStartWatchdog(id) {
+    clearColdStartTimer();
+    if (disposed || coldStartRetried) return;
+    coldStartTimer = setTimeout(() => {
+      coldStartTimer = null;
+      if (disposed || embedId !== id || preferNative || !Embeds) return;
+      try {
+        const est = Embeds.State(id);
+        if (!est || est.status === "error" || est.status === "unavailable" || est.status === "closed") {
+          return;
+        }
+        if (est.status === "ready" && !est.loading && isLoopbackBoardUrl(est.url)) {
+          return;
+        }
+        coldStartRetried = true;
+        if (lastNavUrl) {
+          try {
+            Embeds.Navigate(id, lastNavUrl);
+          } catch {
+            // Ignore navigation error during watchdog retry
+          }
+        }
+        notifyPanelChanged();
+      } catch {
+        // Ignore state check errors
+      }
+    }, 1800);
+  }
 
   /**
    * Push current semantic theme tokens into the active embed.
@@ -214,6 +277,8 @@ function registerColonyPanel(deps) {
    * Close and reset the active embed, incrementing the reload nonce.
    */
   function resetEmbed() {
+    clearColdStartTimer();
+    coldStartRetried = false;
     if (embedId && Embeds) {
       try {
         Embeds.Close(embedId);
@@ -226,7 +291,7 @@ function registerColonyPanel(deps) {
     lastNavUrl = "";
     embedError = null;
     reloadNonce += 1;
-    changed.Fire();
+    notifyPanelChanged();
   }
 
   /**
@@ -252,35 +317,65 @@ function registerColonyPanel(deps) {
       }
     }
     if (!embedId && !creating) {
+      if (Browser && typeof Browser.Prepare === "function") {
+        try {
+          Browser.Prepare(15);
+        } catch {
+          // Ignore prepare errors
+        }
+      }
+      const sideW = Layout && typeof Layout.SideWidth === "function" ? Number(Layout.SideWidth()) : 480;
+      const width = Number.isFinite(sideW) && sideW >= 320 ? Math.round(sideW) : 480;
       creating = true;
       embedError = null;
       lastNavUrl = targetUrl;
       Embeds.CreateAsync({
         url: targetUrl,
         title: "Colony Board",
+        width,
+        height: 640,
         backgroundColor: "bg-base",
       }).then(
         (id) => {
           creating = false;
-          if (disposed || !id) {
-            if (id && Embeds) {
+          const resolvedId =
+            typeof id === "string"
+              ? id
+              : id && typeof id === "object" && typeof /** @type {{ id?: unknown }} */ (id).id === "string"
+                ? /** @type {{ id: string }} */ (id).id
+                : "";
+          if (disposed || !resolvedId) {
+            if (resolvedId && Embeds) {
               try {
-                Embeds.Close(id);
+                Embeds.Close(resolvedId);
               } catch {
                 // Ignore
               }
             }
             return;
           }
-          embedId = id;
+          embedId = resolvedId;
           lastNavUrl = targetUrl;
           embedError = null;
-          changed.Fire();
+          coldStartRetried = false;
+          try {
+            const st = Embeds.State(resolvedId);
+            if (st && st.status === "ready" && !st.loading && isLoopbackBoardUrl(st.url)) {
+              syncThemeToEmbed();
+            } else if (st && (st.status === "error" || st.status === "unavailable")) {
+              embedError = st.error || "Embedded web engine is unavailable";
+            } else {
+              scheduleColdStartWatchdog(resolvedId);
+            }
+          } catch {
+            scheduleColdStartWatchdog(resolvedId);
+          }
+          notifyPanelChanged();
         },
         (err) => {
           creating = false;
           embedError = err instanceof Error ? err.message : String(err || "Failed to create embed");
-          changed.Fire();
+          notifyPanelChanged();
         },
       );
       return;
@@ -306,13 +401,17 @@ function registerColonyPanel(deps) {
       if (id !== embedId) return;
       const st = Embeds.State(id);
       if (st && st.status === "ready" && !st.loading) {
-        embedError = null;
-        syncThemeToEmbed();
+        if (isLoopbackBoardUrl(st.url)) {
+          clearColdStartTimer();
+          embedError = null;
+          syncThemeToEmbed();
+        }
       }
       if (st && (st.status === "error" || st.status === "unavailable")) {
+        clearColdStartTimer();
         embedError = st.error || "Embedded web engine is unavailable";
       }
-      changed.Fire();
+      notifyPanelChanged();
     });
   }
 
@@ -337,6 +436,8 @@ function registerColonyPanel(deps) {
 
   ctx.Disposing.Connect(() => {
     disposed = true;
+    clearColdStartTimer();
+    coldStartRetried = false;
     if (embedId && Embeds) {
       try {
         Embeds.Close(embedId);
@@ -659,7 +760,7 @@ function registerColonyPanel(deps) {
     );
   }
 
-  const panelContrib = ctx.AddPanel({
+  panelContrib = ctx.AddPanel({
     id: "colony",
     title: "Colony",
     icon: "colony",
@@ -739,14 +840,9 @@ function registerColonyPanel(deps) {
           onPress: () => {
             onRefresh();
             reloadNonce += 1;
-            if (embedId && Embeds && !preferNative) {
-              try {
-                Embeds.Reload(embedId);
-              } catch {
-                // Ignore reload error
-              }
-            }
-            changed.Fire();
+            clearColdStartTimer();
+            coldStartRetried = false;
+            notifyPanelChanged();
           },
         }),
       ];
@@ -756,11 +852,14 @@ function registerColonyPanel(deps) {
           ui.button({
             key: "colony-view-toggle",
             text: preferNative ? "Web" : "Native",
+            help: preferNative
+              ? "Switch to embedded Colony Board web view"
+              : "Switch to compact native Rune view",
             size: "small",
             variant: "ghost",
             onPress: () => {
               preferNative = !preferNative;
-              changed.Fire();
+              notifyPanelChanged();
             },
           }),
         );

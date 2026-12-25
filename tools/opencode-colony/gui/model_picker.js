@@ -9,23 +9,36 @@ const ui = require("@opencode/ui");
 
 /**
  * @typedef {{
- *   value: string,
- *   options: ModelOption[],
- *   onSelect: (spec: string) => void,
- *   title: string,
- * }} ActivePicker
- */
-
-/**
- * @typedef {{
  *   ctx: WindowContext,
- *   Popover: PopoverService,
+ *   Popover?: PopoverService,
  *   changed: { Fire(): void },
  * }} ModelPickerDeps
  */
 
 /**
  * @typedef {{
+ *   view?: View,
+ *   key: string,
+ *   value?: string,
+ *   disabled?: boolean,
+ *   label?: string,
+ *   fullWidth?: boolean,
+ * }} RenderTriggerButtonArgs
+ */
+
+/**
+ * @typedef {{
+ *   view?: View,
+ *   key: string,
+ *   value?: string,
+ *   options?: ModelOption[],
+ *   onSelect: (spec: string) => void,
+ * }} RenderDropdownPanelArgs
+ */
+
+/**
+ * @typedef {{
+ *   view?: View,
  *   key: string,
  *   value?: string,
  *   options?: ModelOption[],
@@ -35,43 +48,120 @@ const ui = require("@opencode/ui");
  * }} RenderTriggerArgs
  */
 
-const POPOVER_ID = "model-picker";
-
 /**
- * Registers the searchable model picker popover and returns helpers to render
- * trigger buttons, open/toggle the picker, or close it.
+ * Registers an inline searchable model picker rendered directly inside dialogs
+ * (avoiding floating window-level popovers that can be occluded by modal layers).
  *
  * @param {ModelPickerDeps} deps
  */
 function registerModelPicker(deps) {
-  const { ctx, Popover, changed } = deps;
+  const { ctx, changed } = deps;
   const searchEditor = ctx.CreateEditor("");
   searchEditor.Changed.Connect(() => changed.Fire());
 
-  /** @type {ActivePicker | null} */
-  let active = null;
+  /** @type {string | null} */
+  let openKey = null;
 
-  ctx.AddPopover({
-    id: POPOVER_ID,
-    title: "Select Model",
-    width: 440,
-    render(view) {
-      if (!active) {
-        return null;
-      }
-      const current = active;
-      const query = searchEditor.Text().trim().toLowerCase();
-      const filtered = query
-        ? current.options.filter(
-            (opt) =>
-              opt.label.toLowerCase().includes(query) ||
-              opt.spec.toLowerCase().includes(query)
-          )
-        : current.options;
+  /**
+   * @returns {string}
+   */
+  function getSearchText() {
+    return typeof searchEditor.Text === "function" ? searchEditor.Text() : "";
+  }
 
-      return ui.col({ w: "full", gap: 8, pad: 8 }, [
+  /**
+   * @returns {void}
+   */
+  function clearSearchText() {
+    if (typeof searchEditor.SetText === "function") {
+      searchEditor.SetText("");
+    }
+  }
+
+  /**
+   * @param {View | undefined} view
+   * @param {() => void} fn
+   * @returns {UiHandler | (() => void)}
+   */
+  function wrapHandler(view, fn) {
+    return view && typeof view.Handler === "function" ? view.Handler(fn) : fn;
+  }
+
+  /**
+   * @param {string} key
+   * @returns {boolean}
+   */
+  function isOpen(key) {
+    return openKey === key;
+  }
+
+  /**
+   * Renders only the toggle trigger button for the inline model picker.
+   *
+   * @param {RenderTriggerButtonArgs} args
+   * @returns {UiNode}
+   */
+  function renderTriggerButton({
+    view,
+    key,
+    value,
+    disabled,
+    label,
+    fullWidth,
+  }) {
+    const expanded = !disabled && openKey === key;
+    return ui.button({
+      key,
+      text: value || "Select model...",
+      icon: expanded ? "chevron-down" : "select-chevron",
+      variant: "outline",
+      size: "small",
+      disabled: Boolean(disabled),
+      label: label || "Select model",
+      ...(fullWidth === false ? {} : { w: "full" }),
+      onPress: wrapHandler(view, () => {
+        if (disabled) return;
+        if (openKey === key) {
+          openKey = null;
+        } else {
+          openKey = key;
+          clearSearchText();
+        }
+        changed.Fire();
+      }),
+    });
+  }
+
+  /**
+   * Renders the inline searchable dropdown panel for the given picker key.
+   *
+   * @param {RenderDropdownPanelArgs} args
+   * @returns {UiNode}
+   */
+  function renderDropdownPanel({ view, key, value, options, onSelect }) {
+    const query = getSearchText().trim().toLowerCase();
+    const list = options || [];
+    const filtered = query
+      ? list.filter(
+          (opt) =>
+            opt.label.toLowerCase().includes(query) ||
+            opt.spec.toLowerCase().includes(query)
+        )
+      : list;
+
+    return ui.col(
+      {
+        key: key + "-panel",
+        w: "full",
+        pad: 8,
+        gap: 6,
+        fill: "surface-2",
+        border: "border-base",
+        radius: 6,
+      },
+      [
         ui.field({
-          key: "colony-model-search",
+          key: key + "-search",
           editor: searchEditor,
           placeholder: "Search models...",
           icon: "magnifying-glass",
@@ -85,11 +175,16 @@ function registerModelPicker(deps) {
               pad: 8,
             })
           : ui.listbox(
-              { w: "full", maxH: 260, scrollY: true },
+              {
+                key: key + "-list",
+                w: "full",
+                maxH: 220,
+                scrollY: true,
+              },
               filtered.map((opt, idx) =>
                 ui.option(
                   {
-                    key: "opt-" + idx,
+                    key: key + "-opt-" + idx,
                     direction: "row",
                     align: "center",
                     justify: "between",
@@ -98,11 +193,11 @@ function registerModelPicker(deps) {
                     py: 6,
                     radius: 4,
                     hover: "surface-hover",
-                    selected: opt.spec === current.value,
-                    onPress: view.Handler(() => {
-                      const cb = active && active.onSelect;
-                      Popover.Close();
-                      if (cb) cb(opt.spec);
+                    selected: opt.spec === value,
+                    onPress: wrapHandler(view, () => {
+                      openKey = null;
+                      clearSearchText();
+                      onSelect(opt.spec);
                       changed.Fire();
                     }),
                   },
@@ -112,9 +207,7 @@ function registerModelPicker(deps) {
                       truncate: true,
                       grow: 1,
                       color:
-                        opt.spec === current.value
-                          ? "text-strong"
-                          : "text-base",
+                        opt.spec === value ? "text-strong" : "text-base",
                     }),
                     opt.isRecommended
                       ? ui.badge({ text: "Recommended", variant: "accent" })
@@ -123,60 +216,62 @@ function registerModelPicker(deps) {
                 )
               )
             ),
-      ]);
-    },
-  });
-
-  /**
-   * Opens or toggles the model picker popover anchored to `anchorKey`.
-   *
-   * @param {string} anchorKey
-   * @param {ActivePicker} opts
-   */
-  function openPicker(anchorKey, opts) {
-    active = opts;
-    searchEditor.SetText("");
-    Popover.Toggle({
-      id: POPOVER_ID,
-      anchorKey,
-      side: "bottom",
-      align: "start",
-      gap: 4,
-    });
-    changed.Fire();
+      ]
+    );
   }
 
   /**
-   * Renders a trigger button that opens the model picker popover.
+   * Renders a full-width trigger button with its inline expandable picker panel below.
    *
    * @param {RenderTriggerArgs} args
+   * @returns {UiNode}
    */
-  function renderTrigger({ key, value, options, disabled, label, onSelect }) {
-    return ui.button({
+  function renderTrigger({
+    view,
+    key,
+    value,
+    options,
+    disabled,
+    label,
+    onSelect,
+  }) {
+    const expanded = !disabled && openKey === key;
+    const triggerBtn = renderTriggerButton({
+      view,
       key,
-      text: value || "Select model...",
-      icon: "select-chevron",
-      variant: "outline",
-      size: "small",
-      disabled: Boolean(disabled),
-      label: label || "Select model",
-      w: "full",
-      onPress: () =>
-        openPicker(key, {
-          value: value || "",
-          options: options || [],
-          onSelect,
-          title: label || "Select model",
-        }),
+      value,
+      disabled,
+      label,
+      fullWidth: true,
     });
+    const children = [triggerBtn];
+    if (expanded) {
+      children.push(
+        renderDropdownPanel({
+          view,
+          key,
+          value,
+          options,
+          onSelect,
+        })
+      );
+    }
+    return ui.col({ key: key + "-container", w: "full", gap: 6 }, children);
   }
 
   function close() {
-    active = null;
-    Popover.Close();
+    openKey = null;
+    clearSearchText();
+    changed.Fire();
   }
 
-  return { renderTrigger, openPicker, close };
+  return {
+    renderTrigger,
+    renderTriggerButton,
+    renderDropdownPanel,
+    isOpen,
+    close,
+  };
 }
 
 module.exports = { registerModelPicker };

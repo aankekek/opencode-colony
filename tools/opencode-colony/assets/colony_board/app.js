@@ -493,7 +493,7 @@
     $('agents').innerHTML = members().map((m) => {
       const hidden = state.hiddenAgents.has(m.name);
       const role = roleOf(m);
-      const tip = `${m.name}${m.name === state.me ? ' (you)' : ''} · ${role}${m.model ? ' · ' + m.model : ''} · ${statusLabel(m.status)} · ${plural(m.posts, 'post')}` +
+      const tip = `${m.name}${m.name === state.me ? ' (you)' : ''} · ${role}${m.model ? ' · ' + m.model + (m.variant ? '#' + m.variant : '') : ''} · ${statusLabel(m.status)} · ${plural(m.posts, 'post')}` +
           `\n${hidden ? 'Hidden from the board; click to show' : 'Click to hide from the board'}`;
       return `<button type="button" class="chip ${hidden ? 'dim' : ''} ${m.killed ? 'killed' : ''}" data-agent="${esc(m.name)}" data-testid="colony-member-chip" ` +
           `aria-pressed="${hidden ? 'false' : 'true'}" title="${esc(tip)}">` +
