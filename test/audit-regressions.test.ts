@@ -12,6 +12,7 @@ import { buildMemberOpeningPrompt, COORDINATOR_PROTOCOL } from "../src/core/prom
 import { validateChannelName, validateMemberName } from "../src/core/security.js";
 import { parseVerifierVerdict } from "../src/core/verdict.js";
 import { cleanupMemberWorkspace, DIRCOPY_MARKER_FILE, provisionMemberWorkspace } from "../src/workspace/workspace.js";
+import { openSqliteDatabase } from "../src/storage/db.js";
 
 function createHarness(repoDir: string, dbPath: string) {
   const tools = new Map<string, any>();
@@ -2935,6 +2936,224 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       expect(woken.woken).toBe(true);
       expect(woken.posts.some((p: any) => p.seq === p2.seq && p.text.includes("@verifier"))).toBe(true);
       void prompts;
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("Phase 1B: read_board seqs + byte budget, shard prompt metadata, worker helper add/kill, and @monitor resume", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-phase1b-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    writeFileSync(join(repoDir, "README.md"), "hello\n");
+    execFileSync("git", ["-C", repoDir, "add", "README.md"], { stdio: "ignore" });
+    execFileSync(
+      "git",
+      ["-C", repoDir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"],
+      { stdio: "ignore" },
+    );
+
+    const { ctx, tools, prompts } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const readTool = tools.get("read_board");
+      const handlers = (ctx as any)._rpcHandlers;
+
+      // Plan with 1 unit, assign to w1 so all plan units are occupied
+      const planRes = JSON.parse(
+        (await colonyTool.execute({ action: "plan", tasks: ["Unit Alpha"] }, { sessionID: "sess_coord" })).content,
+      );
+      expect(planRes.ok).toBe(true);
+
+      await colonyTool.execute(
+        { action: "channel", op: "create", channel: "secret", topic: "secret" },
+        { sessionID: "sess_coord" },
+      );
+
+      // Spawn w1 with #main + #secret consuming the only plan unit
+      const addW1 = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "w1", brief: "Lead worker", channels: ["main", "secret"] },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addW1.ok).toBe(true);
+      const w1Sess = addW1.spawned[0].session_id as string;
+
+      // Spawn verifier (cannot spawn helpers)
+      const addVer = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "verifier", role: "verifier", brief: "Verify work", channels: ["main"] },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addVer.ok).toBe(true);
+      const verSess = addVer.spawned[0].session_id as string;
+
+      // (d) Worker helper add: succeeds even when all plan units are assigned, inherits channels, sets added_by
+      const helperRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "w1-helper", brief: "Helper subtask" },
+            { sessionID: w1Sess },
+          )
+        ).content,
+      );
+      expect(helperRes.ok).toBe(true);
+      const helperSess = helperRes.spawned[0].session_id as string;
+
+      const statusAfterHelper = JSON.parse(
+        (await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content,
+      );
+      const helperMember = statusAfterHelper.members.find((m: any) => m.name === "w1-helper");
+      expect(helperMember.added_by).toBe("w1");
+      expect(helperMember.channels).toContain("secret");
+
+      // Worker rejections: role verifier, fork, unsubscribed channel
+      const badRole = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "bad-ver", role: "verifier", brief: "nope" },
+            { sessionID: w1Sess },
+          )
+        ).content,
+      );
+      expect(badRole.ok).toBe(false);
+      expect(badRole.error).toContain("helper workers");
+
+      const badFork = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "bad-fork", brief: "nope", fork: "w1" },
+            { sessionID: w1Sess },
+          )
+        ).content,
+      );
+      expect(badFork.ok).toBe(false);
+      expect(badFork.error).toContain("fork");
+
+      // Verifier caller rejection
+      const verAdd = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "ver-helper", brief: "nope" },
+            { sessionID: verSess },
+          )
+        ).content,
+      );
+      expect(verAdd.ok).toBe(false);
+      expect(verAdd.error).toContain("Only @coordinator or a live worker");
+
+      // Worker can kill its own helper
+      const killHelper = JSON.parse(
+        (await colonyTool.execute({ action: "kill", name: "w1-helper" }, { sessionID: w1Sess })).content,
+      );
+      expect(killHelper.ok).toBe(true);
+      expect(killHelper.killed).toEqual(["w1-helper"]);
+
+      // (c) Homogeneous n:3 shard add passes shard copy metadata into opening prompt
+      const planMore = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "scout", n: 3, brief: "Scout repo", channels: ["main"] },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      // Fails cleanly because plan has 0 open units for coordinator, so let's test worker homogeneous shards
+      expect(planMore.ok).toBe(false);
+      const shardRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "sub", n: 3, brief: "Homogeneous slice" },
+            { sessionID: w1Sess },
+          )
+        ).content,
+      );
+      expect(shardRes.ok).toBe(true);
+      expect(shardRes.spawned.length).toBe(3);
+      for (let i = 0; i < 3; i++) {
+        const sId = shardRes.spawned[i].session_id as string;
+        const p = prompts.find((x) => x.sessionID === sId);
+        expect(p).toBeDefined();
+        expect(p!.text).toContain(`${i + 1}`);
+        expect(p!.text).toContain("3");
+      }
+
+      // (a) read_board{seqs:[...]} selective lookup + channel isolation + does not advance last_read_seq
+      const pubPost = JSON.parse(
+        (await postTool.execute({ channel: "main", text: "public seq item" }, { sessionID: "sess_coord" })).content,
+      );
+      const secPost = JSON.parse(
+        (await postTool.execute({ channel: "secret", text: "secret seq item" }, { sessionID: "sess_coord" })).content,
+      );
+      const beforeStatus = JSON.parse(
+        (await readTool.execute({ status: true }, { sessionID: verSess })).content,
+      );
+      const verCursorBefore = beforeStatus.members.find((m: any) => m.name === "verifier").last_read_seq;
+
+      const seqRead = JSON.parse(
+        (await readTool.execute({ seqs: [pubPost.seq, secPost.seq] }, { sessionID: verSess })).content,
+      );
+      expect(seqRead.has_more).toBe(false);
+      expect(seqRead.posts.some((p: any) => p.seq === pubPost.seq)).toBe(true);
+      expect(seqRead.posts.some((p: any) => p.seq === secPost.seq)).toBe(false);
+
+      const afterStatus = JSON.parse(
+        (await readTool.execute({ status: true }, { sessionID: verSess })).content,
+      );
+      expect(afterStatus.members.find((m: any) => m.name === "verifier").last_read_seq).toBe(verCursorBefore);
+
+      // (b) read_board MAX_READ_BOARD_BYTES truncation
+      const bigBody = "x".repeat(30_000);
+      const big1 = JSON.parse(
+        (await postTool.execute({ channel: "main", text: `BIG1 ${bigBody}` }, { sessionID: "sess_coord" })).content,
+      );
+      const big2 = JSON.parse(
+        (await postTool.execute({ channel: "main", text: `BIG2 ${bigBody}` }, { sessionID: "sess_coord" })).content,
+      );
+      const bigRead = JSON.parse(
+        (await readTool.execute({ since: big1.seq - 1, limit: 10 }, { sessionID: "sess_coord" })).content,
+      );
+      expect(bigRead.has_more).toBe(true);
+      expect(bigRead.posts.length).toBe(1);
+      expect(bigRead.posts[0].seq).toBe(big1.seq);
+      expect(bigRead.note).toContain(`since=${big1.seq}`);
+
+      const coordStatusAfterBig = JSON.parse(
+        (await readTool.execute({ status: true }, { sessionID: "sess_coord" })).content,
+      );
+      expect(coordStatusAfterBig.members.find((m: any) => m.name === "coordinator").last_read_seq).toBe(big1.seq);
+      expect(big2.seq).toBeGreaterThan(big1.seq);
+
+      // (e) @monitor resume resets monitor_nudge_count to 0
+      const snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      const rawDb = await openSqliteDatabase(dbPath);
+      rawDb
+        .prepare("UPDATE colonies SET monitor_nudge_count = 3, last_monitor_nudge_seq = 99 WHERE id = ?")
+        .run(snap.colony.id);
+      rawDb.close();
+
+      await postTool.execute({ text: "@monitor resume checking please" }, { sessionID: "sess_coord" });
+
+      const rawDbCheck = await openSqliteDatabase(dbPath);
+      const row = rawDbCheck
+        .prepare("SELECT monitor_nudge_count, last_monitor_nudge_seq FROM colonies WHERE id = ?")
+        .get(snap.colony.id) as { monitor_nudge_count: number; last_monitor_nudge_seq: number };
+      rawDbCheck.close();
+      expect(row.monitor_nudge_count).toBe(0);
+      expect(row.last_monitor_nudge_seq).toBe(0);
+      void helperSess;
     } finally {
       await cleanup();
       try {

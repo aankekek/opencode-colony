@@ -715,14 +715,63 @@ export class ColonyBoardDB {
   }
 
   /**
+   * Fetch specific posts by per-colony sequence number, ordered oldest-first,
+   * optionally restricted to the given channel allowlist.
+   */
+  getPostsByColonySeqs(
+    colonyId: string,
+    seqs: number[],
+    channelsFilter?: string[] | "*",
+  ): BoardPostRow[] {
+    const uniqueSeqs = Array.from(
+      new Set(seqs.filter((s) => typeof s === "number" && Number.isInteger(s) && s > 0)),
+    );
+    if (uniqueSeqs.length === 0) return [];
+    if (Array.isArray(channelsFilter) && channelsFilter.length === 0) return [];
+
+    const seqPlaceholders = uniqueSeqs.map(() => "?").join(", ");
+    if (!channelsFilter || channelsFilter === "*") {
+      return this.db
+        .prepare(
+          `SELECT * FROM board_posts WHERE colony_id = ? AND colony_seq IN (${seqPlaceholders}) ORDER BY colony_seq ASC`,
+        )
+        .all(colonyId, ...uniqueSeqs) as unknown as BoardPostRow[];
+    }
+    const chPlaceholders = channelsFilter.map(() => "?").join(", ");
+    return this.db
+      .prepare(
+        `SELECT * FROM board_posts WHERE colony_id = ? AND colony_seq IN (${seqPlaceholders}) AND channel IN (${chPlaceholders}) ORDER BY colony_seq ASC`,
+      )
+      .all(colonyId, ...uniqueSeqs, ...channelsFilter) as unknown as BoardPostRow[];
+  }
+
+  /**
    * The page of posts immediately older than `beforeSeq`, returned oldest-first.
    * Backwards paging for callers that must examine the whole board (for example
    * verifier-pass freshness) without loading every post at once.
    */
-  getPostsBefore(colonyId: string, beforeSeq: number, limit = 200): { posts: BoardPostRow[]; hasMore: boolean } {
-    const rows = this.db
-      .prepare(`SELECT * FROM board_posts WHERE colony_id = ? AND colony_seq < ? ORDER BY colony_seq DESC LIMIT ?`)
-      .all(colonyId, beforeSeq, limit + 1) as unknown as BoardPostRow[];
+  getPostsBefore(
+    colonyId: string,
+    beforeSeq: number,
+    limit = 200,
+    channelsFilter?: string[] | "*",
+  ): { posts: BoardPostRow[]; hasMore: boolean } {
+    if (Array.isArray(channelsFilter) && channelsFilter.length === 0) {
+      return { posts: [], hasMore: false };
+    }
+    let rows: BoardPostRow[];
+    if (!channelsFilter || channelsFilter === "*") {
+      rows = this.db
+        .prepare(`SELECT * FROM board_posts WHERE colony_id = ? AND colony_seq < ? ORDER BY colony_seq DESC LIMIT ?`)
+        .all(colonyId, beforeSeq, limit + 1) as unknown as BoardPostRow[];
+    } else {
+      const chPlaceholders = channelsFilter.map(() => "?").join(", ");
+      rows = this.db
+        .prepare(
+          `SELECT * FROM board_posts WHERE colony_id = ? AND colony_seq < ? AND channel IN (${chPlaceholders}) ORDER BY colony_seq DESC LIMIT ?`,
+        )
+        .all(colonyId, beforeSeq, ...channelsFilter, limit + 1) as unknown as BoardPostRow[];
+    }
     const hasMore = rows.length > limit;
     const sliced = hasMore ? rows.slice(0, limit) : rows;
     sliced.reverse();

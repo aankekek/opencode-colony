@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ColonyBoardDB } from "../src/storage/db.js";
 import { openSqliteDatabase, ColonyBoardDB as BoardDB } from "../src/storage/db.js";
-import { findUnansweredMentionTarget, hasFreshVerifierPass, startStallMonitor } from "../src/runtime/monitor.js";
+import {
+  findChannelStall,
+  findUnansweredMentionTarget,
+  hasFreshVerifierPass,
+  startStallMonitor,
+} from "../src/runtime/monitor.js";
 import { parseVerifierVerdict } from "../src/core/verdict.js";
 import type { BoardPostRow, MemberRow, ColonyRow } from "../src/types.js";
 
@@ -655,6 +660,271 @@ describe("monitor stall targeting regressions", () => {
       expect(await waitUntil(() => nudges.length >= 2, 1000)).toBe(true);
       expect(nudges[0]).toContain("@qa [stall] #3 is waiting on your reply");
       expect(nudges[1]).toContain("@coordinator [stall] @qa has not answered #3 even after a direct re-ping");
+    } finally {
+      stop();
+    }
+  });
+});
+
+describe("phase 3C monitor refinements", () => {
+  test("result-to-nobody: worker post without @mentions or is_all emits specialized unread nudge", async () => {
+    const staleAt = Date.now() - 60_000;
+    const coord = makeMember({
+      id: "m_coord",
+      name: "coordinator",
+      role: "coordinator",
+      state: "waiting",
+      last_read_seq: 1,
+      last_active_at: staleAt,
+    });
+    const worker = makeMember({
+      id: "m_w1",
+      name: "worker-1",
+      role: "worker",
+      session_id: "sess_w1",
+      state: "waiting",
+      last_read_seq: 2,
+      last_post_seq: 2,
+      last_active_at: staleAt,
+    });
+    const workerDonePost = makePost({
+      seq: 2,
+      colony_seq: 2,
+      author_name: "worker-1",
+      mentions_json: "[]",
+      is_all: 0,
+      body: "[done] finished work",
+      created_at: staleAt,
+    });
+
+    const nudges: string[] = [];
+    const colony = makeColony({ status: "running" });
+    const db = {
+      getActiveColonies: () => [colony],
+      listMembers: () => [coord, worker],
+      getLatestPost: () => workerDonePost,
+      getLatestPostsWindow: () => ({ posts: [workerDonePost], hasMore: false }),
+      getPostsBefore: () => ({ posts: [], hasMore: false }),
+      getTaskCounts: () => ({ total: 0, open: 0, assigned: 0, done: 0 }),
+      listChannels: () => [],
+      getMemberChannels: () => ["main"],
+      updateMonitorNudge: (_id: string, seq: number, count: number) => {
+        colony.last_monitor_nudge_seq = seq;
+        colony.monitor_nudge_count = count;
+      },
+    } as unknown as ColonyBoardDB;
+
+    const stop = startStallMonitor(
+      db,
+      { stallTimeoutMs: 1000, monitorIntervalMs: 25 },
+      async (_c, _a, _ch, text) => {
+        nudges.push(text);
+        return makePost({
+          seq: 3,
+          colony_seq: 3,
+          author_name: "monitor",
+          body: text,
+          created_at: Date.now(),
+        });
+      },
+    );
+    try {
+      expect(await waitUntil(() => nudges.length >= 1, 1000)).toBe(true);
+      expect(nudges[0]).toBe(
+        "@coordinator [stall] #2 (from @worker-1) posted a result without @mentioning anyone and is unread; all members are waiting.",
+      );
+    } finally {
+      stop();
+    }
+  });
+
+  test("channel stall: detects unread active non-main channel post and ignores archived channels", async () => {
+    const staleAt = Date.now() - 60_000;
+    const dir = mkdtempSync(join(tmpdir(), "colony-ch-stall-"));
+    const sqlite = await openSqliteDatabase(join(dir, "board.db"));
+    const db = new BoardDB(sqlite, dir);
+
+    try {
+      const { colony } = db.createColonyWithCoordinator({
+        title: "Channel Stall",
+        objective: "Detect unread channel traffic",
+        coordinatorSessionId: "sess_ch_coord",
+        workspaceDir: dir,
+      });
+
+      db.createChannel(colony.id, "backend", "Backend sync", "coordinator");
+      db.createChannel(colony.id, "old", "Archived", "coordinator");
+
+      db.insertMember({
+        colonyId: colony.id,
+        name: "backend-lead",
+        sessionId: "sess_lead",
+        role: "worker",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: dir,
+        brief: "lead backend",
+        channels: ["main", "backend", "old"],
+      });
+      db.insertMember({
+        colonyId: colony.id,
+        name: "api",
+        sessionId: "sess_api",
+        role: "worker",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: dir,
+        brief: "api worker",
+        channels: ["main", "backend", "old"],
+      });
+
+      db.archiveChannel(colony.id, "old");
+
+      // Post in archived channel #old (newer seq than #backend) — must be ignored.
+      const backendPost = db.addPost({
+        colonyId: colony.id,
+        authorName: "backend-lead",
+        channel: "backend",
+        mentions: [],
+        channelMentions: [],
+        isAll: false,
+        body: "Schema ready for API integration",
+      });
+      db.addPost({
+        colonyId: colony.id,
+        authorName: "backend-lead",
+        channel: "old",
+        mentions: [],
+        channelMentions: [],
+        isAll: false,
+        body: "Old note",
+      });
+      // Coordinator read past all posts so coordinator-unread does not fire.
+      const latest = db.getLatestPost(colony.id)!;
+      const members = db.listMembers(colony.id, false).map((m) => ({
+        ...m,
+        state: "waiting" as const,
+        last_active_at: staleAt,
+        last_read_seq: m.role === "coordinator" ? latest.colony_seq : 0,
+      }));
+      const windowPosts = db.getLatestPostsWindow(colony.id, 200).posts;
+
+      const detected = findChannelStall(db, colony.id, members, windowPosts);
+      expect(detected).toBeDefined();
+      expect(detected?.channel).toBe("backend");
+      expect(detected?.post.colony_seq).toBe(backendPost.colony_seq);
+      expect(detected?.waitingSubscribers).toEqual(["api"]);
+
+      // Also verify startStallMonitor reports #backend and @api
+      const staleColony = { ...colony, created_at: staleAt, updated_at: staleAt };
+      const staleLatest = { ...latest, created_at: staleAt };
+      const staleWindowPosts = windowPosts.map((p) => ({ ...p, created_at: staleAt }));
+      const nudges: string[] = [];
+      const monitorDb = {
+        getActiveColonies: () => [staleColony],
+        listMembers: () => members,
+        getLatestPost: () => staleLatest,
+        getLatestPostsWindow: () => ({ posts: staleWindowPosts, hasMore: false }),
+        getPostsBefore: () => ({ posts: [], hasMore: false }),
+        getTaskCounts: () => ({ total: 0, open: 0, assigned: 0, done: 0 }),
+        listChannels: (id: string) => db.listChannels(id),
+        getMemberChannels: (id: string, memberId: string) => db.getMemberChannels(id, memberId),
+        updateMonitorNudge: (_id: string, seq: number, count: number) => {
+          staleColony.last_monitor_nudge_seq = seq;
+          staleColony.monitor_nudge_count = count;
+        },
+      } as unknown as ColonyBoardDB;
+
+      const stop = startStallMonitor(
+        monitorDb,
+        { stallTimeoutMs: 1000, monitorIntervalMs: 25 },
+        async (_c, _a, _ch, text) => {
+          nudges.push(text);
+          return makePost({
+            seq: latest.seq + 1,
+            colony_seq: latest.colony_seq + 1,
+            author_name: "monitor",
+            body: text,
+            created_at: Date.now(),
+          });
+        },
+      );
+      try {
+        expect(await waitUntil(() => nudges.length >= 1, 1000)).toBe(true);
+        expect(nudges[0]).toBe(
+          `@coordinator [stall] Channel #backend stalled: #${backendPost.colony_seq} (from @backend-lead) is unread by waiting subscriber(s) (@api).`,
+        );
+      } finally {
+        stop();
+      }
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("dormancy + resume: stops after 3 nudges without board movement and resumes after updateMonitorNudge(0, 0)", async () => {
+    const staleAt = Date.now() - 60_000;
+    const coord = makeMember({
+      id: "m_coord",
+      name: "coordinator",
+      role: "coordinator",
+      state: "waiting",
+      last_read_seq: 10,
+      last_active_at: staleAt,
+    });
+    const post = makePost({
+      seq: 10,
+      colony_seq: 10,
+      author_name: "coordinator",
+      created_at: staleAt,
+    });
+    const colony = makeColony({
+      status: "running",
+      last_monitor_nudge_seq: 10,
+      monitor_nudge_count: 3,
+    });
+
+    const nudges: string[] = [];
+    const db = {
+      getActiveColonies: () => [colony],
+      listMembers: () => [coord],
+      getLatestPost: () => post,
+      getLatestPostsWindow: () => ({ posts: [post], hasMore: false }),
+      getPostsBefore: () => ({ posts: [], hasMore: false }),
+      getTaskCounts: () => ({ total: 0, open: 0, assigned: 0, done: 0 }),
+      listChannels: () => [],
+      getMemberChannels: () => ["main"],
+      updateMonitorNudge: (_id: string, seq: number, count: number) => {
+        colony.last_monitor_nudge_seq = seq;
+        colony.monitor_nudge_count = count;
+      },
+    } as unknown as ColonyBoardDB;
+
+    const stop = startStallMonitor(
+      db,
+      { stallTimeoutMs: 500, monitorIntervalMs: 25 },
+      async (_c, _a, _ch, text) => {
+        nudges.push(text);
+        return makePost({
+          seq: 10 + nudges.length,
+          colony_seq: 10 + nudges.length,
+          author_name: "monitor",
+          body: text,
+          created_at: Date.now(),
+        });
+      },
+    );
+    try {
+      // Dormant at monitor_nudge_count === 3 with latestSeq <= last_monitor_nudge_seq
+      await new Promise((r) => setTimeout(r, 120));
+      expect(nudges.length).toBe(0);
+
+      // Simulate @monitor resume resetting nudge tracking
+      db.updateMonitorNudge(colony.id, 0, 0);
+
+      expect(await waitUntil(() => nudges.length >= 1, 1000)).toBe(true);
+      expect(colony.monitor_nudge_count).toBe(1);
     } finally {
       stop();
     }

@@ -14,15 +14,29 @@
 (() => {
   const POLL_MS = 1500;       // live refresh while a colony is shown
   const IDLE_POLL_MS = 3000;  // re-resolve cadence while there is no colony
+  const HIDDEN_POLL_MS = 60000; // backoff while hidden or 0x0 pre-warmed iframe
   const REQUEST_TIMEOUT_MS = 5000;  // a hung request must not freeze polling
   // True while a poll is in progress, so a manual/second call cannot overlap.
   let pollInFlight = false;
+  let pollTimer = null;
+  let lastScheduledDelay = POLL_MS;
+  function isPaneHidden() {
+    if (document.hidden) return true;
+    const r = document.documentElement.getBoundingClientRect();
+    return r.width === 0 && r.height === 0;
+  }
   const $ = (id) => document.getElementById(id);
   const state = {
     conv: null,       // conversation the shown data was resolved for
     colony: null,      // coordinator conversation id of the shown colony
     view: 'loading',  // loading | board | empty
     etag: '',
+    rawEtag: '',
+    rawLoading: false,
+    rawCache: null,
+    loadingOlder: false,
+    olderMessages: [],
+    olderHasMore: null,
     snap: null,
     me: null,  // roster name of the current conversation
     seenSeqs: new Set(),
@@ -321,6 +335,12 @@
   function resetColony(id) {
     state.colony = id;
     state.etag = '';
+    state.rawEtag = '';
+    state.rawLoading = false;
+    state.rawCache = null;
+    state.loadingOlder = false;
+    state.olderMessages = [];
+    state.olderHasMore = null;
     state.snap = null;
     state.seenSeqs.clear();
     state.hiddenAgents.clear();
@@ -389,6 +409,7 @@
         resetColony(null);
       }
       const q = new URLSearchParams({etag: state.etag});
+      q.set('omitRaw', '1');
       if (conv) q.set('conversationId', conv);
       const urlColonyId = params.get('colonyId');
       if (urlColonyId) q.set('colonyId', urlColonyId);
@@ -406,24 +427,118 @@
       if (!r.unchanged) {
         state.etag = r.etag;
         ingest(r);
+        if (state.tab === 'raw') void loadRawIfNeeded();
       }
       showView('board');
     } catch (e) {
       console.warn(e);
     } finally {
       pollInFlight = false;
-      setLive(Date.now() - state.lastOk <= POLL_MS * 4);
-      setTimeout(poll, delay);
+      const hidden = isPaneHidden();
+      if (hidden) delay = HIDDEN_POLL_MS;
+      const activeDelay = hidden ? HIDDEN_POLL_MS : Math.max(POLL_MS, lastScheduledDelay);
+      setLive(Date.now() - state.lastOk <= activeDelay * 4);
+      lastScheduledDelay = delay;
+      clearTimeout(pollTimer);
+      pollTimer = setTimeout(poll, delay);
+    }
+  }
+
+  async function loadRawIfNeeded() {
+    if (state.tab !== 'raw' || !state.snap || state.rawLoading || state.rawEtag === state.etag) return;
+    const targetColony = state.colony;
+    const targetEtag = state.etag;
+    state.rawLoading = true;
+    try {
+      const q = new URLSearchParams();
+      const conv = currentConv();
+      if (conv) q.set('conversationId', conv);
+      const urlColonyId = params.get('colonyId');
+      if (urlColonyId) q.set('colonyId', urlColonyId);
+      const r = await getJson(`/api/colony/raw?${q}`);
+      if (state.colony !== targetColony || state.etag !== targetEtag || !state.snap) return;
+      state.rawCache = r.raw ?? null;
+      state.rawEtag = targetEtag;
+      state.snap.raw = state.rawCache;
+      renderRaw();
+    } catch (e) {
+      console.warn(e);
+    } finally {
+      state.rawLoading = false;
+    }
+  }
+
+  async function loadOlderMessages() {
+    if (state.loadingOlder || !state.snap || !state.snap.hasMore) return;
+    const msgs = state.snap.messages || [];
+    if (!msgs.length) return;
+    let oldest = msgs[0].seq;
+    for (const m of msgs) {
+      if (m.seq < oldest) oldest = m.seq;
+    }
+    const targetColony = state.colony;
+    state.loadingOlder = true;
+    renderFeed();
+    try {
+      const q = new URLSearchParams({ beforeSeq: String(oldest), limit: '100' });
+      const conv = currentConv();
+      if (conv) q.set('conversationId', conv);
+      const urlColonyId = params.get('colonyId');
+      if (urlColonyId) q.set('colonyId', urlColonyId);
+      const r = await getJson(`/api/colony/messages?${q}`);
+      if (state.colony !== targetColony || !state.snap) return;
+      const older = Array.isArray(r.messages) ? r.messages : [];
+      const fresh = [];
+      for (const m of older) {
+        if (!state.seenSeqs.has(m.seq)) {
+          state.seenSeqs.add(m.seq);
+          fresh.push(m);
+        }
+      }
+      const prevHeight = document.documentElement.scrollHeight;
+      const prevScroll = window.scrollY;
+      const wasStick = state.stick;
+      state.stick = false;
+      if (fresh.length) {
+        state.olderMessages = [...fresh, ...state.olderMessages];
+        state.snap.messages = [...fresh, ...state.snap.messages];
+      }
+      state.olderHasMore = Boolean(r.hasMore);
+      state.snap.hasMore = state.olderHasMore;
+      state.loadingOlder = false;
+      renderFeed();
+      const delta = document.documentElement.scrollHeight - prevHeight;
+      if (delta > 0) window.scrollTo({ top: prevScroll + delta, behavior: 'auto' });
+      state.stick = wasStick && nearBottom();
+    } catch (e) {
+      console.warn(e);
+      state.loadingOlder = false;
+      renderFeed();
+    } finally {
+      state.loadingOlder = false;
     }
   }
 
   function ingest(snap) {
+    if (state.olderMessages.length && Array.isArray(snap.messages)) {
+      const incomingSeqs = new Set(snap.messages.map((m) => m.seq));
+      const keptOlder = state.olderMessages.filter((m) => !incomingSeqs.has(m.seq));
+      if (keptOlder.length) {
+        snap.messages = [...keptOlder, ...snap.messages];
+      }
+      if (state.olderHasMore !== null) {
+        snap.hasMore = state.olderHasMore;
+      }
+    }
     const newSeqs = [];
     for (const m of snap.messages) {
       if (!state.seenSeqs.has(m.seq)) {
         newSeqs.push(m.seq);
         state.seenSeqs.add(m.seq);
       }
+    }
+    if (snap.raw == null && state.rawCache && state.rawEtag === snap.etag) {
+      snap.raw = state.rawCache;
     }
     state.snap = snap;
     setLive(true);
@@ -769,8 +884,11 @@
       return pre + messageHtml(m, { unreadByMe });
     }).join('');
     updateFilterToggle();
-    const markup = html || (state.snap.messages.length ?
-      `<div class="feed-empty" data-testid="colony-feed-empty">${ICON.search}
+    const loadOlderHtml = state.snap.hasMore
+      ? `<div class="load-older-wrap"><button type="button" class="ghost-btn" data-load-older data-testid="colony-load-older"${state.loadingOlder ? ' disabled' : ''}>${state.loadingOlder ? 'Loading…' : 'Load older messages'}</button></div>`
+      : '';
+    const markup = (html ? loadOlderHtml + html : '') || (state.snap.messages.length ?
+      `${loadOlderHtml}<div class="feed-empty" data-testid="colony-feed-empty">${ICON.search}
           <div class="feed-empty-title">No posts match</div>
           <div>Try a different search or member filter.</div>
           <button type="button" class="ghost-btn" data-clear-filters data-testid="colony-clear-filters">Clear filters</button></div>` :
@@ -2638,7 +2756,14 @@
     frame.awaiting = '';
     clearTimeout(frame.timer);
   }
-  document.addEventListener('visibilitychange', syncWatchdog);
+  document.addEventListener('visibilitychange', () => {
+    syncWatchdog();
+    if (!document.hidden && !pollInFlight) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+      void poll();
+    }
+  });
 
   // NAVIGATE and FEEDBACK_INTENT need a live user activation that came from
   // the frame, and get one action per activation: after one is taken, the
@@ -2786,6 +2911,7 @@
     if (state.snap && tab === 'graph') renderGraph();
     if (state.snap && tab === 'overview') renderOverview();
     if (state.snap && tab === 'members') renderMembers();
+    if (state.snap && tab === 'raw') { renderRaw(); void loadRawIfNeeded(); }
     if (state.snap && tab === 'feed') measureClamps();
     syncWatchdog();
     updateJump();
@@ -2834,6 +2960,10 @@
     $('agents').querySelector(`[data-agent="${CSS.escape(name)}"]`)?.focus();
   });
   $('feed').addEventListener('click', (e) => {
+    if (e.target.closest('[data-load-older]')) {
+      void loadOlderMessages();
+      return;
+    }
     if (e.target.closest('[data-clear-filters]')) {
       clearFilters();
       return;

@@ -1,6 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
 import { KILL_LOCK_GRACE_MS, type ColonyBoardDB } from "../storage/db.js";
-import { checkPendingWakePosts, parseMentionsFromText } from "../core/mentions.js";
+import { checkPendingWakePosts, parseMentionsFromText, stripFencedCodeBlocks } from "../core/mentions.js";
 import { formatModelSpec, isModelSpecInCatalog, listAvailableModels } from "../core/models.js";
 import { hasFreshVerifierPass } from "./monitor.js";
 import { parseVerifierVerdict } from "../core/verdict.js";
@@ -23,6 +23,7 @@ type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0]
 export const MAX_POST_MESSAGE_BYTES = 65_536;
 export const MAX_BRIEF_BYTES = 262_144;
 export const MAX_CHANNEL_TOPIC_BYTES = 1_024;
+export const MAX_READ_BOARD_BYTES = 48 * 1024;
 export const POST_RATE_LIMIT_PER_MINUTE = 60;
 const POST_RATE_WINDOW_MS = 60_000;
 
@@ -57,6 +58,7 @@ export interface ColonyToolsDeps {
     channels?: string[];
     ownedGlobs?: string[];
     groupPrefix?: string;
+    shard?: { index: number; total: number; groupPrefix: string };
   }) => Promise<MemberRow>;
   switchMemberModelInPlace: (
     colonyId: string,
@@ -286,10 +288,19 @@ export async function registerColonyTools(
         }
 
         if (action === "add") {
-          const { colonyId, coordinator } = await deps.ensureCoordinator(toolCtx.sessionID);
-          const caller = db.getActiveMemberBySession(toolCtx.sessionID) ?? coordinator;
-          if (caller.role !== "coordinator") {
-            return toolJson({ ok: false, error: "Only @coordinator may spawn colony members." });
+          const existingCaller = db.getActiveMemberBySession(toolCtx.sessionID);
+          let colonyId: string;
+          let caller: MemberRow;
+          if (existingCaller) {
+            colonyId = existingCaller.colony_id;
+            caller = existingCaller;
+          } else {
+            const ensured = await deps.ensureCoordinator(toolCtx.sessionID);
+            colonyId = ensured.colonyId;
+            caller = db.getActiveMemberBySession(toolCtx.sessionID) ?? ensured.coordinator;
+          }
+          if (caller.role !== "coordinator" && caller.role !== "worker") {
+            return toolJson({ ok: false, error: "Only @coordinator or a live worker may spawn colony members." });
           }
           const baseName = String(input.name ?? "").trim();
           const brief = String(input.brief ?? "").trim();
@@ -313,6 +324,45 @@ export async function registerColonyTools(
             });
           }
           const role = rawRole as MemberRole;
+          let effectiveChannels = input.channels as string[] | undefined;
+          let effectiveWorkspace = input.workspace as WorkspaceMode | undefined;
+          if (caller.role === "worker") {
+            if (role !== "worker") {
+              return toolJson({ ok: false, error: "Workers may only spawn helper workers (role:'worker')." });
+            }
+            if (input.fork !== undefined && input.fork !== null && String(input.fork).trim() !== "") {
+              return toolJson({ ok: false, error: "Only @coordinator may fork conversations." });
+            }
+            if (input.task_ids !== undefined) {
+              return toolJson({ ok: false, error: "Only @coordinator may assign plan task_ids." });
+            }
+            const callerChannels = db.getMemberChannels(colonyId, caller.id);
+            const callerChannelSet = new Set(callerChannels);
+            if (!Array.isArray(input.channels) || input.channels.length === 0) {
+              effectiveChannels = callerChannels.length > 0 ? callerChannels : ["main"];
+            } else {
+              const normalizedRequested: string[] = [];
+              for (const rawCh of input.channels as unknown[]) {
+                let cleanCh: string;
+                try {
+                  cleanCh = normalizeHandle(String(rawCh));
+                } catch {
+                  return toolJson({ ok: false, error: `Invalid channel "${String(rawCh)}".` });
+                }
+                if (cleanCh !== "main" && !callerChannelSet.has(cleanCh)) {
+                  return toolJson({
+                    ok: false,
+                    error: `Worker @${caller.name} is not subscribed to channel "#${cleanCh}".`,
+                  });
+                }
+                normalizedRequested.push(cleanCh);
+              }
+              effectiveChannels = normalizedRequested;
+            }
+            if (effectiveWorkspace === undefined) {
+              effectiveWorkspace = caller.workspace_mode;
+            }
+          }
           if (input.n !== undefined && (typeof input.n !== "number" || !Number.isInteger(input.n) || input.n < 1)) {
             return toolJson({
               ok: false,
@@ -420,7 +470,7 @@ export async function registerColonyTools(
             } else {
               unitByIndex = uniqueTaskIds.map((id) => [byId.get(id)!]);
             }
-          } else if (planTasks.length > 0 && role === "worker") {
+          } else if (planTasks.length > 0 && role === "worker" && caller.role === "coordinator") {
             const openTasks = planTasks.filter((t) => t.status === "open");
             if (openTasks.length < requested) {
               return toolJson({
@@ -446,7 +496,7 @@ export async function registerColonyTools(
           const spawnedMembers: MemberRow[] = [];
           try {
             if (count && count > 1) {
-              const wsMode = (input.workspace as WorkspaceMode | undefined) ?? "inherit";
+              const wsMode = effectiveWorkspace ?? "inherit";
               const globs = (input.owned_globs as string[] | undefined) ?? [];
               if (globs.length > 0 && wsMode === "inherit") {
                 return toolJson({
@@ -483,11 +533,12 @@ export async function registerColonyTools(
                   brief: sliceBrief,
                   model: input.model as string | undefined,
                   variant: input.variant as string | undefined,
-                  workspace: input.workspace as WorkspaceMode | undefined,
+                  workspace: effectiveWorkspace,
                   fork: input.fork as string | undefined,
-                  channels: input.channels as string[] | undefined,
+                  channels: effectiveChannels,
                   ownedGlobs: input.owned_globs as string[] | undefined,
                   groupPrefix: normalizedPrefix,
+                  ...(!tasks ? { shard: { index: i + 1, total: count, groupPrefix: normalizedPrefix } } : {}),
                 });
                 spawnedMembers.push(m);
                 spawned.push({
@@ -510,9 +561,9 @@ export async function registerColonyTools(
                 brief: briefFor(0),
                 model: input.model as string | undefined,
                 variant: input.variant as string | undefined,
-                workspace: input.workspace as WorkspaceMode | undefined,
+                workspace: effectiveWorkspace,
                 fork: input.fork as string | undefined,
-                channels: input.channels as string[] | undefined,
+                channels: effectiveChannels,
                 ownedGlobs: input.owned_globs as string[] | undefined,
               });
               spawnedMembers.push(m);
@@ -958,6 +1009,11 @@ export async function registerColonyTools(
           return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
         }
 
+        const parsed = parseMentionsFromText(text);
+        if (parsed.memberMentions.includes("monitor") && /\bresume\b/i.test(stripFencedCodeBlocks(text))) {
+          db.updateMonitorNudge(caller.colony_id, 0, 0);
+        }
+
         // Completion state belongs to a successful board post. Updating it
         // before postToBoard let an unknown/archived channel return an error
         // while still marking the worker and its plan units done.
@@ -984,7 +1040,6 @@ export async function registerColonyTools(
           // post itself as failed and invite a duplicate retry.
           console.warn("[opencode-colony] coordinator wake failed after board post:", err);
         }
-        const parsed = parseMentionsFromText(text);
         const warnings: string[] = [];
         for (const ch of parsed.channelMentions) {
           const chRow = db.getChannel(caller.colony_id, ch);
@@ -1011,6 +1066,7 @@ export async function registerColonyTools(
         properties: {
           since: { type: "number" },
           limit: { type: "number" },
+          seqs: { type: "array", items: { type: "number" }, description: "Fetch specific post sequence numbers (max 50)." },
           channel: { type: "string", description: "Filter by channel name or '*' for all." },
           status: { type: "boolean", description: "Return member status summary instead of posts." },
         },
@@ -1019,7 +1075,13 @@ export async function registerColonyTools(
       async execute(rawInput, toolCtx) {
         const caller = db.getLatestMemberBySession(toolCtx.sessionID);
         if (!caller) return toolJson({ ok: false, error: "Session is not registered in any colony." });
-        const input = (rawInput ?? {}) as { since?: number; limit?: number; channel?: string; status?: boolean };
+        const input = (rawInput ?? {}) as {
+          since?: number;
+          limit?: number;
+          seqs?: unknown;
+          channel?: string;
+          status?: boolean;
+        };
 
         if (input.status) {
           const members = db.listMembers(caller.colony_id, true);
@@ -1038,12 +1100,6 @@ export async function registerColonyTools(
           });
         }
 
-        const since = typeof input.since === "number" ? input.since : caller.last_read_seq;
-        const rawLimit = input.limit ?? 50;
-        if (typeof rawLimit !== "number" || !Number.isInteger(rawLimit) || rawLimit < 1) {
-          return toolJson({ ok: false, error: "limit must be a positive integer" });
-        }
-        const limit = Math.min(rawLimit, 200);
         const isGlobal = caller.role === "coordinator" || caller.role === "monitor" || caller.role === "narrator";
         const myChannels = db.getMemberChannels(caller.colony_id, caller.id);
 
@@ -1065,21 +1121,79 @@ export async function registerColonyTools(
           }
         }
 
+        if (input.seqs !== undefined) {
+          if (!Array.isArray(input.seqs)) {
+            return toolJson({ ok: false, error: "seqs must be an array of positive integers (max 50)." });
+          }
+          if (input.seqs.length === 0) {
+            return toolJson({ ok: false, error: "seqs must contain at least one positive integer." });
+          }
+          if (input.seqs.length > 50) {
+            return toolJson({ ok: false, error: `seqs exceeds maximum of 50 (got ${input.seqs.length}).` });
+          }
+          for (let i = 0; i < input.seqs.length; i++) {
+            const s = input.seqs[i];
+            if (typeof s !== "number" || !Number.isInteger(s) || s <= 0) {
+              return toolJson({ ok: false, error: `seqs[${i}] must be a positive integer.` });
+            }
+          }
+          const uniqueSeqs = Array.from(new Set(input.seqs as number[]));
+          const selected = db.getPostsByColonySeqs(caller.colony_id, uniqueSeqs, filter);
+          return toolJson({
+            colony_id: caller.colony_id,
+            has_more: false,
+            posts: selected.map((p) => ({
+              seq: p.colony_seq,
+              channel: p.channel,
+              author: p.author_name,
+              text: p.body,
+              time: new Date(p.created_at).toISOString(),
+            })),
+          });
+        }
+
+        const since = typeof input.since === "number" ? input.since : caller.last_read_seq;
+        const rawLimit = input.limit ?? 50;
+        if (typeof rawLimit !== "number" || !Number.isInteger(rawLimit) || rawLimit < 1) {
+          return toolJson({ ok: false, error: "limit must be a positive integer" });
+        }
+        const limit = Math.min(rawLimit, 200);
+
         const { posts, hasMore } = db.getPostsPage(caller.colony_id, since, limit, filter);
+        const formatted = posts.map((p) => ({
+          seq: p.colony_seq,
+          channel: p.channel,
+          author: p.author_name,
+          text: p.body,
+          time: new Date(p.created_at).toISOString(),
+        }));
+
+        const fitted: typeof formatted = [];
+        let usedBytes = 0;
+        for (let i = 0; i < formatted.length; i++) {
+          const itemBytes = Buffer.byteLength(JSON.stringify(formatted[i]), "utf8");
+          if (fitted.length > 0 && usedBytes + itemBytes > MAX_READ_BOARD_BYTES) {
+            break;
+          }
+          fitted.push(formatted[i]);
+          usedBytes += itemBytes;
+        }
+
+        const truncated = fitted.length < posts.length;
+        const lastReturnedSeq = fitted.length > 0 ? fitted[fitted.length - 1].seq : undefined;
         const readingAllVisible = !input.channel || input.channel === "*";
-        if (posts.length > 0 && readingAllVisible) {
-          db.advanceReadCursor(caller.id, posts[posts.length - 1].colony_seq);
+        if (lastReturnedSeq !== undefined && readingAllVisible) {
+          db.advanceReadCursor(caller.id, lastReturnedSeq);
         }
         return toolJson({
           colony_id: caller.colony_id,
-          has_more: hasMore,
-          posts: posts.map((p) => ({
-            seq: p.colony_seq,
-            channel: p.channel,
-            author: p.author_name,
-            text: p.body,
-            time: new Date(p.created_at).toISOString(),
-          })),
+          has_more: hasMore || truncated,
+          ...(truncated && lastReturnedSeq !== undefined
+            ? {
+                note: `Only the oldest ${fitted.length} of ${posts.length} messages fit in the output; read on with since=${lastReturnedSeq}.`,
+              }
+            : {}),
+          posts: fitted,
         });
       },
     });

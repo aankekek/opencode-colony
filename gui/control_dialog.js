@@ -891,14 +891,23 @@ function registerControlDialog(deps) {
       bodyChildren.push(
         ui.col(
           {
-            key: "control-roles-list",
-            gap: 8,
+            key: openRole
+              ? `control-roles-scroll-${openRole.role}`
+              : "control-roles-scroll-all",
             grow: 1,
             shrink: true,
             minH: 0,
             scrollY: true,
           },
-          listChildren,
+          [
+            ui.col(
+              {
+                key: "control-roles-list",
+                gap: 8,
+              },
+              listChildren,
+            ),
+          ],
         ),
       );
     }
@@ -1004,6 +1013,7 @@ function registerControlDialog(deps) {
       errorMsg = null;
       loading = true;
       guard.reset();
+      modelPicker.close();
       Dialog.Open("colony-control");
       void fetchConfig();
     },

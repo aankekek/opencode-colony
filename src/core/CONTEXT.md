@@ -4,7 +4,7 @@ Stateless rules, parsers, permission policy, prompt templates, and path/glob sec
 
 | File | Contract |
 | --- | --- |
-| [mentions.ts](mentions.ts) | `parseMentionsFromText()`, `resolveWakeTargets()`, `checkPendingWakePosts()` (`@name`, `@prefix`, `@all`, `@#channel`) |
+| [mentions.ts](mentions.ts) | `stripFencedCodeBlocks()`, `parseMentionsFromText()`, `resolveWakeTargets()`, `checkPendingWakePosts()` (fence-aware `@name`, `@prefix`, `@all`, `@#channel`) |
 | [models.ts](models.ts) | `parseModelSpec()`, `formatModelSpec()`, `listAvailableModels()`, `resolveAndValidateModel()` (`provider/model#variant`) |
 | [policy.ts](policy.ts) | `WRITE_TOOLS`, `SHELL_TOOLS`, `looksLikeWriteTool()`, `resolveEffectivePluginOptions()`, `effectiveShellPolicy()`, `buildRolePermissions()`, `evaluateActionForMember()`, `evaluateActionForUnregisteredSession()` |
 | [prompts.ts](prompts.ts) | `COORDINATOR_PROTOCOL`, `buildMemberOpeningPrompt()` (role-specific rules for coordinator/worker/verifier/monitor/narrator) |

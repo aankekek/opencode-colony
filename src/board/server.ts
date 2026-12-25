@@ -4,7 +4,14 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Socket } from "node:net";
 import { dirname, extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_URL_HOSTS, readColonyFileSnapshot } from "./snapshot.js";
+import {
+  DEFAULT_URL_HOSTS,
+  extractScreenshotFrames,
+  readColonyFileSnapshot,
+  readColonyFrame,
+  readColonyRawSnapshot,
+  readColonyViewSnapshot,
+} from "./snapshot.js";
 import {
   synthesizeColonyPlan,
   type SynthesizedColonyPlan,
@@ -12,7 +19,7 @@ import {
 } from "./plan-synthesis.js";
 import type { ColonyBoardDB } from "../storage/db.js";
 import { formatModelSpec, parseModelSpec, type AvailableModelEntry } from "../core/models.js";
-import type { MemberRole } from "../types.js";
+import type { BoardPostRow, MemberRole } from "../types.js";
 
 export {
   synthesizeColonyPlan,
@@ -26,6 +33,8 @@ export interface BoardServerDeps {
   switchMemberModel: (colonyId: string, memberName: string, model?: string, variant?: string) => Promise<unknown>;
   setRoleModelDefault: (role: MemberRole, spec: string) => void;
   getRoleModelDefaults: () => Partial<Record<MemberRole, string>>;
+  stallTimeoutMs?: number;
+  workspaceRoot?: string;
 }
 
 export interface BoardServerHandle {
@@ -37,6 +46,7 @@ export interface BoardServerHandle {
 }
 
 const MAX_BODY_BYTES = 65_536;
+const DEFAULT_STALL_TIMEOUT_MS = 120_000;
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ASSETS_DIR = join(__dirname, "..", "..", "assets", "colony_board");
 
@@ -68,6 +78,48 @@ const BASE_RESPONSE_HEADERS: Record<string, string> = {
   "Content-Security-Policy": CSP_HEADER,
   "Referrer-Policy": "no-referrer",
 };
+
+function formatBoardMessage(p: BoardPostRow) {
+  const mentions = safeParseStringArray(p.mentions_json);
+  const channelMentions = safeParseStringArray(p.channel_mentions_json);
+  return {
+    seq: p.colony_seq,
+    channel: p.channel,
+    agent: p.author_name,
+    author: p.author_name,
+    mentions,
+    via_channel: channelMentions,
+    channelMentions,
+    all: p.is_all === 1,
+    isAll: p.is_all === 1,
+    text: p.body,
+    ts: p.created_at,
+    time: new Date(p.created_at).toISOString(),
+  };
+}
+
+function isGlobalReaderRole(role: MemberRole): boolean {
+  return role === "coordinator" || role === "monitor" || role === "narrator";
+}
+
+function resolveColonyAndMember(db: ColonyBoardDB, searchParams: URLSearchParams) {
+  const colonyIdParam = searchParams.get("colonyId");
+  const conversationIdParam = searchParams.get("conversationId");
+  const convMember = conversationIdParam ? db.getLatestMemberBySession(conversationIdParam) : undefined;
+  const activeColonies = db.getActiveColonies();
+  const colony = colonyIdParam
+    ? db.getColony(colonyIdParam)
+    : convMember
+      ? db.getColony(convMember.colony_id)
+      : activeColonies[0];
+  return { colony, convMember, conversationIdParam };
+}
+
+function parsePositiveInt(raw: string | null): number | null {
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
 
 const VALID_ROLE_KEYS = new Set<MemberRole>(["coordinator", "worker", "verifier", "monitor", "narrator"]);
 
@@ -310,16 +362,9 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
         if (!hasValidAuth(req, token)) {
           return sendJson(res, 401, { ok: false, error: "Unauthorized" });
         }
-        const colonyIdParam = reqUrl.searchParams.get("colonyId");
-        const conversationIdParam = reqUrl.searchParams.get("conversationId");
+        const { colony, convMember, conversationIdParam } = resolveColonyAndMember(deps.db, reqUrl.searchParams);
         const etagParam = reqUrl.searchParams.get("etag");
-        const activeColonies = deps.db.getActiveColonies();
-        const convMember = conversationIdParam ? deps.db.getLatestMemberBySession(conversationIdParam) : undefined;
-        const colony = colonyIdParam
-          ? deps.db.getColony(colonyIdParam)
-          : convMember
-            ? deps.db.getColony(convMember.colony_id)
-            : activeColonies[0];
+        const omitRaw = reqUrl.searchParams.get("omitRaw") === "1";
 
         if (!colony) {
           return sendJson(res, 200, { colony: null });
@@ -334,7 +379,7 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
 
         let unseen: number[] = [];
         let posts = rawPosts;
-        if (convMember && convMember.role !== "coordinator" && convMember.role !== "monitor" && convMember.role !== "narrator") {
+        if (convMember && !isGlobalReaderRole(convMember.role)) {
           const allowedChannels = new Set(deps.db.getMemberChannels(colony.id, convMember.id));
           unseen = rawPosts
             .filter((p) => p.channel !== "main" && !allowedChannels.has(p.channel))
@@ -365,9 +410,48 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
           }
         }
 
+        const stallTimeoutMs = deps.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
+        const stallMinutes = Math.max(1, Math.round(stallTimeoutMs / 60_000));
+        const now = Date.now();
+        const systemAttention: Array<{ id: string; member: string; kind: "quota" | "error" | "stuck"; detail: string }> = [];
+        if (colony.status === "running") {
+          for (const m of members) {
+            if (m.state === "killed" || isGlobalReaderRole(m.role)) continue;
+            if (m.paused_quota === 1) {
+              systemAttention.push({
+                id: `sys-${m.name}-quota`,
+                member: m.name,
+                kind: "quota",
+                detail: m.last_error || "Paused on provider quota/rate limit",
+              });
+            } else if (m.last_error) {
+              systemAttention.push({
+                id: `sys-${m.name}-error`,
+                member: m.name,
+                kind: "error",
+                detail: m.last_error,
+              });
+            }
+            if (m.state === "working" && now - m.last_active_at >= stallTimeoutMs) {
+              systemAttention.push({
+                id: `sys-${m.name}-stuck`,
+                member: m.name,
+                kind: "stuck",
+                detail: `Working without activity for over ${stallMinutes}m`,
+              });
+            }
+          }
+        }
+
+        const effectiveWorkspaceRoot =
+          deps.workspaceRoot ?? members.find((m) => m.role === "coordinator")?.workspace_dir;
+        const frames = effectiveWorkspaceRoot ? extractScreenshotFrames(posts, effectiveWorkspaceRoot) : [];
+
         const catalog = await deps.getAvailableModels();
         const colonyDir = deps.db.getColonyDir(colony.id);
-        const files = readColonyFileSnapshot(colonyDir);
+        const files = omitRaw
+          ? { view: readColonyViewSnapshot(colonyDir), raw: null }
+          : readColonyFileSnapshot(colonyDir);
         const planJson = readJsonFileSafe(join(colonyDir, "plan.json"));
         const effectivePlan =
           planJson ??
@@ -392,7 +476,7 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
           graphTab: true,
           rawTab: true,
           builtinOverview: true,
-          systemAttention: [],
+          systemAttention,
           channels: channels.filter((c) => c.name !== "main"),
           tasks: dbTasks.map((t) => ({
             id: t.id,
@@ -428,31 +512,14 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
             lastReadSeq: m.last_read_seq,
             lastPostSeq: m.last_post_seq,
           })),
-          messages: posts.map((p) => {
-            const mentions = safeParseStringArray(p.mentions_json);
-            const channelMentions = safeParseStringArray(p.channel_mentions_json);
-            return {
-              seq: p.colony_seq,
-              channel: p.channel,
-              agent: p.author_name,
-              author: p.author_name,
-              mentions,
-              via_channel: channelMentions,
-              channelMentions,
-              all: p.is_all === 1,
-              isAll: p.is_all === 1,
-              text: p.body,
-              ts: p.created_at,
-              time: new Date(p.created_at).toISOString(),
-            };
-          }),
+          messages: posts.map(formatBoardMessage),
           edges: Array.from(edgeMap.values()),
           view: files.view,
           plan: effectivePlan,
           dir: colonyDir,
           raw: files.raw,
           urlHosts: [...DEFAULT_URL_HOSTS],
-          frames: [],
+          frames,
           availableModels: catalog.models,
           roleModels: deps.getRoleModelDefaults(),
         };
@@ -467,6 +534,104 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
           });
         }
         return sendJson(res, 200, { ...payload, etag });
+      }
+
+      if (req.method === "GET" && reqUrl.pathname === "/api/colony/raw") {
+        if (!hasValidAuth(req, token)) {
+          return sendJson(res, 401, { ok: false, error: "Unauthorized" });
+        }
+        const { colony } = resolveColonyAndMember(deps.db, reqUrl.searchParams);
+        if (!colony) {
+          return sendJson(res, 200, { colony: null, raw: null });
+        }
+        const colonyDir = deps.db.getColonyDir(colony.id);
+        return sendJson(res, 200, { colony: colony.id, raw: readColonyRawSnapshot(colonyDir) });
+      }
+
+      if (req.method === "GET" && reqUrl.pathname === "/api/colony/messages") {
+        if (!hasValidAuth(req, token)) {
+          return sendJson(res, 401, { ok: false, error: "Unauthorized" });
+        }
+        const beforeSeq = parsePositiveInt(reqUrl.searchParams.get("beforeSeq"));
+        if (beforeSeq === null) {
+          return sendJson(res, 400, { ok: false, error: "beforeSeq must be a positive integer" });
+        }
+        const rawLimit = reqUrl.searchParams.get("limit");
+        const parsedLimit = rawLimit !== null ? Number(rawLimit) : 100;
+        const limit = Number.isFinite(parsedLimit)
+          ? Math.min(200, Math.max(1, Math.trunc(parsedLimit)))
+          : 100;
+
+        const { colony, convMember } = resolveColonyAndMember(deps.db, reqUrl.searchParams);
+        if (!colony) {
+          return sendJson(res, 200, { colony: null, messages: [], hasMore: false });
+        }
+
+        const allowedChannels =
+          convMember && !isGlobalReaderRole(convMember.role)
+            ? new Set(deps.db.getMemberChannels(colony.id, convMember.id))
+            : null;
+
+        let posts: BoardPostRow[];
+        let hasMore: boolean;
+        if (!allowedChannels) {
+          const page = deps.db.getPostsBefore(colony.id, beforeSeq, limit);
+          posts = page.posts;
+          hasMore = page.hasMore;
+        } else {
+          const matched: BoardPostRow[] = [];
+          let cursor = beforeSeq;
+          const batchSize = Math.min(200, Math.max(limit, 50));
+          while (matched.length < limit + 1) {
+            const page = deps.db.getPostsBefore(colony.id, cursor, batchSize);
+            if (page.posts.length === 0) break;
+            for (let i = page.posts.length - 1; i >= 0; i--) {
+              const post = page.posts[i];
+              if (post.channel === "main" || allowedChannels.has(post.channel)) {
+                matched.push(post);
+                if (matched.length === limit + 1) break;
+              }
+            }
+            if (matched.length >= limit + 1 || !page.hasMore) break;
+            cursor = page.posts[0].colony_seq;
+          }
+          hasMore = matched.length > limit;
+          posts = (hasMore ? matched.slice(0, limit) : matched).reverse();
+        }
+
+        return sendJson(res, 200, {
+          colony: colony.id,
+          messages: posts.map(formatBoardMessage),
+          hasMore,
+        });
+      }
+
+      if (req.method === "GET" && reqUrl.pathname === "/api/frame") {
+        if (!hasValidAuth(req, token)) {
+          return sendJson(res, 401, { ok: false, error: "Unauthorized" });
+        }
+        const pathParam = reqUrl.searchParams.get("path");
+        if (!pathParam) {
+          return sendJson(res, 400, { ok: false, error: "Missing path query parameter" });
+        }
+        const { colony } = resolveColonyAndMember(deps.db, reqUrl.searchParams);
+        const effectiveWorkspaceRoot =
+          deps.workspaceRoot ??
+          (colony ? deps.db.listMembers(colony.id, true).find((m) => m.role === "coordinator")?.workspace_dir : undefined);
+        const frame = effectiveWorkspaceRoot ? readColonyFrame(effectiveWorkspaceRoot, pathParam) : null;
+        if (!frame) {
+          res.writeHead(404, BASE_RESPONSE_HEADERS);
+          res.end("Not found");
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": frame.mime,
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "no-store",
+          ...BASE_RESPONSE_HEADERS,
+        });
+        res.end(frame.bytes);
+        return;
       }
 
       if (req.method === "POST" && (reqUrl.pathname === "/api/member/model" || reqUrl.pathname === "/api/role-models")) {

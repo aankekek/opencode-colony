@@ -1,11 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { startBoardServer, synthesizeColonyPlan, TOKEN_COOKIE } from "../src/board/server.js";
-import { RAW_TAIL_BYTES, VIEW_MAX_BYTES } from "../src/board/snapshot.js";
+import {
+  extractScreenshotFrames,
+  MAX_FRAMES,
+  RAW_TAIL_BYTES,
+  VIEW_MAX_BYTES,
+} from "../src/board/snapshot.js";
 import { openSqliteDatabase, ColonyBoardDB } from "../src/storage/db.js";
 
 /**
@@ -652,5 +657,38 @@ describe("board token exchange", () => {
     expect(appJs).toContain("Showing final state (colony stopped)");
     expect(stylesCss).toContain(".pill-btn.completed.on .live-dot { background: var(--sw-fg-muted); }");
     expect(stylesCss).toContain(".pill-btn.completed.on .live-dot::after { display: none; animation: none; }");
+  });
+
+  test("extractScreenshotFrames deduplicates, ignores fenced blocks, and caps at MAX_FRAMES", () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-frames-contract-"));
+    try {
+      const shots = join(dir, "shots");
+      mkdirSync(shots, { recursive: true });
+      const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const posts: Array<{ colony_seq: number; body: string }> = [];
+      for (let i = 1; i <= MAX_FRAMES + 4; i++) {
+        writeFileSync(join(shots, `f${i}.png`), png);
+        posts.push({ colony_seq: i, body: `Screenshot: shots/f${i}.png | Frame ${i}` });
+      }
+      // Duplicate path with newer seq updates caption & moves to end
+      posts.push({ colony_seq: MAX_FRAMES + 5, body: "Screenshot: shots/f5.png | Updated frame 5" });
+      // Fenced code block must be ignored
+      writeFileSync(join(shots, "ignored.png"), png);
+      posts.push({
+        colony_seq: MAX_FRAMES + 6,
+        body: "~~~\nScreenshot: shots/ignored.png | Fenced\n~~~",
+      });
+
+      const frames = extractScreenshotFrames(posts, dir);
+      expect(frames).toHaveLength(MAX_FRAMES);
+      expect(frames[frames.length - 1]).toEqual({
+        path: "/shots/f5.png",
+        seq: MAX_FRAMES + 5,
+        caption: "Updated frame 5",
+      });
+      expect(frames.some((f) => f.path === "/shots/ignored.png")).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

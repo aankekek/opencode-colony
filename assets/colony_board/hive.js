@@ -1156,8 +1156,8 @@
       attention, workstreams, members,
       source: snap.source && typeof snap.source==='object' ? snap.source : null,
       // Progress reel (UI work only): frames the narrator picked; images come from /api/frame.
-      reel: (()=>{ const fr=(vj.reel && Array.isArray(vj.reel.frames) && vj.reel.frames.length) ? vj.reel.frames : (Array.isArray(snap.frames) ? snap.frames : []); const conv=snap.conversationId||''; const tok=new URLSearchParams(location.search).get('token')||'';
-        const out=fr.filter(f=>f && typeof f.path==='string' && f.path.startsWith('/')).slice(0,40).map(f=>({ src:`/api/frame?conversationId=${encodeURIComponent(conv)}&path=${encodeURIComponent(f.path)}&seq=${Number(f.seq)||0}${tok?`&token=${encodeURIComponent(tok)}`:''}`, seq:Number(f.seq)||0, caption:String(f.caption||'').slice(0,90) }));
+      reel: (()=>{ const fr=(vj.reel && Array.isArray(vj.reel.frames) && vj.reel.frames.length) ? vj.reel.frames : (Array.isArray(snap.frames) ? snap.frames : []); const conv=snap.conversationId||''; const cid=snap.id||snap.colony||''; const tok=new URLSearchParams(location.search).get('token')||'';
+        const out=fr.filter(f=>f && typeof f.path==='string' && f.path.startsWith('/')).slice(0,40).map(f=>({ src:`/api/frame?conversationId=${encodeURIComponent(conv)}${cid?`&colonyId=${encodeURIComponent(cid)}`:''}&path=${encodeURIComponent(f.path)}&seq=${Number(f.seq)||0}${tok?`&token=${encodeURIComponent(tok)}`:''}`, seq:Number(f.seq)||0, caption:String(f.caption||'').slice(0,90) }));
         return out.length>=2 ? out : null; })(),
       goal: vj.goal && typeof vj.goal==='object' && vj.goal.title ? {title:String(vj.goal.title).slice(0,80), line:String(vj.goal.line||'').slice(0,120)} : null,
       fromPlan: !!plan,

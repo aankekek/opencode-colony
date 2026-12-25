@@ -128,6 +128,78 @@ export function findUnansweredMentionTarget(
   return undefined;
 }
 
+/**
+ * Inspects active (non-archived) non-main channels for a post whose waiting or
+ * stopped subscribers have not yet read it.
+ */
+export function findChannelStall(
+  db: ColonyBoardDB,
+  colonyId: string,
+  members: MemberRow[],
+  posts: BoardPostRow[],
+): { channel: string; post: BoardPostRow; waitingSubscribers: string[] } | undefined {
+  if (typeof db.listChannels !== "function" || typeof db.getMemberChannels !== "function") {
+    return undefined;
+  }
+
+  const activeChannels = db
+    .listChannels(colonyId)
+    .filter((ch) => !ch.archived && ch.name !== "main");
+  if (activeChannels.length === 0) return undefined;
+
+  const candidateMembers = members.filter(
+    (m) =>
+      m.role !== "coordinator" &&
+      m.role !== "monitor" &&
+      m.role !== "narrator" &&
+      (m.state === "waiting" || m.state === "stopped"),
+  );
+  if (candidateMembers.length === 0) return undefined;
+
+  const memberChannels = new Map<string, string[]>();
+  const getChannels = (memberId: string): string[] => {
+    let list = memberChannels.get(memberId);
+    if (!list) {
+      list = db.getMemberChannels(colonyId, memberId);
+      memberChannels.set(memberId, list);
+    }
+    return list;
+  };
+
+  let best: { channel: string; post: BoardPostRow; waitingSubscribers: string[] } | undefined;
+
+  for (const ch of activeChannels) {
+    let latestChannelPost: BoardPostRow | undefined;
+    for (let i = posts.length - 1; i >= 0; i--) {
+      const p = posts[i];
+      if (p.channel !== ch.name) continue;
+      if (p.author_name === "monitor" || p.author_name === "narrator") continue;
+      if (!latestChannelPost || p.colony_seq > latestChannelPost.colony_seq) {
+        latestChannelPost = p;
+      }
+    }
+    if (!latestChannelPost) continue;
+
+    const waitingSubscribers: string[] = [];
+    for (const m of candidateMembers) {
+      if (m.name === latestChannelPost.author_name) continue;
+      if (m.last_read_seq >= latestChannelPost.colony_seq) continue;
+      if (!getChannels(m.id).includes(ch.name)) continue;
+      waitingSubscribers.push(m.name);
+    }
+
+    if (waitingSubscribers.length > 0 && (!best || latestChannelPost.colony_seq > best.post.colony_seq)) {
+      best = {
+        channel: ch.name,
+        post: latestChannelPost,
+        waitingSubscribers,
+      };
+    }
+  }
+
+  return best;
+}
+
 export function startStallMonitor(
   db: ColonyBoardDB,
   config: MonitorConfig,
@@ -220,6 +292,7 @@ export function startStallMonitor(
             unanswered && (unanswered.member.track_status === "open" || (unanswered.member.role === "verifier" && !hasPass))
               ? unanswered
               : undefined;
+          const channelStall = !anyWorking ? findChannelStall(db, colony.id, members, windowPosts) : undefined;
 
           let nudgeMessage: string;
           if (coverageDue) {
@@ -239,7 +312,11 @@ export function startStallMonitor(
             latestPost.author_name !== coordinator.name &&
             latestPost.colony_seq > coordinator.last_read_seq
           ) {
-            nudgeMessage = `@coordinator [stall] #${latestPost.colony_seq} (from @${latestPost.author_name}) is unread; all members are waiting.`;
+            const latestMentions = safeParseMentions(latestPost.mentions_json);
+            const resultToNobody = latestMentions.length === 0 && latestPost.is_all === 0;
+            nudgeMessage = resultToNobody
+              ? `@coordinator [stall] #${latestPost.colony_seq} (from @${latestPost.author_name}) posted a result without @mentioning anyone and is unread; all members are waiting.`
+              : `@coordinator [stall] #${latestPost.colony_seq} (from @${latestPost.author_name}) is unread; all members are waiting.`;
           } else if (actionableUnanswered) {
             const prevPing = pingedUnanswered.get(colony.id);
             const alreadyPinged =
@@ -254,6 +331,8 @@ export function startStallMonitor(
               });
               nudgeMessage = `@${actionableUnanswered.member.name} [stall] #${actionableUnanswered.mentionPost.colony_seq} is waiting on your reply (last_post_seq=${actionableUnanswered.member.last_post_seq}). Please respond or post [blocked] to @coordinator.`;
             }
+          } else if (channelStall) {
+            nudgeMessage = `@coordinator [stall] Channel #${channelStall.channel} stalled: #${channelStall.post.colony_seq} (from @${channelStall.post.author_name}) is unread by waiting subscriber(s) (${channelStall.waitingSubscribers.map((n) => "@" + n).join(", ")}).`;
           } else if (openWorkers.length > 0) {
             const summary = openWorkers
               .map((w: MemberRow) => `@${w.name} (${w.paused_quota ? "paused_quota" : w.state})`)

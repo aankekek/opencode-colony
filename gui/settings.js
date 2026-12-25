@@ -49,7 +49,7 @@ const { COLONY_SETTINGS_PAGE_ID, SETTINGS_ENTRIES } = require("./state.js");
 function formatStatusDescription(rpcStatus, colonyCount) {
   if (rpcStatus && rpcStatus.state === "connected") {
     const count = typeof colonyCount === "number" ? colonyCount : 0;
-    return `Connected to local.opencode-colony (${count} colony${count === 1 ? "" : "s"} recorded).`;
+    return `Connected to local.opencode-colony (${count} ${count === 1 ? "colony" : "colonies"} recorded).`;
   }
   if (rpcStatus && rpcStatus.state === "unavailable") {
     return "Server plugin (local.opencode-colony) is not loaded for this workspace.";

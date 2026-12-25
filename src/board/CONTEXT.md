@@ -4,8 +4,8 @@ Serves the browser/embedded Colony Board UI (`assets/colony_board/`) on `127.0.0
 
 | File | Contract |
 | --- | --- |
-| [server.ts](server.ts) | `startBoardServer()`, `TOKEN_COOKIE`; serves `/api/colony` (ETag + channel filtering), `POST /api/member/model`, `POST /api/role-models`, `/preload.js`, and allowlisted static assets from `../../assets/colony_board`; re-exports `synthesizeColonyPlan` |
-| [snapshot.ts](snapshot.ts) | Sole owner of `view` (`view.json`, `view.html`, 64 KiB cap) and `raw` (`board.jsonl`, `members.json`, 64 KiB tail) snapshot fields; exports `DEFAULT_URL_HOSTS = ["docs.google.com"]` |
+| [server.ts](server.ts) | `startBoardServer()`, `TOKEN_COOKIE`; serves `/api/colony` (ETag, `omitRaw=1`, live `systemAttention`, screenshot `frames`, channel filtering), `/api/colony/raw`, `/api/colony/messages`, `/api/frame`, `POST /api/member/model`, `POST /api/role-models`, `/preload.js`, and allowlisted static assets from `../../assets/colony_board`; re-exports `synthesizeColonyPlan` |
+| [snapshot.ts](snapshot.ts) | Sole owner of `view` (`view.json`, `view.html`, 64 KiB cap), `raw` (`board.jsonl`, `members.json`, 64 KiB tail), and workspace-contained screenshot `frames` (`extractScreenshotFrames`, `readColonyFrame`, 10 MiB cap); exports `DEFAULT_URL_HOSTS = ["docs.google.com"]` |
 | [plan-synthesis.ts](plan-synthesis.ts) | `synthesizeColonyPlan()` — builds Hive `goal`, `threads`, and `tasks` titles from DB rows and board posts when `plan.json` does not exist |
 
 ## Security & Boundaries

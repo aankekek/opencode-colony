@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -506,5 +506,312 @@ describe("board-server", () => {
     expect(src).toMatch(/finally\s*\{[^}]*setTimeout\(\s*poll\s*,/);
     // and overlapping invocations are guarded
     expect(src).toMatch(/pollInFlight/);
+  });
+
+  test("populates live systemAttention (quota, error, stuck) with stable ETag across rapid polls", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-attn-"));
+    const { db, sqlite, deps } = await createTestDeps(dir);
+    deps.stallTimeoutMs = 120_000;
+    const { colony } = db.createColonyWithCoordinator({
+      title: "Attention Colony",
+      objective: "Verify systemAttention",
+      coordinatorSessionId: "sess-coord",
+      workspaceDir: dir,
+    });
+    const wQuota = db.insertMember({
+      colonyId: colony.id,
+      name: "w-quota",
+      sessionId: "sess-q",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "quota test",
+      channels: ["main"],
+    });
+    const wErr = db.insertMember({
+      colonyId: colony.id,
+      name: "w-err",
+      sessionId: "sess-e",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "err test",
+      channels: ["main"],
+    });
+    const wStuck = db.insertMember({
+      colonyId: colony.id,
+      name: "w-stuck",
+      sessionId: "sess-s",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "stuck test",
+      channels: ["main"],
+    });
+    const wKilled = db.insertMember({
+      colonyId: colony.id,
+      name: "w-killed",
+      sessionId: "sess-k",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "killed test",
+      channels: ["main"],
+    });
+
+    const staleAt = Date.now() - 5 * 60_000;
+    sqlite
+      .prepare(`UPDATE members SET paused_quota = 1, last_error = ? WHERE id = ?`)
+      .run("Rate limited 429", wQuota.id);
+    sqlite
+      .prepare(`UPDATE members SET last_error = ? WHERE id = ?`)
+      .run("Tool crash", wErr.id);
+    sqlite
+      .prepare(`UPDATE members SET state = 'working', last_active_at = ? WHERE id = ?`)
+      .run(staleAt, wStuck.id);
+    sqlite
+      .prepare(`UPDATE members SET state = 'killed', last_error = ? WHERE id = ?`)
+      .run("Should be ignored", wKilled.id);
+
+    const handle = await startBoardServer(deps, 0);
+    const headers = { Authorization: `Bearer ${handle.token}` };
+    try {
+      const r1 = await fetch(`http://127.0.0.1:${handle.port}/api/colony`, { headers });
+      expect(r1.status).toBe(200);
+      const d1 = (await r1.json()) as {
+        etag: string;
+        systemAttention: Array<{ id: string; member: string; kind: string; detail: string }>;
+      };
+      expect(d1.systemAttention).toEqual([
+        { id: "sys-w-quota-quota", member: "w-quota", kind: "quota", detail: "Rate limited 429" },
+        { id: "sys-w-err-error", member: "w-err", kind: "error", detail: "Tool crash" },
+        { id: "sys-w-stuck-stuck", member: "w-stuck", kind: "stuck", detail: "Working without activity for over 2m" },
+      ]);
+
+      const r2 = await fetch(`http://127.0.0.1:${handle.port}/api/colony?etag=${d1.etag}`, { headers });
+      expect(r2.status).toBe(200);
+      const d2 = (await r2.json()) as { unchanged?: boolean; etag: string };
+      expect(d2.unchanged).toBe(true);
+      expect(d2.etag).toBe(d1.etag);
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("supports omitRaw=1 on /api/colony and authenticated lazy /api/colony/raw", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-raw-"));
+    const { db, sqlite, deps } = await createTestDeps(dir);
+    const { colony } = db.createColonyWithCoordinator({
+      title: "Raw Colony",
+      objective: "Test lazy raw loading",
+      coordinatorSessionId: "sess-coord",
+      workspaceDir: dir,
+    });
+    const colonyDir = db.getColonyDir(colony.id);
+    writeFileSync(join(colonyDir, "view.json"), JSON.stringify({ headline: "hello" }), "utf8");
+    db.addPost({
+      colonyId: colony.id,
+      channel: "main",
+      authorName: "coordinator",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "raw-marker-post",
+    });
+
+    const handle = await startBoardServer(deps, 0);
+    const base = `http://127.0.0.1:${handle.port}`;
+    const headers = { Authorization: `Bearer ${handle.token}` };
+    try {
+      const omitRes = await fetch(`${base}/api/colony?omitRaw=1`, { headers });
+      expect(omitRes.status).toBe(200);
+      const omitData = (await omitRes.json()) as { raw: unknown; view: { exists: boolean } };
+      expect(omitData.raw).toBeNull();
+      expect(omitData.view.exists).toBe(true);
+
+      const fullRes = await fetch(`${base}/api/colony`, { headers });
+      const fullData = (await fullRes.json()) as { raw: { board: string; members: string; view: string } };
+      expect(fullData.raw.board).toContain("raw-marker-post");
+      expect(fullData.raw.view).toContain("hello");
+
+      const unauthRaw = await fetch(`${base}/api/colony/raw`);
+      expect(unauthRaw.status).toBe(401);
+
+      const rawRes = await fetch(`${base}/api/colony/raw`, { headers });
+      expect(rawRes.status).toBe(200);
+      const rawData = (await rawRes.json()) as { colony: string; raw: { board: string; members: string; view: string } };
+      expect(rawData.colony).toBe(colony.id);
+      expect(rawData.raw.board).toContain("raw-marker-post");
+      expect(rawData.raw.view).toContain("hello");
+      expect(JSON.parse(rawData.raw.members).members.coordinator).toBeDefined();
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("paginates /api/colony/messages with auth, validation, and channel visibility", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-pages-"));
+    const { db, sqlite, deps } = await createTestDeps(dir);
+    const { colony } = db.createColonyWithCoordinator({
+      title: "Paging Colony",
+      objective: "Test /api/colony/messages",
+      coordinatorSessionId: "sess-coord",
+      workspaceDir: dir,
+    });
+    db.insertMember({
+      colonyId: colony.id,
+      name: "w-scoped",
+      sessionId: "sess-scoped",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "scoped worker",
+      channels: ["main"],
+    });
+    db.createChannel(colony.id, "secret", "Private topic", "coordinator");
+
+    for (let i = 1; i <= 6; i++) {
+      db.addPost({
+        colonyId: colony.id,
+        channel: i === 2 || i === 4 ? "secret" : "main",
+        authorName: "coordinator",
+        mentions: [],
+        channelMentions: [],
+        isAll: false,
+        body: `msg-${i}`,
+      });
+    }
+
+    const handle = await startBoardServer(deps, 0);
+    const base = `http://127.0.0.1:${handle.port}`;
+    const headers = { Authorization: `Bearer ${handle.token}` };
+    try {
+      expect((await fetch(`${base}/api/colony/messages?beforeSeq=5`)).status).toBe(401);
+      expect((await fetch(`${base}/api/colony/messages`, { headers })).status).toBe(400);
+      expect((await fetch(`${base}/api/colony/messages?beforeSeq=0`, { headers })).status).toBe(400);
+      expect((await fetch(`${base}/api/colony/messages?beforeSeq=abc`, { headers })).status).toBe(400);
+
+      // Global view sees all channels
+      const globalRes = await fetch(`${base}/api/colony/messages?beforeSeq=6&limit=3`, { headers });
+      expect(globalRes.status).toBe(200);
+      const globalData = (await globalRes.json()) as {
+        colony: string;
+        hasMore: boolean;
+        messages: Array<{ seq: number; channel: string; text: string }>;
+      };
+      expect(globalData.colony).toBe(colony.id);
+      expect(globalData.messages.map((m) => m.seq)).toEqual([3, 4, 5]);
+      expect(globalData.hasMore).toBe(true);
+
+      // Scoped worker only sees main (seqs 1, 3, 5 before 6)
+      const scopedRes = await fetch(
+        `${base}/api/colony/messages?beforeSeq=6&limit=2&conversationId=sess-scoped`,
+        { headers },
+      );
+      expect(scopedRes.status).toBe(200);
+      const scopedData = (await scopedRes.json()) as {
+        hasMore: boolean;
+        messages: Array<{ seq: number; channel: string }>;
+      };
+      expect(scopedData.messages.map((m) => m.seq)).toEqual([3, 5]);
+      expect(scopedData.hasMore).toBe(true);
+
+      const scopedEndRes = await fetch(
+        `${base}/api/colony/messages?beforeSeq=3&limit=2&conversationId=sess-scoped`,
+        { headers },
+      );
+      const scopedEnd = (await scopedEndRes.json()) as {
+        hasMore: boolean;
+        messages: Array<{ seq: number }>;
+      };
+      expect(scopedEnd.messages.map((m) => m.seq)).toEqual([1]);
+      expect(scopedEnd.hasMore).toBe(false);
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("extracts safe screenshot frames and serves /api/frame with auth and nosniff", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-frames-"));
+    const { db, sqlite, deps } = await createTestDeps(dir);
+    deps.workspaceRoot = dir;
+
+    const shotsDir = join(dir, "shots");
+    mkdirSync(shotsDir, { recursive: true });
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00]);
+    writeFileSync(join(shotsDir, "step1.png"), pngBytes);
+    writeFileSync(join(shotsDir, "fenced.png"), pngBytes);
+    writeFileSync(join(shotsDir, "notes.txt"), "not an image", "utf8");
+    writeFileSync(join(dir, ".git", "x.png"), pngBytes);
+
+    const { colony } = db.createColonyWithCoordinator({
+      title: "Frame Colony",
+      objective: "Test Screenshot Progress Reel",
+      coordinatorSessionId: "sess-coord",
+      workspaceDir: dir,
+    });
+    db.addPost({
+      colonyId: colony.id,
+      channel: "main",
+      authorName: "coordinator",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: [
+        "Initial render:",
+        "Screenshot: shots/step1.png | First view",
+        "```md",
+        "Screenshot: shots/fenced.png | Inside fence",
+        "```",
+        "Screenshot: ../../etc/passwd | Escape",
+        "Screenshot: .git/x.png | Protected",
+        "Screenshot: shots/notes.txt | Wrong extension",
+      ].join("\n"),
+    });
+
+    const handle = await startBoardServer(deps, 0);
+    const base = `http://127.0.0.1:${handle.port}`;
+    const headers = { Authorization: `Bearer ${handle.token}` };
+    try {
+      const snapRes = await fetch(`${base}/api/colony`, { headers });
+      const snap = (await snapRes.json()) as { frames: Array<{ path: string; seq: number; caption: string }> };
+      expect(snap.frames).toEqual([
+        { path: "/shots/step1.png", seq: 1, caption: "First view" },
+      ]);
+
+      // Auth required
+      expect((await fetch(`${base}/api/frame?path=/shots/step1.png`)).status).toBe(401);
+      // Missing path -> 400
+      expect((await fetch(`${base}/api/frame`, { headers })).status).toBe(400);
+
+      // Valid frame -> 200 image/png + nosniff
+      const okRes = await fetch(`${base}/api/frame?path=${encodeURIComponent("/shots/step1.png")}`, { headers });
+      expect(okRes.status).toBe(200);
+      expect(okRes.headers.get("content-type")).toBe("image/png");
+      expect(okRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(Buffer.from(await okRes.arrayBuffer())).toEqual(pngBytes);
+
+      // Traversal, protected, non-image -> 404
+      for (const bad of ["../../etc/passwd", "//evil/share/a.png", ".git/x.png", "shots/notes.txt", "shots/missing.png"]) {
+        const res = await fetch(`${base}/api/frame?path=${encodeURIComponent(bad)}`, { headers });
+        expect(res.status).toBe(404);
+      }
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

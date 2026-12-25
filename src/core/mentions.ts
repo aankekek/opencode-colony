@@ -7,17 +7,55 @@ export interface ParsedMentions {
   isAll: boolean;
 }
 
+function parseFenceLine(line: string): { char: "`" | "~"; length: number; info: string } | null {
+  const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!m) return null;
+  const marker = m[1];
+  const char = marker[0] as "`" | "~";
+  const info = m[2];
+  // Per CommonMark, backtick fence info strings cannot contain backticks.
+  if (char === "`" && info.includes("`")) return null;
+  return { char, length: marker.length, info };
+}
+
+/**
+ * Strips CommonMark fenced code blocks (backtick or tilde fences, 0-3 leading spaces)
+ * while leaving inline code spans untouched.
+ */
+export function stripFencedCodeBlocks(text: string): string {
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let open: { char: "`" | "~"; length: number } | null = null;
+  for (const line of lines) {
+    const cleanLine = line.endsWith("\r") ? line.slice(0, -1) : line;
+    const fence = parseFenceLine(cleanLine);
+    if (open) {
+      if (fence && fence.char === open.char && fence.length >= open.length && fence.info.trim() === "") {
+        open = null;
+      }
+      continue;
+    }
+    if (fence) {
+      open = { char: fence.char, length: fence.length };
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
 /**
  * Parses @name, @prefix, @all/@everyone, and @#channel from post text.
  */
 export function parseMentionsFromText(text: string): ParsedMentions {
+  const scanText = stripFencedCodeBlocks(text);
   const memberMentions = new Set<string>();
   const channelMentions = new Set<string>();
   let isAll = false;
 
   const chanRegex = /(?:^|[\s(])@#([a-zA-Z0-9_-]{1,32})\b/g;
   let m: RegExpExecArray | null;
-  while ((m = chanRegex.exec(text)) !== null) {
+  while ((m = chanRegex.exec(scanText)) !== null) {
     const ch = m[1].toLowerCase();
     if (ch === "main") {
       throw new Error(`@#main is not allowed; use @all to address everyone.`);
@@ -26,7 +64,7 @@ export function parseMentionsFromText(text: string): ParsedMentions {
   }
 
   const userRegex = /(?:^|[\s([*`'"/])@([a-zA-Z0-9_-]{1,32})(?=$|[\s,.:;!?)\]*`'"—–/])/g;
-  while ((m = userRegex.exec(text)) !== null) {
+  while ((m = userRegex.exec(scanText)) !== null) {
     const name = m[1].toLowerCase();
     if (name === "all" || name === "everyone") {
       isAll = true;

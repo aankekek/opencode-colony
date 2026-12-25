@@ -577,6 +577,7 @@ function registerOnboardingDialog(opts) {
       roleModelsFallback = undefined;
       stepIndex = -1;
       selections = createDefaultSelections();
+      modelPicker.close();
       Dialog.Open("colony-onboarding");
       redraw();
       void loadInitialConfig();

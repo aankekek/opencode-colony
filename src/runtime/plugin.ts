@@ -761,6 +761,7 @@ export const colonyRuntimePlugin = Plugin.define({
       channels?: string[];
       ownedGlobs?: string[];
       groupPrefix?: string | null;
+      shard?: { index: number; total: number; groupPrefix: string };
     }) {
       const cleanName = validateMemberName(args.name, args.role);
       const spawnKey = `${args.colonyId}:${cleanName}`;
@@ -783,6 +784,10 @@ export const colonyRuntimePlugin = Plugin.define({
         }
 
         const wsMode: WorkspaceMode = args.workspace ?? "inherit";
+        const effectiveRepoRoot =
+          wsMode === "inherit" && args.caller.role === "worker" && args.caller.workspace_dir
+            ? args.caller.workspace_dir
+            : canonicalWorkspaceRoot;
         const ownedGlobs = args.role === "worker" ? (args.ownedGlobs ?? []) : [];
         if (wsMode !== "inherit" && ownedGlobs.length > 0) {
           throw new Error(
@@ -867,7 +872,7 @@ export const colonyRuntimePlugin = Plugin.define({
               : undefined;
           provisioned = provisionMemberWorkspace({
             mode: wsMode,
-            repoRoot: canonicalWorkspaceRoot,
+            repoRoot: effectiveRepoRoot,
             dataDir,
             colonyId: args.colonyId,
             memberName: cleanName,
@@ -906,7 +911,7 @@ export const colonyRuntimePlugin = Plugin.define({
               : undefined;
           provisioned = provisionMemberWorkspace({
             mode: wsMode,
-            repoRoot: canonicalWorkspaceRoot,
+            repoRoot: effectiveRepoRoot,
             dataDir,
             colonyId: args.colonyId,
             memberName: cleanName,
@@ -999,6 +1004,7 @@ export const colonyRuntimePlugin = Plugin.define({
           workspaceDir: provisioned.dir,
           ownedGlobs,
           channels,
+          ...(args.shard ? { shard: args.shard } : {}),
         });
 
         await ctx.session.prompt({
@@ -1230,6 +1236,8 @@ export const colonyRuntimePlugin = Plugin.define({
               persistRoleModels();
             },
             getRoleModelDefaults: () => ({ ...roleModels }),
+            stallTimeoutMs: options.stallTimeoutMs ?? 120_000,
+            workspaceRoot: canonicalWorkspaceRoot,
           },
           options.boardPort ?? 0,
         );

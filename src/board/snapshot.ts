@@ -1,5 +1,7 @@
 import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { extname, join } from "node:path";
+import { stripFencedCodeBlocks } from "../core/mentions.js";
+import { resolveSafeWorkspacePath } from "../core/security.js";
 
 /**
  * The board pane's file snapshot.
@@ -21,6 +23,26 @@ export const VIEW_MAX_BYTES = 64 * 1024;
 
 /** Bytes of board.jsonl kept for the Raw tab (the newest posts). */
 export const RAW_TAIL_BYTES = 64 * 1024;
+
+/** Maximum size for a single screenshot reel frame served by `/api/frame`. */
+export const MAX_FRAME_BYTES = 10 * 1024 * 1024;
+
+/** Maximum number of frames returned in the screenshot progress reel. */
+export const MAX_FRAMES = 24;
+
+/** Allowed image extensions for screenshot progress reel frames. */
+export const FRAME_MIME_TYPES: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+};
+
+export interface ScreenshotFrame {
+  path: string;
+  seq: number;
+  caption: string;
+}
 
 /**
  * Hosts a narrator `url` action may open. The sidecar starts from this list and
@@ -136,35 +158,158 @@ function htmlErrorOf(file: CachedFile): ViewHtmlError {
 }
 
 /**
+ * Read the narrator view files (`view.json` / `view.html`) for one colony directory.
+ *
+ * Never throws: an unreadable or oversized file degrades to the error codes the
+ * pane already knows how to display.
+ */
+export function readColonyViewSnapshot(colonyDir: string): ColonyViewSnapshot {
+  const viewJsonFile = readCached(join(colonyDir, "view.json"), VIEW_MAX_BYTES);
+  const viewHtmlFile = readCached(join(colonyDir, "view.html"), VIEW_MAX_BYTES);
+  const { json, jsonError } = parseViewJson(viewJsonFile);
+  const htmlError = htmlErrorOf(viewHtmlFile);
+
+  return {
+    exists: viewJsonFile.size >= 0 || viewHtmlFile.size >= 0,
+    dir: colonyDir,
+    source: "colony",
+    json,
+    jsonMtime: viewJsonFile.size < 0 ? 0 : viewJsonFile.mtime,
+    jsonError,
+    html: htmlError ? null : viewHtmlFile.text,
+    htmlKey: viewHtmlFile.size < 0 ? "" : `${colonyDir}|${viewHtmlFile.mtime}:${viewHtmlFile.size}`,
+    htmlMtime: viewHtmlFile.size < 0 ? 0 : viewHtmlFile.mtime,
+    htmlError,
+  };
+}
+
+/**
+ * Read the raw mirror files (`board.jsonl`, `members.json`, `view.json`) for one colony directory.
+ *
+ * Never throws: unreadable or oversized files degrade to empty strings.
+ */
+export function readColonyRawSnapshot(colonyDir: string): ColonyRawSnapshot {
+  const viewJsonFile = readCached(join(colonyDir, "view.json"), VIEW_MAX_BYTES);
+  const membersFile = readCached(join(colonyDir, "members.json"), VIEW_MAX_BYTES);
+  return {
+    board: readTail(join(colonyDir, "board.jsonl"), RAW_TAIL_BYTES),
+    members: membersFile.text ?? "",
+    view: viewJsonFile.text ?? "",
+  };
+}
+
+/**
  * Read the narrator files and the raw mirrors for one colony directory.
  *
  * Never throws: an unreadable or oversized file degrades to the error codes the
  * pane already knows how to display.
  */
 export function readColonyFileSnapshot(colonyDir: string): ColonyFileSnapshot {
-  const viewJsonFile = readCached(join(colonyDir, "view.json"), VIEW_MAX_BYTES);
-  const viewHtmlFile = readCached(join(colonyDir, "view.html"), VIEW_MAX_BYTES);
-  const membersFile = readCached(join(colonyDir, "members.json"), VIEW_MAX_BYTES);
-  const { json, jsonError } = parseViewJson(viewJsonFile);
-  const htmlError = htmlErrorOf(viewHtmlFile);
-
   return {
-    view: {
-      exists: viewJsonFile.size >= 0 || viewHtmlFile.size >= 0,
-      dir: colonyDir,
-      source: "colony",
-      json,
-      jsonMtime: viewJsonFile.size < 0 ? 0 : viewJsonFile.mtime,
-      jsonError,
-      html: htmlError ? null : viewHtmlFile.text,
-      htmlKey: viewHtmlFile.size < 0 ? "" : `${colonyDir}|${viewHtmlFile.mtime}:${viewHtmlFile.size}`,
-      htmlMtime: viewHtmlFile.size < 0 ? 0 : viewHtmlFile.mtime,
-      htmlError,
-    },
-    raw: {
-      board: readTail(join(colonyDir, "board.jsonl"), RAW_TAIL_BYTES),
-      members: membersFile.text ?? "",
-      view: viewJsonFile.text ?? "",
-    },
+    view: readColonyViewSnapshot(colonyDir),
+    raw: readColonyRawSnapshot(colonyDir),
   };
+}
+
+const SCREENSHOT_LINE_RE = /^\s*Screenshot:\s*([^|\r\n]+?)(?:\s*\|\s*([^\r\n]+))?\s*$/i;
+
+function frameMimeForPath(filePath: string): string | undefined {
+  const ext = extname(filePath).toLowerCase();
+  return Object.prototype.hasOwnProperty.call(FRAME_MIME_TYPES, ext) ? FRAME_MIME_TYPES[ext] : undefined;
+}
+
+/**
+ * Extract valid workspace-relative screenshot frames from board posts.
+ * Skips CommonMark fenced code blocks, invalid/escaping/protected paths,
+ * non-image extensions, non-files, empty files, and files over `MAX_FRAME_BYTES`.
+ * Deduplicates by normalized POSIX path (keeping the newest seq/caption) and
+ * returns at most `MAX_FRAMES` entries in chronological order.
+ */
+export function extractScreenshotFrames(
+  posts: Array<{ colony_seq: number; body: string }>,
+  workspaceRoot: string,
+): ScreenshotFrame[] {
+  if (!workspaceRoot) return [];
+  const byPath = new Map<string, ScreenshotFrame>();
+
+  for (const post of posts) {
+    if (!post.body) continue;
+    const lines = stripFencedCodeBlocks(post.body).split(/\r?\n/);
+
+    for (const line of lines) {
+      const match = SCREENSHOT_LINE_RE.exec(line);
+      if (!match) continue;
+      const rawPath = match[1].trim();
+      const caption = (match[2] ?? "").trim();
+      if (!rawPath) continue;
+
+      let relPath: string;
+      try {
+        relPath = resolveSafeWorkspacePath(workspaceRoot, rawPath);
+      } catch {
+        continue;
+      }
+      if (!relPath || !frameMimeForPath(relPath)) continue;
+
+      const fullPath = join(workspaceRoot, relPath);
+      try {
+        const stat = statSync(fullPath);
+        if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_FRAME_BYTES) continue;
+      } catch {
+        continue;
+      }
+
+      const normalizedPath = `/${relPath.replace(/\\/g, "/").replace(/^\/+/, "")}`;
+      const existing = byPath.get(normalizedPath);
+      if (!existing || post.colony_seq >= existing.seq) {
+        byPath.set(normalizedPath, {
+          path: normalizedPath,
+          seq: post.colony_seq,
+          caption,
+        });
+      }
+    }
+  }
+
+  const ordered = Array.from(byPath.values()).sort((a, b) => a.seq - b.seq);
+  return ordered.length > MAX_FRAMES ? ordered.slice(ordered.length - MAX_FRAMES) : ordered;
+}
+
+/**
+ * Safely read an image frame from inside `workspaceRoot`.
+ * Returns `{ bytes, mime }` or `null` if the path is invalid, escapes the
+ * workspace, uses a disallowed extension, is not a regular file, or exceeds `MAX_FRAME_BYTES`.
+ */
+export function readColonyFrame(
+  workspaceRoot: string,
+  requestedPath: string,
+): { bytes: Buffer; mime: string } | null {
+  if (!workspaceRoot || typeof requestedPath !== "string") return null;
+  const trimmed = requestedPath.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.startsWith("//") || trimmed.includes("\\")) {
+    return null;
+  }
+
+  const relInput = trimmed.replace(/^\/+/, "");
+  if (!relInput) return null;
+
+  let relPath: string;
+  try {
+    relPath = resolveSafeWorkspacePath(workspaceRoot, relInput);
+  } catch {
+    return null;
+  }
+  if (!relPath) return null;
+
+  const mime = frameMimeForPath(relPath);
+  if (!mime) return null;
+
+  const fullPath = join(workspaceRoot, relPath);
+  try {
+    const stat = statSync(fullPath);
+    if (!stat.isFile() || stat.size > MAX_FRAME_BYTES) return null;
+    return { bytes: readFileSync(fullPath), mime };
+  } catch {
+    return null;
+  }
 }

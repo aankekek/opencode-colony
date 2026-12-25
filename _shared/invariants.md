@@ -15,8 +15,8 @@ Every invariant below is backed by code and regression tests. Violating one requ
 6. **Park guard (`colony_park_guard`).** `colony_wait` (`src/runtime/tools.ts`) refuses to park when unread matching posts exist between `last_read_seq` and `since`.
 7. **Size & rate caps.** `MAX_POST_MESSAGE_BYTES = 65_536`, `MAX_BRIEF_BYTES = 262_144`, `MAX_CHANNEL_TOPIC_BYTES = 1_024`, `POST_RATE_LIMIT_PER_MINUTE = 60` (`src/runtime/tools.ts`).
 8. **Verifier identity.** `PASS` recognition requires verifier role identity (`isVerifierAuthor` in `src/runtime/monitor.ts`); non-verifier posts cannot unlock completion.
-9. **Reserved names & channels.** `^(narrator|monitor)(?:-\d+)?$` names are role-reserved; channel names match `[a-z][a-z0-9-]{0,23}` (excluding `main` and `all`).
-10. **Board snapshot ownership.** `src/board/snapshot.ts` is the sole owner of `view` and `raw` file reads (`VIEW_MAX_BYTES = 64 KiB`, `RAW_TAIL_BYTES = 64 KiB`). `src/board/server.ts` must not read those files directly.
+9. **Reserved names & channels.** `^(narrator|monitor)(?:-\d+)?$` names are role-reserved; channel names match `[a-z][a-z0-9-]{0,23}` (excluding `main`, `all`, and `here`).
+10. **Board snapshot ownership.** `src/board/snapshot.ts` is the sole owner of `view`, `raw`, and screenshot `frame` file reads (`VIEW_MAX_BYTES = 64 KiB`, `RAW_TAIL_BYTES = 64 KiB`, `MAX_FRAME_BYTES = 10 MiB`, `MAX_FRAMES = 24`). `src/board/server.ts` must not read those files directly.
 
 ## HTTP Board Server & GUI
 

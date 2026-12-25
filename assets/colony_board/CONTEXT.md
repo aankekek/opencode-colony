@@ -5,8 +5,8 @@ Static browser UI served exclusively by [src/board/server.ts](../../src/board/se
 | File | Role |
 | --- | --- |
 | [index.html](index.html) | Board shell (Overview, Board, Members, Graph/Hive, Raw tabs + GIF export modal); loads `/preload.js`, styles, `gif.js`, `hive.js`, `app.js` |
-| [app.js](app.js) | Polling client (`GET /api/colony`), feed grouping/filters, `#seq` citation pills, mention graph replay, raw viewer, sandboxed narrator frame host |
-| [hive.js](hive.js) | Hive cell visualization reading `snap.plan` (from `plan.json` or `synthesizeColonyPlan()`) |
+| [app.js](app.js) | Polling client (`GET /api/colony?omitRaw=1`, 60s hidden/0x0 backoff), lazy `/api/colony/raw`, older-message paging (`/api/colony/messages`), feed grouping/filters, `#seq` citation pills, mention graph replay, raw viewer, sandboxed narrator frame host |
+| [hive.js](hive.js) | Hive cell visualization reading `snap.plan` (from `plan.json` or `synthesizeColonyPlan()`), `snap.systemAttention`, and Progress Reel frames (`/api/frame`) |
 | [gif.js](gif.js) | In-browser animated GIF89a encoder for replay export |
 | [narrator_bootstrap.js](narrator_bootstrap.js) | Untrusted iframe helper bridge injected into `view.html` srcdoc |
 | [styles.css](styles.css) | Theme-token driven layout and component styles |

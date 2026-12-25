@@ -3,6 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ColonyBoardDB, openSqliteDatabase } from "../src/storage/db.js";
+import { parseMentionsFromText, stripFencedCodeBlocks } from "../src/core/mentions.js";
+import { validateChannelName } from "../src/core/security.js";
+import { buildMemberOpeningPrompt } from "../src/core/prompts.js";
 import { evaluateActionForMember, resolveEffectivePluginOptions } from "../src/core/policy.js";
 import type { MemberRole, PluginOptions, WorkspaceRuntimePolicy } from "../src/types.js";
 
@@ -221,5 +224,64 @@ describe("evaluateActionForMember under Turbo (autoAllowShell: true)", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("fence-aware mention parsing", () => {
+  test("stripFencedCodeBlocks handles backtick and tilde fences, indentation, info strings, and nested shorter fences", () => {
+    const input = [
+      "before @outside",
+      "```ts",
+      "const msg = '@worker @all @#main';",
+      "```",
+      "   ~~~md",
+      "   @inside-tilde @#main",
+      "   ~~~",
+      "````md",
+      "```",
+      "@nested-inside-longer",
+      "```",
+      "@still-inside-longer",
+      "````",
+      "after `@inline-worker`",
+    ].join("\n");
+
+    const stripped = stripFencedCodeBlocks(input);
+    expect(stripped).toBe(["before @outside", "after `@inline-worker`"].join("\n"));
+
+    const parsed = parseMentionsFromText(input);
+    expect(parsed.isAll).toBe(false);
+    expect(parsed.channelMentions).toEqual([]);
+    expect(parsed.memberMentions).toEqual(["outside", "inline-worker"]);
+  });
+});
+
+describe("reserved channel names", () => {
+  test("validateChannelName rejects main, all, and here as reserved", () => {
+    expect(() => validateChannelName("main")).toThrow('Channel name "main" is reserved.');
+    expect(() => validateChannelName("all")).toThrow('Channel name "all" is reserved.');
+    expect(() => validateChannelName("here")).toThrow('Channel name "here" is reserved.');
+    expect(() => validateChannelName("#HERE")).toThrow('Channel name "here" is reserved.');
+  });
+});
+
+describe("buildMemberOpeningPrompt sharding", () => {
+  test("emits deterministic copy/shard rule when shard.total > 1", () => {
+    const prompt = buildMemberOpeningPrompt({
+      colonyId: "col-123",
+      name: "lint-2",
+      role: "worker",
+      brief: "Fix lint errors",
+      workspaceMode: "inherit",
+      workspaceDir: "/repo",
+      ownedGlobs: ["src/**"],
+      channels: ["main"],
+      shard: { index: 2, total: 3, groupPrefix: "lint" },
+    });
+
+    expect(prompt).toContain("copy 2 of 3");
+    expect(prompt).toContain("@lint");
+    expect(prompt).toContain("0-based index mod 3 == 1");
+    expect(prompt).toContain("read_board{seqs:[...]}");
   });
 });

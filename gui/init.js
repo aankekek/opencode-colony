@@ -287,6 +287,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const panelState = sid ? Layout.PanelState(COLONY_PANEL_ID, sid) : "closed";
     return [
       activeForThisSession() ? "1" : "0",
+      sid && dismissedColonyBySession.has(sid) ? "1" : "0",
       currentRouteKind(),
       s.sidebarShow ? "1" : "0",
       s.preferSplitPane ? "1" : "0",

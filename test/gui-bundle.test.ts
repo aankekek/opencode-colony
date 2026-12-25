@@ -2398,4 +2398,266 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       harness.disposing.Fire();
     }
   });
+
+  test("Phase 0: settings.js pluralizes colonies recorded correctly for 0, 1, and 2", () => {
+    const uiMock = createUiMock();
+    const { registerColonySettings } = loadGuiCommonJs(join(GUI_DIR, "settings.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonySettings: (deps: Record<string, unknown>) => {
+        settingsContrib: unknown;
+      };
+    };
+
+    const mockView = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    let renderFn: ((view: unknown) => unknown) | null = null;
+    let colonyCount = 0;
+
+    registerColonySettings({
+      ctx: {
+        AddSettingsPage(def: { render: (view: unknown) => unknown }) {
+          renderFn = def.render;
+          return createMockContribution();
+        },
+      },
+      getState: () => ({
+        settings: {
+          sidebarShow: true,
+          preferSplitPane: true,
+          pillbarShow: true,
+          showWhenIdle: false,
+          composerPill: true,
+          bottomStrip: false,
+          withSidePanel: false,
+          toastEnabled: true,
+        },
+        rpcStatus: { state: "connected" },
+        colonyCount,
+      }),
+      updateSetting: () => {},
+      onRefresh: () => {},
+      onOpenPanel: () => {},
+    });
+
+    const getStatusDesc = () => {
+      const tree = renderFn!(mockView);
+      const row = findUiNode(
+        tree,
+        (node, props) => node.type === "settingsRow" && props.key === "colony-board.status",
+      );
+      expect(row).toBeDefined();
+      return String(getNodeProps(row!).description ?? "");
+    };
+
+    colonyCount = 0;
+    const desc0 = getStatusDesc();
+    expect(desc0).toContain("0 colonies recorded");
+    expect(desc0).not.toContain("colonys");
+
+    colonyCount = 1;
+    const desc1 = getStatusDesc();
+    expect(desc1).toContain("1 colony recorded");
+    expect(desc1).not.toContain("colonys");
+
+    colonyCount = 2;
+    const desc2 = getStatusDesc();
+    expect(desc2).toContain("2 colonies recorded");
+    expect(desc2).not.toContain("colonys");
+  });
+
+  test("Phase 0: control_dialog resets scroll container key on picker toggle and closes stale picker on open()", async () => {
+    const uiMock = createUiMock();
+    const pluginMock = {
+      defineWindow(fn: (ctx: unknown) => void) {
+        return fn;
+      },
+    };
+    const initExport = loadGuiCommonJs(join(GUI_DIR, "init.js"), {
+      "@opencode/plugin": pluginMock,
+      "@opencode/ui": uiMock,
+    }) as (ctx: unknown) => void;
+
+    const harness = createMockWindowContext({
+      session: { id: "ses_ctrl_scroll", directory: "/tmp/test-repo" },
+      rpcHandler: async (_pluginId, method) => {
+        if (method === "listColonies") return { ok: true, json: { output: { colonies: [] } } };
+        if (method === "getColonySnapshot") return { ok: true, json: { output: { colony: null } } };
+        if (method === "getRoleConfig") {
+          return {
+            ok: true,
+            json: {
+              output: {
+                roleModels: { coordinator: "openai/gpt-5", worker: "openai/gpt-5" },
+                models: [
+                  { providerID: "openai", id: "gpt-5", name: "GPT-5", variants: [] },
+                  { providerID: "anthropic", id: "claude-sonnet-4", name: "Claude Sonnet 4", variants: [] },
+                ],
+              },
+            },
+          };
+        }
+        return { ok: true, json: { output: {} } };
+      },
+    });
+
+    const mockView = {
+      Handler: (fn: (...args: unknown[]) => unknown) => fn,
+    };
+
+    try {
+      initExport(harness.ctx);
+      await flushMicrotasks();
+
+      const controlDialog = harness.dialogs.find((d) => d.id === "colony-control")!;
+      harness.composerPills[0]!.run();
+      await flushMicrotasks();
+
+      // Initially closed -> control-roles-scroll-all
+      let tree = controlDialog.render(mockView);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "control-roles-scroll-all"),
+      ).toBeDefined();
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "control-roles-scroll-worker"),
+      ).toBeUndefined();
+
+      // Open worker picker -> control-roles-scroll-worker
+      const workerTrigger = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "control-role-select-worker",
+      );
+      expect(workerTrigger).toBeDefined();
+      (getNodeProps(workerTrigger!).onPress as () => void)();
+
+      tree = controlDialog.render(mockView);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "control-roles-scroll-worker"),
+      ).toBeDefined();
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "control-roles-scroll-all"),
+      ).toBeUndefined();
+
+      // Close worker picker by clicking trigger again -> back to control-roles-scroll-all
+      const workerTriggerOpen = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "control-role-select-worker",
+      );
+      (getNodeProps(workerTriggerOpen!).onPress as () => void)();
+      tree = controlDialog.render(mockView);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "control-roles-scroll-all"),
+      ).toBeDefined();
+
+      // Open worker picker, then reopen dialog via open() without onDismiss -> resets stale picker
+      const workerTriggerAgain = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "control-role-select-worker",
+      );
+      (getNodeProps(workerTriggerAgain!).onPress as () => void)();
+      expect(
+        findUiNode(
+          controlDialog.render(mockView),
+          (_node, props) => props.key === "control-roles-scroll-worker",
+        ),
+      ).toBeDefined();
+
+      harness.composerPills[0]!.run();
+      await flushMicrotasks();
+      tree = controlDialog.render(mockView);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "control-roles-scroll-all"),
+      ).toBeDefined();
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "control-role-select-worker-panel"),
+      ).toBeUndefined();
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("Phase 0: switching from dismissed session to fresh non-colony session refreshes titlebarContrib and renders Colony: Idle", async () => {
+    const uiMock = createUiMock();
+    const pluginMock = {
+      defineWindow(fn: (ctx: unknown) => void) {
+        return fn;
+      },
+    };
+    const initExport = loadGuiCommonJs(join(GUI_DIR, "init.js"), {
+      "@opencode/plugin": pluginMock,
+      "@opencode/ui": uiMock,
+    }) as (ctx: unknown) => void;
+
+    const harness = createMockWindowContext({
+      session: { id: "ses_dismissed", directory: "/tmp/test-repo" },
+      rpcHandler: async (_pluginId, method, input) => {
+        if (method === "listColonies") {
+          return {
+            ok: true,
+            json: {
+              output: {
+                colonies: [{ id: "sw_done", title: "Done Colony", status: "completed" }],
+              },
+            },
+          };
+        }
+        if (method === "getColonySnapshot") {
+          if (input.sessionId === "ses_dismissed") {
+            return {
+              ok: true,
+              json: {
+                output: {
+                  colony: { id: "sw_done", title: "Done Colony", status: "completed" },
+                  members: [],
+                  board_posts: [],
+                  file_locks: [],
+                },
+              },
+            };
+          }
+          return { ok: true, json: { output: { colony: null } } };
+        }
+        if (method === "getRoleConfig") {
+          return { ok: true, json: { output: { roleModels: {}, models: [] } } };
+        }
+        return { ok: true, json: { output: {} } };
+      },
+    });
+
+    const mockView = {
+      Handler: (fn: (...args: unknown[]) => unknown) => fn,
+    };
+
+    try {
+      initExport(harness.ctx);
+      await flushMicrotasks();
+
+      // Enable showWhenIdle
+      const prevSettings = harness.storeValues.get("settings") as Record<string, unknown>;
+      harness.storeValues.set("settings", { ...prevSettings, showWhenIdle: true });
+      harness.storeSignals.get("settings")!.Fire();
+
+      const titlebarSlotIdx = harness.slots.findIndex((s) => s.at === "titlebar.end");
+      const titlebarSlot = harness.slots[titlebarSlotIdx]!;
+      const titlebarContrib = harness.slotContribs[titlebarSlotIdx]!;
+
+      // Dismiss colony in ses_dismissed
+      harness.eventSignals.get("rpc.local.opencode-colony.changed")!.Fire({
+        data: { reason: "session_exited", colonyId: "sw_done", handle: "ses_dismissed" },
+      });
+      await flushMicrotasks();
+
+      const refreshesBeforeSwitch = titlebarContrib._refreshes();
+
+      // Switch to a fresh non-colony session
+      harness.setSession({ id: "ses_fresh", directory: "/tmp/test-repo" });
+      await flushMicrotasks();
+
+      expect(titlebarContrib._refreshes()).toBeGreaterThan(refreshesBeforeSwitch);
+      const rendered = titlebarSlot.render(mockView);
+      expect(rendered).toBeDefined();
+      expect(getNodeProps(rendered).text).toBe("Colony: Idle");
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
 });

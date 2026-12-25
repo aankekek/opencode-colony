@@ -40,7 +40,7 @@ export function validateMemberName(raw: string, role?: string): string {
 /**
  * Channel name rules:
  * lowercase, starts with a letter, 1-24 chars of [a-z0-9-],
- * cannot be reserved names "main" or "all".
+ * cannot be reserved names "main", "all", or "here".
  */
 export function validateChannelName(raw: string): string {
   const cleaned = raw.trim().replace(/^#+/, "").toLowerCase();
@@ -49,7 +49,7 @@ export function validateChannelName(raw: string): string {
       `Invalid channel name "${raw}". Must be lowercase, start with a letter, and be 1-24 chars of a-z, 0-9, -.`,
     );
   }
-  if (cleaned === "main" || cleaned === "all") {
+  if (cleaned === "main" || cleaned === "all" || cleaned === "here") {
     throw new Error(`Channel name "${cleaned}" is reserved.`);
   }
   return cleaned;
