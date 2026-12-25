@@ -976,7 +976,7 @@ export async function registerColonyTools(
           emitColonyChanged({ colonyId: caller.colony_id, reason: "member_state", handle: caller.name });
         }
 
-        deps.recordWakeSeq(caller.id, post.seq);
+        deps.recordWakeSeq(caller.id, post.colony_seq);
         try {
           await deps.maybeWakeIdleCoordinator(caller.colony_id, post);
         } catch (err) {
@@ -996,7 +996,7 @@ export async function registerColonyTools(
         }
         return toolJson({
           ok: true,
-          seq: post.seq,
+          seq: post.colony_seq,
           channel: post.channel,
           ...(warnings.length > 0 ? { warnings } : {}),
         });
@@ -1206,15 +1206,7 @@ export async function registerColonyTools(
           prevWaiter.resolve({ posts: [], aborted: true });
         }
 
-        db.setMemberWait(caller.id, mentionsOnly ? "mentions" : "any", sinceSeq);
-        emitColonyChanged({ colonyId: caller.colony_id, reason: "member_state", handle: caller.name });
-        if (caller.role !== "coordinator") {
-          void deps.maybeWakeIdleCoordinator(caller.colony_id).catch((err) => {
-            console.warn("[opencode-colony] coordinator wake error:", err);
-          });
-        }
-
-        const waitResult = await new Promise<{ posts: BoardPostRow[]; aborted?: boolean; handoff?: string }>(
+        const waitPromise = new Promise<{ posts: BoardPostRow[]; aborted?: boolean; handoff?: string }>(
           (resolveWait) => {
             const onAbort = () => {
               waiters.delete(caller.id);
@@ -1231,6 +1223,16 @@ export async function registerColonyTools(
             });
           },
         );
+
+        db.setMemberWait(caller.id, mentionsOnly ? "mentions" : "any", sinceSeq);
+        emitColonyChanged({ colonyId: caller.colony_id, reason: "member_state", handle: caller.name });
+        if (caller.role !== "coordinator") {
+          void deps.maybeWakeIdleCoordinator(caller.colony_id).catch((err) => {
+            console.warn("[opencode-colony] coordinator wake error:", err);
+          });
+        }
+
+        const waitResult = await waitPromise;
 
         const wokenPosts = waitResult.posts;
         if (wokenPosts.length > 0) {

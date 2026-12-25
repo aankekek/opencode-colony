@@ -2794,4 +2794,152 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       } catch {}
     }
   });
+
+  test("R3: explicit verifier @qa posting [baseline] and immediately calling colony_wait receives [verify] citing worker [done] without redundant prompt queue", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-r3-qa-wait-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, prompts, pushEvent } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const waitTool = tools.get("colony_wait");
+      const handlers = (ctx as any)._rpcHandlers;
+
+      const addWriter = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "writer", brief: "Write feature" }, { sessionID: "sess_coord" })).content,
+      );
+      const addChecker = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "checker", brief: "Check feature" }, { sessionID: "sess_coord" })).content,
+      );
+      const addQa = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "qa", role: "verifier", brief: "Verify feature" }, { sessionID: "sess_coord" })).content,
+      );
+      const writerSess = addWriter.spawned[0].session_id as string;
+      const checkerSess = addChecker.spawned[0].session_id as string;
+      const qaSess = addQa.spawned[0].session_id as string;
+
+      // Both workers finish while @qa is still working on [baseline]
+      const wDone = JSON.parse(
+        (await postTool.execute({ text: "[done] @coordinator writer complete" }, { sessionID: writerSess })).content,
+      );
+      const cDone = JSON.parse(
+        (await postTool.execute({ text: "[done] @coordinator checker complete" }, { sessionID: checkerSess })).content,
+      );
+      expect(wDone.ok).toBe(true);
+      expect(cDone.ok).toBe(true);
+
+      // @qa posts [baseline] and immediately calls colony_wait in the same turn
+      const baseline = JSON.parse(
+        (await postTool.execute({ text: "[baseline] captured initial test status" }, { sessionID: qaSess })).content,
+      );
+      expect(baseline.ok).toBe(true);
+      expect(baseline.seq).toBeGreaterThan(cDone.seq);
+
+      const promptsBeforeWait = prompts.filter((p) => p.sessionID === qaSess).length;
+      const waitRes = JSON.parse(
+        await Promise.race([
+          waitTool.execute({ since: baseline.seq, mentions_only: true }, { sessionID: qaSess }).then((r: any) => r.content),
+          new Promise<string>((_, reject) =>
+            setTimeout(() => reject(new Error("colony_wait deadlocked waiting for [verify]")), 1500),
+          ),
+        ]),
+      );
+
+      expect(waitRes.woken).toBe(true);
+      expect(Array.isArray(waitRes.posts)).toBe(true);
+      const verifyPost = waitRes.posts.find((p: any) => /\[verify\]/i.test(p.text));
+      expect(verifyPost).toBeDefined();
+      expect(verifyPost.text).toContain(`#${cDone.seq}`);
+      expect(verifyPost.text).not.toContain(`#${baseline.seq}`);
+
+      // Waiter resolved directly — no redundant queued prompt on @qa
+      const promptsAfterWait = prompts.filter((p) => p.sessionID === qaSess).length;
+      expect(promptsAfterWait).toBe(promptsBeforeWait);
+
+      // @qa posting PASS wakes the coordinator with completion handoff
+      await postTool.execute({ text: "@coordinator PASS all checks green" }, { sessionID: qaSess });
+      pushEvent({ type: "session.status", data: { sessionID: "sess_coord", status: { type: "idle" } } });
+      await new Promise((r) => setTimeout(r, 40));
+
+      const snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap.board_posts.some((p: any) => p.author === "qa" && /\bPASS\b/.test(p.body))).toBe(true);
+      const coordPrompts = prompts.filter((p) => p.sessionID === "sess_coord");
+      expect(coordPrompts.some((p) => /complete/i.test(p.text))).toBe(true);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("R3: multi-colony post_message returns colony_seq and @verifier alias wakes custom-named verifier @qa", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-r3-seq-alias-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, prompts } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const waitTool = tools.get("colony_wait");
+      const handlers = (ctx as any)._rpcHandlers;
+
+      // Colony 1: advance global board_posts seq well above 1
+      const c1Add = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w1", brief: "Colony 1 work" }, { sessionID: "sess_coord" })).content,
+      );
+      const c1W1 = c1Add.spawned[0].session_id as string;
+      await postTool.execute({ text: "msg 1" }, { sessionID: "sess_coord" });
+      await postTool.execute({ text: "msg 2" }, { sessionID: "sess_coord" });
+      await postTool.execute({ text: "[done] c1 finished" }, { sessionID: c1W1 });
+      await colonyTool.execute({ action: "complete" }, { sessionID: "sess_coord" });
+
+      // Colony 2: post_message must return per-colony colony_seq (starting near 1, not global seq)
+      const c2Add = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "qa", role: "verifier", brief: "QA verifier" }, { sessionID: "sess_coord" })).content,
+      );
+      const qaSess = c2Add.spawned[0].session_id as string;
+      const snap2 = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap2.colony.id).toBeDefined();
+
+      const p1 = JSON.parse(
+        (await postTool.execute({ text: "hello colony 2" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(p1.ok).toBe(true);
+      expect(p1.seq).toBeLessThanOrEqual(3);
+
+      // @verifier alias wakes custom-named verifier @qa via colony_wait
+      const waitPromise = waitTool
+        .execute({ since: p1.seq, mentions_only: true }, { sessionID: qaSess })
+        .then((r: any) => JSON.parse(r.content));
+
+      await new Promise((r) => setTimeout(r, 15));
+      const p2 = JSON.parse(
+        (await postTool.execute({ text: "@verifier please check colony 2" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(p2.seq).toBe(p1.seq + 1);
+
+      const woken = await Promise.race([
+        waitPromise,
+        new Promise<any>((_, reject) =>
+          setTimeout(() => reject(new Error("@verifier alias did not wake @qa")), 1500),
+        ),
+      ]);
+      expect(woken.woken).toBe(true);
+      expect(woken.posts.some((p: any) => p.seq === p2.seq && p.text.includes("@verifier"))).toBe(true);
+      void prompts;
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
 });

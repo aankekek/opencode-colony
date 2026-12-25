@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ColonyBoardDB } from "../src/storage/db.js";
 import { openSqliteDatabase, ColonyBoardDB as BoardDB } from "../src/storage/db.js";
-import { hasFreshVerifierPass, startStallMonitor } from "../src/runtime/monitor.js";
+import { findUnansweredMentionTarget, hasFreshVerifierPass, startStallMonitor } from "../src/runtime/monitor.js";
 import { parseVerifierVerdict } from "../src/core/verdict.js";
 import type { BoardPostRow, MemberRow, ColonyRow } from "../src/types.js";
 
@@ -507,5 +507,156 @@ describe("parseVerifierVerdict", () => {
   test("uses the last explicit verdict when multiple verdicts appear", () => {
     expect(parseVerifierVerdict("Verdict: FAIL\nAfter rerun:\nVerdict: PASS")).toBe("PASS");
     expect(parseVerifierVerdict("PASS initially\nVerdict: FAIL")).toBe("FAIL");
+  });
+});
+
+describe("monitor stall targeting regressions", () => {
+  test("coordinator-authored latest post with unread seq does not emit 'is unread' nudge", async () => {
+    const staleAt = Date.now() - 60_000;
+    const coord = makeMember({
+      id: "m_coord",
+      name: "coordinator",
+      role: "coordinator",
+      state: "waiting",
+      last_read_seq: 1,
+      last_active_at: staleAt,
+    });
+    const qa = makeMember({
+      id: "m_qa",
+      name: "qa",
+      role: "verifier",
+      session_id: "sess_qa",
+      state: "waiting",
+      last_post_seq: 2,
+      last_active_at: staleAt,
+    });
+    const verifyPost: BoardPostRow = {
+      seq: 3,
+      colony_id: "sw_monitor",
+      colony_seq: 3,
+      channel: "main",
+      author_name: "coordinator",
+      body: "@qa [verify] All worker tracks are complete.",
+      mentions_json: JSON.stringify(["qa"]),
+      channel_mentions_json: "[]",
+      is_all: 0,
+      created_at: staleAt,
+    };
+
+    const nudges: string[] = [];
+    const db = {
+      getActiveColonies: () => [makeColony({ status: "running" })],
+      listMembers: () => [coord, qa],
+      getLatestPost: () => verifyPost,
+      getLatestPostsWindow: () => ({ posts: [verifyPost], hasMore: false }),
+      getPostsBefore: () => ({ posts: [], hasMore: false }),
+      getTaskCounts: () => ({ total: 0, open: 0, assigned: 0, done: 0 }),
+      updateMonitorNudge: () => {},
+    } as unknown as ColonyBoardDB;
+
+    const stop = startStallMonitor(
+      db,
+      { stallTimeoutMs: 1000, monitorIntervalMs: 25 },
+      async (_c, _a, _ch, text) => {
+        nudges.push(text);
+        return {
+          ...verifyPost,
+          seq: 4,
+          colony_seq: 4,
+          author_name: "monitor",
+          body: text,
+        };
+      },
+    );
+    try {
+      expect(await waitUntil(() => nudges.length >= 1, 1000)).toBe(true);
+      expect(nudges[0]).not.toContain("is unread");
+      expect(nudges[0]).toContain("@qa [stall] #3 is waiting on your reply");
+    } finally {
+      stop();
+    }
+  });
+
+  test("findUnansweredMentionTarget catches stuck working members and @verifier alias, and monitor escalates after one direct re-ping", async () => {
+    const now = Date.now();
+    const staleAt = now - 60_000;
+    const coord = makeMember({
+      id: "m_coord",
+      name: "coordinator",
+      role: "coordinator",
+      state: "waiting",
+      last_read_seq: 5,
+      last_active_at: staleAt,
+    });
+    const stuckQa = makeMember({
+      id: "m_qa",
+      name: "qa",
+      role: "verifier",
+      session_id: "sess_qa",
+      state: "working",
+      last_post_seq: 2,
+      last_active_at: staleAt,
+    });
+    const mentionPost: BoardPostRow = {
+      seq: 3,
+      colony_id: "sw_monitor",
+      colony_seq: 3,
+      channel: "main",
+      author_name: "coordinator",
+      body: "@verifier please verify completed work",
+      mentions_json: JSON.stringify(["verifier"]),
+      channel_mentions_json: "[]",
+      is_all: 0,
+      created_at: staleAt,
+    };
+
+    // Without stallTimeoutMs, working member is ignored
+    expect(findUnansweredMentionTarget([coord, stuckQa], [mentionPost])).toBeUndefined();
+
+    // With stallTimeoutMs, stuck working member is caught via @verifier alias
+    const target = findUnansweredMentionTarget([coord, stuckQa], [mentionPost], {
+      now,
+      stallTimeoutMs: 1000,
+    });
+    expect(target?.member.name).toBe("qa");
+    expect(target?.mentionPost.colony_seq).toBe(3);
+
+    // startStallMonitor directly re-pings @qa once, then escalates to @coordinator
+    const nudges: string[] = [];
+    const colony = makeColony({ status: "running" });
+    const db = {
+      getActiveColonies: () => [colony],
+      listMembers: () => [coord, stuckQa],
+      getLatestPost: () => mentionPost,
+      getLatestPostsWindow: () => ({ posts: [mentionPost], hasMore: false }),
+      getPostsBefore: () => ({ posts: [], hasMore: false }),
+      getTaskCounts: () => ({ total: 0, open: 0, assigned: 0, done: 0 }),
+      updateMonitorNudge: (_id: string, seq: number, count: number) => {
+        colony.last_monitor_nudge_seq = seq;
+        colony.monitor_nudge_count = count;
+      },
+    } as unknown as ColonyBoardDB;
+
+    const stop = startStallMonitor(
+      db,
+      { stallTimeoutMs: 1000, monitorIntervalMs: 25 },
+      async (_c, _a, _ch, text) => {
+        nudges.push(text);
+        return {
+          ...mentionPost,
+          seq: 3 + nudges.length,
+          colony_seq: 3 + nudges.length,
+          author_name: "monitor",
+          body: text,
+        };
+      },
+    );
+    try {
+      expect(await waitUntil(() => nudges.length >= 2, 1000)).toBe(true);
+      expect(nudges[0]).toContain("@qa [stall] #3 is waiting on your reply");
+      expect(nudges[1]).toContain("@coordinator [stall] @qa has not answered #3 even after a direct re-ping");
+    } finally {
+      stop();
+    }
   });
 });

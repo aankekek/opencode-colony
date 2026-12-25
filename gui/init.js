@@ -123,6 +123,8 @@ module.exports = plugin.defineWindow((ctx) => {
   let lastSurfaceKey = "";
 
   /** @type {Contribution | null} */
+  let settingsContrib = null;
+  /** @type {Contribution | null} */
   let panelContrib = null;
   /** @type {Contribution | null} */
   let titlebarContrib = null;
@@ -192,6 +194,55 @@ module.exports = plugin.defineWindow((ctx) => {
     lastMonitorPostId = null;
   }
 
+  /** @type {Set<string>} */
+  const readyRpcDirs = new Set();
+
+  /** @param {string | undefined} dir */
+  function rpcDirKey(dir) {
+    return dir || "";
+  }
+
+  /**
+   * @param {string | undefined} dir
+   * @returns {Promise<boolean>}
+   */
+  async function ensurePluginRpcReady(dir) {
+    const key = rpcDirKey(dir);
+    if (readyRpcDirs.has(key) || typeof Server.RequestAsync !== "function") {
+      return true;
+    }
+    try {
+      const res = await Server.RequestAsync(
+        "GET",
+        "/api/plugin",
+        null,
+        dir ? { directory: dir } : {},
+      );
+      if (!res || !res.ok) return true;
+      const list = Array.isArray(res.json)
+        ? res.json
+        : res.json && Array.isArray(res.json.data)
+          ? res.json.data
+          : null;
+      if (!list) return true;
+      const active = list.some(
+        (/** @type {any} */ p) =>
+          p &&
+          typeof p === "object" &&
+          p.id === RPC_PLUGIN_ID &&
+          (!p.state || p.state.status === "active") &&
+          (!p.features || p.features.rpc !== false),
+      );
+      if (active) {
+        readyRpcDirs.add(key);
+        return true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
   function isServerReady() {
     return typeof Server.IsLive === "function" ? Boolean(Server.IsLive()) : true;
   }
@@ -246,6 +297,8 @@ module.exports = plugin.defineWindow((ctx) => {
       s.withSidePanel ? "1" : "0",
       autoAllowShell ? "1" : "0",
       autoSpawnMonitor ? "1" : "0",
+      autoSpawnVerifier ? "1" : "0",
+      String(colonies.length),
       panelState,
       lastSnapshotSignature,
       rpcStatus.state,
@@ -256,6 +309,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const key = computeSurfaceKey();
     if (key === lastSurfaceKey) return;
     lastSurfaceKey = key;
+    if (settingsContrib) settingsContrib.Refresh();
     if (panelContrib) panelContrib.Refresh();
     if (titlebarContrib) titlebarContrib.Refresh();
     if (composerPillContrib) composerPillContrib.Refresh();
@@ -332,6 +386,9 @@ module.exports = plugin.defineWindow((ctx) => {
       /** @type {RpcError} */
       const err = new Error(text || `RPC ${method} failed`);
       err.isUnavailable = isUnavailable;
+      if (isUnavailable) {
+        readyRpcDirs.delete(rpcDirKey(dir));
+      }
       throw err;
     }
     return unwrapRpcOutput(res.json);
@@ -472,6 +529,20 @@ module.exports = plugin.defineWindow((ctx) => {
     let lastRefreshFailed = false;
     const mySeq = ++refreshSeq;
     try {
+      const dir = currentDirectory();
+      const ready = await ensurePluginRpcReady(dir);
+      if (mySeq !== refreshSeq) return;
+      if (!ready) {
+        lastRefreshFailed = true;
+        consecutiveRpcFailures += 1;
+        if (rpcStatus.state !== "unavailable") {
+          rpcStatus = { state: "unavailable" };
+          changed.Fire();
+          refreshSurfaces();
+        }
+        return;
+      }
+
       const rawList = await callRpc("listColonies", {});
       if (mySeq !== refreshSeq) return;
       const list = normalizeColonyList(rawList);
@@ -1007,7 +1078,7 @@ module.exports = plugin.defineWindow((ctx) => {
   panelContrib = panelResult.panelContrib;
   resetEmbed = panelResult.resetEmbed;
 
-  registerColonySettings({
+  settingsContrib = registerColonySettings({
     ctx,
     changed,
     getState: () => ({
@@ -1023,15 +1094,18 @@ module.exports = plugin.defineWindow((ctx) => {
       const prev = autoSpawnVerifier;
       autoSpawnVerifier = enabled;
       changed.Fire();
+      refreshSurfaces();
       try {
         const res = await callRpc("setAutoSpawnVerifier", { enabled });
         if (res && typeof res.autoSpawnVerifier === "boolean") {
           autoSpawnVerifier = res.autoSpawnVerifier;
           changed.Fire();
+          refreshSurfaces();
         }
       } catch (err) {
         autoSpawnVerifier = prev;
         changed.Fire();
+        refreshSurfaces();
         Toast.Show({
           title: "Failed to update Auto-spawn verifier",
           description: err instanceof Error ? err.message : String(err),
@@ -1048,25 +1122,28 @@ module.exports = plugin.defineWindow((ctx) => {
     onOpenSetupWizard: () => onboardingDialog.open(),
     onOpenPanel: () => openColonyPanel(false),
     onOpenUninstall: () => uninstallDialog.open(),
-  });
+  }).settingsContrib;
 
-  titlebarContrib = ctx.AddTitlebarItem({
+  titlebarContrib = ctx.AddSlot({
     id: "colony-open",
-    alwaysInTitlebar: true,
-    show() {
+    at: "titlebar.end",
+    render(view) {
       const s = getSettings();
-      if (!s.pillbarShow) return undefined;
+      if (!s.pillbarShow) return null;
       const sid = currentSessionId();
       const sessionActive = activeForThisSession() && !isNonSessionRoute();
       if (!sessionActive) {
-        if (!s.showWhenIdle) return undefined;
-        if (sid && dismissedColonyBySession.has(sid)) return undefined;
-        return {
+        if (!s.showWhenIdle) return null;
+        if (sid && dismissedColonyBySession.has(sid)) return null;
+        return ui.pill({
+          key: "colony-titlebar-pill",
           icon: "colony",
-          label: "Colony: Idle",
-          title: "Open Colony Control",
+          text: "Colony: Idle",
+          label: "Open Colony Control",
+          help: "Open Colony Control",
           pressed: false,
-        };
+          onPress: view.Handler(() => controlDialog.open()),
+        });
       }
       const pressed = sid ? Layout.PanelState(COLONY_PANEL_ID, sid) === "visible" : false;
       const c = computeCounts(snapshot);
@@ -1077,23 +1154,23 @@ module.exports = plugin.defineWindow((ctx) => {
         : snapshot
           ? `Colony: Dozing (${c.posts} posts)${warn}`
           : "Colony: Dozing";
-      return {
+      /** @type {Tone | undefined} */
+      const tone = c.paused ? "danger" : c.stalled ? "warning" : buzzing ? "accent" : undefined;
+      const title = c.paused
+        ? `${label} — paused on quota; click to open Colony Board`
+        : c.stalled
+          ? `${label} — stalled; click to open Colony Board`
+          : `${label} — click to open Colony Board`;
+      return ui.pill({
+        key: "colony-titlebar-pill",
         icon: "colony",
-        label,
-        title: c.paused
-          ? `${label} — paused on quota; click to open Colony Board`
-          : c.stalled
-            ? `${label} — stalled; click to open Colony Board`
-            : `${label} — click to open Colony Board`,
+        text: label,
+        ...(tone ? { tone } : {}),
         pressed,
-      };
-    },
-    run() {
-      if (activeForThisSession() && !isNonSessionRoute()) {
-        openColonyPanel(true);
-      } else {
-        controlDialog.open();
-      }
+        label: title,
+        help: title,
+        onPress: view.Handler(() => openColonyPanel(true)),
+      });
     },
   });
 
@@ -1350,12 +1427,22 @@ module.exports = plugin.defineWindow((ctx) => {
     void refresh();
   });
 
+  Server.OnEvent("plugin.updated").Connect(() => {
+    readyRpcDirs.clear();
+    consecutiveRpcFailures = 0;
+    void refresh(false);
+  });
+
   Server.OnEvent("session.tool.success").Connect(() => {
     void refresh();
   });
 
   Server.Connected.Connect((up) => {
-    if (up) void refresh();
+    if (!up) {
+      readyRpcDirs.clear();
+    } else {
+      void refresh();
+    }
   });
 
   Sessions.RoutedChanged.Connect((session) => {

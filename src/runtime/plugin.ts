@@ -262,59 +262,11 @@ export const colonyRuntimePlugin = Plugin.define({
       console.warn(
         `[opencode-colony] Reconciled ${reconciled.length} stale colony(s) on startup (${reconciled.map((s) => s.id).join(", ")}); all locks released.`,
       );
-      // SEC-H7: Clear/restore session permissions for the current session if it was part of reconciled colonies
-      try {
-        const anyCtx = ctx as unknown as { sessionID?: string };
-        if (anyCtx.sessionID) {
-          await ctx.session.update({
-            sessionID: anyCtx.sessionID,
-            permissions: [],
-          });
-        }
-      } catch {
-        // Ignore if unsupported or sessionID not present
-      }
     }
 
-    // Recover workspaces that were provisioned but never recorded as members
-    // (crash between provisioning and insertMember). Runs after stale-colony
-    // reconciliation so killed members are already marked. Never fatal.
-    try {
-      const { recovered, orphanSessions } = recoverPendingProvisions(db, dataDir, canonicalWorkspaceRoot);
-      if (recovered > 0) {
-        console.warn(`[opencode-colony] Recovered ${recovered} orphaned pending workspace provision(s) on startup.`);
-      }
-      // A crash after `session.create`/`fork` but before `insertMember` leaves a
-      // live child session with no member row. Remove those best effort; a
-      // failure here must never abort setup.
-      const sessionApi = ctx.session as unknown as {
-        remove?: (a: { sessionID: string }) => Promise<unknown>;
-      };
-      if (typeof sessionApi.remove === "function") {
-        for (const sessionID of orphanSessions) {
-          try {
-            await sessionApi.remove({ sessionID });
-          } catch (err) {
-            console.warn(
-              `[opencode-colony] Failed to remove orphaned child session ${sessionID} on startup:`,
-              err,
-            );
-          }
-        }
-      }
-    } catch (err) {
-      console.warn("[opencode-colony] Pending workspace recovery failed; continuing:", err);
-    }
-
-    // Repair the human/tooling-facing JSON mirrors from authoritative SQLite rows.
-    // A crash between a DB commit and the mirror write can leave members.json
-    // truncated or board.jsonl missing its last line; this converges both back.
-    // Cheap on an empty DB and never fatal.
-    try {
-      db.rebuildMirrors();
-    } catch (err) {
-      console.warn("[opencode-colony] Mirror rebuild failed; continuing:", err);
-    }
+    let boardServer: BoardServerHandle | undefined;
+    let stopMonitor: (() => void) | undefined;
+    let eventStreamAbortController: AbortController | undefined;
 
     // Bounded call-ID cache bridging tool.execute.before -> permission.evaluate
     const pendingCalls = new Map<string, CachedCall>();
@@ -514,7 +466,7 @@ export const colonyRuntimePlugin = Plugin.define({
       );
       const timer = setTimeout(async () => {
         quotaResumeTimers.delete(member.id);
-        if (dbClosed || abortController.signal.aborted) return;
+        if (dbClosed || eventStreamAbortController?.signal.aborted) return;
         const fresh = db.getMemberById(member.id);
         if (!fresh || fresh.state === "killed" || fresh.state === "stopped" || fresh.paused_quota !== 1) return;
         const colony = db.getColony(fresh.colony_id);
@@ -1125,31 +1077,10 @@ export const colonyRuntimePlugin = Plugin.define({
       }
     }
 
-    // Start Colony Board web server (if enabled)
-    let boardServer: BoardServerHandle | undefined;
-    if (options.boardServer !== false) {
-      try {
-        boardServer = await startBoardServer(
-          {
-            db,
-            getAvailableModels: () => listAvailableModels(ctx, { all: false }),
-            switchMemberModel: (colonyId, memberName, model, variant) =>
-              switchMemberModelInPlace(colonyId, memberName, model, variant, { interruptAndRerunIfWorking: true }),
-            setRoleModelDefault: (role, spec) => {
-              roleModels[role] = spec;
-              persistRoleModels();
-            },
-            getRoleModelDefaults: () => ({ ...roleModels }),
-          },
-          options.boardPort ?? 0,
-        );
-      } catch (err) {
-        console.warn("[opencode-colony] Failed to start board server:", err);
-      }
-    }
-
     const getBoardUrl = () => (boardServer && !boardServerClosed && boardServer.isAlive() ? boardServer.url : "");
 
+    // Register RPC domain early so GUI clients connecting during startup can
+    // talk to the plugin before async recovery, mirror rebuild, and board server launch.
     let rpcCleanup: (() => Promise<void> | void) | undefined;
     let rpcHandlersRef: Record<string, (args?: Record<string, unknown>) => Promise<unknown>> | undefined;
     try {
@@ -1183,8 +1114,8 @@ export const colonyRuntimePlugin = Plugin.define({
           return v === "*" || v === swId;
         },
         beforeUninstallRuntimeDataDelete: async () => {
-          stopMonitor();
-          abortController.abort();
+          stopMonitor?.();
+          eventStreamAbortController?.abort();
           pendingCalls.clear();
           abortAllWaiters();
           wake.clearCoordinatorWakeSeq();
@@ -1228,6 +1159,84 @@ export const colonyRuntimePlugin = Plugin.define({
       }
     } catch (err) {
       console.warn("[opencode-colony] Failed to register RPC domain:", err);
+    }
+
+    if (reconciled.length > 0) {
+      // SEC-H7: Clear/restore session permissions for the current session if it was part of reconciled colonies
+      try {
+        const anyCtx = ctx as unknown as { sessionID?: string };
+        if (anyCtx.sessionID) {
+          await ctx.session.update({
+            sessionID: anyCtx.sessionID,
+            permissions: [],
+          });
+        }
+      } catch {
+        // Ignore if unsupported or sessionID not present
+      }
+    }
+
+    // Recover workspaces that were provisioned but never recorded as members
+    // (crash between provisioning and insertMember). Runs after stale-colony
+    // reconciliation so killed members are already marked. Never fatal.
+    try {
+      const { recovered, orphanSessions } = recoverPendingProvisions(db, dataDir, canonicalWorkspaceRoot);
+      if (recovered > 0) {
+        console.warn(`[opencode-colony] Recovered ${recovered} orphaned pending workspace provision(s) on startup.`);
+      }
+      // A crash after `session.create`/`fork` but before `insertMember` leaves a
+      // live child session with no member row. Remove those best effort; a
+      // failure here must never abort setup.
+      const sessionApi = ctx.session as unknown as {
+        remove?: (a: { sessionID: string }) => Promise<unknown>;
+      };
+      if (typeof sessionApi.remove === "function") {
+        for (const sessionID of orphanSessions) {
+          try {
+            await sessionApi.remove({ sessionID });
+          } catch (err) {
+            console.warn(
+              `[opencode-colony] Failed to remove orphaned child session ${sessionID} on startup:`,
+              err,
+            );
+          }
+        }
+      }
+    } catch (err) {
+      console.warn("[opencode-colony] Pending workspace recovery failed; continuing:", err);
+    }
+
+    // Repair the human/tooling-facing JSON mirrors from authoritative SQLite rows.
+    // A crash between a DB commit and the mirror write can leave members.json
+    // truncated or board.jsonl missing its last line; this converges both back.
+    // Cheap on an empty DB and never fatal.
+    try {
+      db.rebuildMirrors();
+    } catch (err) {
+      console.warn("[opencode-colony] Mirror rebuild failed; continuing:", err);
+    }
+
+    // Start Colony Board web server (if enabled)
+    if (options.boardServer !== false) {
+      try {
+        boardServer = await startBoardServer(
+          {
+            db,
+            getAvailableModels: () => listAvailableModels(ctx, { all: false }),
+            switchMemberModel: (colonyId, memberName, model, variant) =>
+              switchMemberModelInPlace(colonyId, memberName, model, variant, { interruptAndRerunIfWorking: true }),
+            setRoleModelDefault: (role, spec) => {
+              roleModels[role] = spec;
+              persistRoleModels();
+            },
+            getRoleModelDefaults: () => ({ ...roleModels }),
+          },
+          options.boardPort ?? 0,
+        );
+        emitColonyChanged({ colonyId: "", reason: "board_ready" });
+      } catch (err) {
+        console.warn("[opencode-colony] Failed to start board server:", err);
+      }
     }
 
     // What a member's own location must answer with: the colony tools and the hooks that police and annotate its
@@ -1307,14 +1316,21 @@ export const colonyRuntimePlugin = Plugin.define({
       maybeWakeIdleCoordinator,
       resolveWaiterAborted,
     });
+    eventStreamAbortController = abortController;
 
     // -----------------------------------------------------------------------
     // 7. Stall Monitor
     // -----------------------------------------------------------------------
-    const stopMonitor = startStallMonitor(
+    stopMonitor = startStallMonitor(
       db,
       { stallTimeoutMs, monitorIntervalMs, maxWorkers },
-      (colonyId, authorName, channel, text) => postToBoard(colonyId, authorName, channel, text),
+      async (colonyId, authorName, channel, text) => {
+        const post = await postToBoard(colonyId, authorName, channel, text);
+        await maybeWakeIdleCoordinator(colonyId, post).catch((err) => {
+          console.warn("[opencode-colony] coordinator wake failed after monitor post:", err);
+        });
+        return post;
+      },
     );
 
     // A member location attaches by registering the owner's surface on its own context; detaching disposes those
@@ -1374,8 +1390,8 @@ export const colonyRuntimePlugin = Plugin.define({
           console.warn("[opencode-colony] detaching a member location failed during shutdown:", err);
         }
       }
-      stopMonitor();
-      abortController.abort();
+      stopMonitor?.();
+      eventStreamAbortController?.abort();
       pendingCalls.clear();
       abortAllWaiters();
       wake.clearState();

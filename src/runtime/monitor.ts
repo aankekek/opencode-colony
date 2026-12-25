@@ -83,6 +83,7 @@ function safeParseMentions(raw: string | null | undefined): string[] {
 export function findUnansweredMentionTarget(
   members: MemberRow[],
   posts: BoardPostRow[],
+  opts?: { now?: number; stallTimeoutMs?: number },
 ): { member: MemberRow; mentionPost: BoardPostRow } | undefined {
   const latestPostSeqByAuthor = new Map<string, number>();
   for (const p of posts) {
@@ -90,12 +91,18 @@ export function findUnansweredMentionTarget(
     latestPostSeqByAuthor.set(p.author_name, Math.max(latestPostSeqByAuthor.get(p.author_name) ?? 0, p.colony_seq));
   }
 
+  const now = opts?.now ?? Date.now();
+  const hasLiteralVerifier = members.some((m) => m.name === "verifier");
   const candidates = members.filter(
     (m) =>
       m.role !== "coordinator" &&
       m.role !== "monitor" &&
       m.role !== "narrator" &&
-      (m.state === "waiting" || m.state === "stopped"),
+      (m.state === "waiting" ||
+        m.state === "stopped" ||
+        (m.state === "working" &&
+          typeof opts?.stallTimeoutMs === "number" &&
+          now - m.last_active_at >= opts.stallTimeoutMs)),
   );
   if (candidates.length === 0) return undefined;
 
@@ -107,7 +114,10 @@ export function findUnansweredMentionTarget(
 
     for (const m of candidates) {
       if (p.author_name === m.name) continue;
-      const isMentioned = mentions.includes(m.name) || (m.group_prefix !== null && mentions.includes(m.group_prefix));
+      const isMentioned =
+        mentions.includes(m.name) ||
+        (m.group_prefix !== null && mentions.includes(m.group_prefix)) ||
+        (!hasLiteralVerifier && m.role === "verifier" && mentions.includes("verifier"));
       if (!isMentioned) continue;
       const memberLastPostSeq = Math.max(m.last_post_seq ?? 0, latestPostSeqByAuthor.get(m.name) ?? 0);
       if (p.colony_seq > memberLastPostSeq) {
@@ -203,7 +213,9 @@ export function startStallMonitor(
           const openWorkers = members.filter((m) => m.role === "worker" && m.track_status === "open");
           const verifier = members.find((m) => m.role === "verifier");
           const hasPass = hasFreshVerifierPass(db, colony.id, members);
-          const unanswered = !coverageDue ? findUnansweredMentionTarget(members, windowPosts) : undefined;
+          const unanswered = !coverageDue
+            ? findUnansweredMentionTarget(members, windowPosts, { now, stallTimeoutMs: config.stallTimeoutMs })
+            : undefined;
           const actionableUnanswered =
             unanswered && (unanswered.member.track_status === "open" || (unanswered.member.role === "verifier" && !hasPass))
               ? unanswered
@@ -219,7 +231,14 @@ export function startStallMonitor(
             } else {
               nudgeMessage = `@coordinator [coverage] ${counts.open} unit(s) unassigned, ${activeWorkers} worker(s) live (cap ${maxWorkers}). Spawn one worker per unit, group by area, or shard with add{tasks}. Use colony{action:"plan"} to adjust the plan.`;
             }
-          } else if (coordinator && latestPost && latestPost.author_name !== "monitor" && latestPost.colony_seq > coordinator.last_read_seq) {
+          } else if (
+            coordinator &&
+            !anyWorking &&
+            latestPost &&
+            latestPost.author_name !== "monitor" &&
+            latestPost.author_name !== coordinator.name &&
+            latestPost.colony_seq > coordinator.last_read_seq
+          ) {
             nudgeMessage = `@coordinator [stall] #${latestPost.colony_seq} (from @${latestPost.author_name}) is unread; all members are waiting.`;
           } else if (actionableUnanswered) {
             const prevPing = pingedUnanswered.get(colony.id);

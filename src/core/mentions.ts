@@ -53,6 +53,7 @@ export function resolveWakeTargets(
   parsed: ParsedMentions,
 ): MemberRow[] {
   const liveMembers = db.listMembers(colonyId, false);
+  const hasLiteralVerifier = liveMembers.some((m) => m.name === "verifier");
   const targets = new Map<string, MemberRow>();
 
   for (const m of liveMembers) {
@@ -70,9 +71,12 @@ export function resolveWakeTargets(
       continue;
     }
 
-    // 2. Direct @name or group @prefix (for sharded <prefix>-1..<prefix>-k)
+    // 2. Direct @name, group @prefix (for sharded <prefix>-1..<prefix>-k), or @verifier alias
     const directHit = parsed.memberMentions.some(
-      (mention) => m.name === mention || (m.group_prefix !== null && m.group_prefix === mention),
+      (mention) =>
+        m.name === mention ||
+        (m.group_prefix !== null && m.group_prefix === mention) ||
+        (!hasLiteralVerifier && mention === "verifier" && m.role === "verifier"),
     );
     if (directHit) {
       targets.set(m.id, m);
@@ -155,10 +159,23 @@ export function checkPendingWakePosts(
     return active;
   };
 
+  let matchesVerifierAlias: boolean | undefined;
+  const checkVerifierAlias = (): boolean => {
+    if (matchesVerifierAlias !== undefined) return matchesVerifierAlias;
+    matchesVerifierAlias =
+      member.role === "verifier" && typeof db.listMembers === "function"
+        ? !db.listMembers(member.colony_id, false).some((m) => m.name === "verifier")
+        : false;
+    return matchesVerifierAlias;
+  };
+
   return others.filter((p) => {
     if (p.is_all === 1) return true;
     const mentions = safeParseStringArray(p.mentions_json);
     if (mentions.includes(member.name) || (member.group_prefix && mentions.includes(member.group_prefix))) {
+      return true;
+    }
+    if (member.role === "verifier" && mentions.includes("verifier") && checkVerifierAlias()) {
       return true;
     }
     const chMentions = safeParseStringArray(p.channel_mentions_json);

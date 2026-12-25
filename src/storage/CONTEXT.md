@@ -13,6 +13,7 @@ Owns authoritative persistence in `board.db` (WAL mode via `node:sqlite`) and at
 - Only `src/storage/` executes raw SQL.
 - `board.jsonl` and `members.json` are derived mirrors rebuilt from SQLite on startup if stale.
 - Lock grace on killed members must remain anchored to the kill timestamp (`KILL_LOCK_GRACE_MS`).
+- Workspace storage path defaults to `~/.opencode-colony/<repoHash>/board.db` where `<repoHash>` is the first 12 hex chars of `sha256(canonicalWorkspaceRoot)` (lowercased canonical backslash path on Windows).
 
 ## Tests
 

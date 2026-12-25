@@ -332,7 +332,9 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       !hasFreshPass
     ) {
       const verifyTargetPost =
-        (latestPost && latestPost.author_name !== coord.name ? latestPost : findLatestDoneWorkerPost()) ?? latestPost;
+        findLatestDoneWorkerPost() ??
+        (latestPost && latestPost.author_name !== coord.name ? latestPost : undefined) ??
+        latestPost;
       if (verifyTargetPost) {
         const outcome = await ensureVerifierForCompletedWork(colonyId, coord, verifyTargetPost, {
           incremental: false,
