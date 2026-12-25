@@ -1,9 +1,8 @@
 # opencode colony
 
-A multi-agent orchestration plugin for **OpenCode Desktop 2.6.7+** (`@opencode/plugin@2.6.7`, Rune GPU UI), inspired by [Antigravity Swarm](https://antigravity.google/docs/swarm/). Run `/colony <task>` to turn your session into a coordinator that splits work across isolated workers, tracks progress on a shared SQLite message board, and verifies results before finishing.
+> **Note:** This project is 100% vibecoded — I really like how Colony Mode works in Antigravity, so I recreated it for OpenCode v2. Expect rough edges and feel free to fork or open issues!
 
-![Colony Board — Overview](docs/screenshots/board-overview.png)
-![Colony Board — Hive graph](docs/screenshots/board-hive.png)
+Parallel multi-agent orchestration for **OpenCode Desktop 2.6.7+** (`@opencode/plugin@2.6.7`, Rune GPU UI) — inspired by [Antigravity Swarm](https://antigravity.google/docs/swarm/). Run `/colony <task>` to turn your session into a hands-off coordinator that splits work across isolated workers, tracks progress on a shared SQLite message board, and verifies results before finishing.
 
 ---
 
@@ -55,8 +54,6 @@ You ──▶ /colony <task>
 
 ## The Board & Desktop UI
 
-![Colony Board — message feed](docs/screenshots/board-feed.png)
-
 Every assignment, handoff, question, and verdict lives chronologically on the **shared message board** — no hidden side channels. Posts get sequence numbers (`#12`) for low-token citations, fence-aware `@mentions` (code blocks never trigger accidental wakes), and topic channels (`#main`, `#tests`, ...).
 
 In **OpenCode Desktop 2.6.7+**, `opencode-colony` loads a zero-build Psychoscript UI (`gui/plugin.toml`, Rune GPU UI):
@@ -88,7 +85,7 @@ This installs dependencies if needed, validates `gui/plugin.toml`, and registers
 
 Fully **Quit and reopen** OpenCode Desktop (a window reload is not enough). On first launch, approve `capabilities = ["server-rpc", "embeds"]` when prompted in **Settings → Extensions → Plugins**.
 
-### 3. Configure role models (optional)
+### 3. Summon your first colony
 
 ```text
 /colony add dark mode, a search bar, and CSV export
@@ -164,8 +161,6 @@ Nothing is auto-picked behind your back — workers inherit the coordinator's mo
 - **Slash command / tool:** `/colony-models` or `colony{action:"models"}` lists available models and variants; pass `model: "provider/model#variant"` on `add` or `model`.
 - **Desktop GUI:** Open **Colony Control** (composer pill) or the **Setup Wizard** to assign per-role defaults with the two-level picker (`provider/model` → effort).
 - **Config:** Set `options.roleModels` (overrides `~/.opencode-colony/role-models.json`).
-
-### 4. Summon your first colony
 
 ---
 
@@ -247,9 +242,3 @@ bun run check:icm
 - **Contributors & AI agents:** Start at [AGENTS.md](AGENTS.md), [CONTEXT.md](CONTEXT.md), and [_map/CONTEXT.md](_map/CONTEXT.md) (ICM System Map).
 - **Guides:** [Install](docs/INSTALL.md) · [Uninstall](docs/UNINSTALL.md) · [Architecture Blueprint](docs/architecture-blueprint.md) · [Desktop Tab Integration](docs/opencode-tab-integration.md)
 - **Uninstall:** Open **Settings → Colony Board → Uninstall...** in Desktop, or run `bun run uninstall:dry-run` followed by `bun run uninstall`.
-
----
-
-## License & security
-
-MIT — see [LICENSE](LICENSE). To report a vulnerability privately, see [SECURITY.md](SECURITY.md).
