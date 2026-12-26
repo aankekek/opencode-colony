@@ -1,6 +1,18 @@
 # Colony Plugin — Full Uninstall Checklist & Uninstaller
 
-Use any of the three options below to review what will be removed and cleanly uninstall **OpenCode Colony (`local.opencode-colony`)** from OpenCode.
+Use any of the options below to review what will be removed and cleanly uninstall **OpenCode Colony (`local.opencode-colony`)** from OpenCode.
+
+---
+
+## Quick Uninstall (npm installs)
+
+If you installed via `opencode plugin add opencode-colony`:
+
+```bash
+opencode plugin remove opencode-colony
+```
+
+Then quit and reopen OpenCode Desktop. To also remove `~/.opencode-colony/` runtime data and any leftover `colony/*` worktrees/branches, use **Option A** (in-app GUI checklist before removing the plugin) or step 2 of **Option C** below.
 
 ---
 

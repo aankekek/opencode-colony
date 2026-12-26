@@ -5,9 +5,8 @@ Long form of the install options in the [root README](../README.md). Pick one op
 ## Before you start
 
 - **OpenCode Desktop 2.6.7+** using `@opencode/plugin@2.6.7` (zero-build Psychoscript `gui/plugin.toml`, Rune GPU UI).
-- **Bun** on your `PATH` (`bun --version`).
 - **Git** if you want isolated workspaces (`share` or `branch`).
-- A checkout of this repo. The plugin package lives directly at the repository root (`package.json`, `index.ts`, `gui/`).
+- **Bun** (`bun --version`) and a checkout of this repo only if installing from source or developing locally (the plugin package lives directly at the repository root: `package.json`, `index.ts`, `gui/`).
 
 The Desktop GUI lives in `gui/` (`gui/plugin.toml` + zero-build `.js` modules), exported via `"./gui-experimental": "./gui/plugin.toml"`. There is no Vite/Electron build step and no compiled GUI bundle. `gui/plugin.toml` declares `capabilities = ["server-rpc", "embeds"]`; on first launch, OpenCode Desktop may prompt you to approve them in **Settings → Extensions → Plugins**.
 
@@ -18,9 +17,19 @@ Config file locations:
 | Windows | `%USERPROFILE%\.config\opencode\opencode.json` |
 | macOS / Linux | `~/.config/opencode/opencode.json` |
 
-This repository ships no project-scoped config; register the plugin in the global config (Option A or B).
+This repository ships no project-scoped config; register the plugin in the global config using the npm CLI (recommended) or from a local clone (Options A–C).
 
-## Option A — global, one command
+## Recommended — global install from npm
+
+```bash
+opencode plugin add opencode-colony
+```
+
+This installs `opencode-colony` from npm and registers it in your global config.
+
+Then **fully quit and reopen OpenCode Desktop**. Use Quit, not "reload window". On first launch, approve `capabilities = ["server-rpc", "embeds"]` if prompted in **Settings → Extensions → Plugins**.
+
+## Option A — from a clone, one command
 
 ```bash
 bun run install:plugin
@@ -92,7 +101,15 @@ Run `bun install` inside that folder once (and optionally `bun run build:gui`). 
 
 If a layer fails, confirm `capabilities = ["server-rpc", "embeds"]` are approved in **Settings → Extensions → Plugins** and restart the app.
 
-## Updating (including from legacy `tools/opencode-colony/` layout)
+## Updating
+
+From npm:
+
+```bash
+opencode plugin update opencode-colony
+```
+
+From a local clone (including migrating from legacy `tools/opencode-colony/` layouts):
 
 ```bash
 git pull
@@ -104,6 +121,14 @@ bun run install:plugin   # updates legacy <repo>/tools/opencode-colony paths in 
 Restart OpenCode Desktop (or run OpenCode with `--plugin-hot` for live GUI hot-reloading).
 
 ## Uninstalling
+
+From npm:
+
+```bash
+opencode plugin remove opencode-colony
+```
+
+From a local clone (removes registration, worktrees, and `~/.opencode-colony/` runtime data):
 
 ```bash
 bun run uninstall:dry-run   # list exact paths

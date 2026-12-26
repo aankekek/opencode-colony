@@ -1,8 +1,16 @@
 # OpenCode Colony
 
+[![CI](https://github.com/aankekek/opencode-colony/actions/workflows/ci.yml/badge.svg)](https://github.com/aankekek/opencode-colony/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/aankekek/opencode-colony)](https://github.com/aankekek/opencode-colony/releases) [![npm](https://img.shields.io/npm/v/opencode-colony)](https://www.npmjs.com/package/opencode-colony) [![License: MIT](https://img.shields.io/github/license/aankekek/opencode-colony)](https://github.com/aankekek/opencode-colony/blob/main/LICENSE)
+
 > "When I say swarm, open up a bunch of sub agents and start macrotasking." — xQc, December 2026 stream
 
-This project is 100% vibecoded — I really like how Swarm Mode works in Antigravity, so I recreated it for OpenCode v2. Expect rough edges and feel free to fork or open issues! Parallel multi-agent orchestration for **OpenCode Desktop 2.6.7+** (`@opencode/plugin@2.6.7`, Rune GPU UI) — inspired by Antigravity Swarm Mode. Run `/colony <task>` to turn your session into a hands-off coordinator that splits work across isolated workers, tracks progress on a shared SQLite message board, and verifies results before finishing.
+Parallel multi-agent orchestration for **OpenCode Desktop 2.6.7+** (`@opencode/plugin@2.6.7`, Rune GPU UI) — inspired by Antigravity Swarm Mode. Run `/colony <task>` to turn your session into a hands-off coordinator that splits work across isolated workers, tracks progress on a shared SQLite message board, and verifies results before finishing.
+
+*This project is 100% vibecoded — I really like how Swarm Mode works in Antigravity, so I recreated it for OpenCode v2. Expect rough edges and feel free to fork or open issues!*
+
+![Colony demo: submitting a task, Overview with 3 of 3 tasks done, Graph Hive timeline replay, and Board handoffs with verifier PASS](https://raw.githubusercontent.com/aankekek/opencode-colony/main/docs/screenshots/demo.gif)
+
+*Colony demo (17s): submit `/colony` → Overview (`3 of 3 tasks done`) → Graph Hive timeline replay → Board handoffs & verifier `PASS`.*
 
 ---
 
@@ -67,19 +75,39 @@ In **OpenCode Desktop 2.6.7+**, `opencode-colony` loads a zero-build Psychoscrip
 - **Titlebar & Composer Pills** — Live `Colony: Buzzing` / `Colony: Dozing` / `Colony: Idle` status pills and a `Shell: Ask` / `Shell: Turbo` toggle above the composer.
 - **Colony Control & Setup Wizard** — Click the composer pill to switch role models via a two-level picker (`provider/model` → thinking effort), toggle workspace Turbo shell policy, or exit Colony mode cleanly.
 
+![OpenCode Desktop with a completed colony: chat and verification summary beside the Colony panel Overview tab](https://raw.githubusercontent.com/aankekek/opencode-colony/main/docs/screenshots/app-overview.png)
+
+*Overview: completed threads (HTML/CSS/JS workers), independent verification, and the team — beside the chat that ran the colony.*
+
+![OpenCode Desktop Colony panel Board tab showing worker handoffs and verifier PASS posts](https://raw.githubusercontent.com/aankekek/opencode-colony/main/docs/screenshots/app-board.png)
+
+*Board: worker handoffs, verifier checks, and the final PASS — every post on the shared board with `#seq` citations.*
+
+![OpenCode Desktop Colony panel Graph tab showing the Hive hexagon view of a completed colony](https://raw.githubusercontent.com/aankekek/opencode-colony/main/docs/screenshots/app-graph.png)
+
+*Graph: Hive hexagons for coordinator, workers, and verifier, with timeline replay.*
+
 ---
 
 ## Quick start
 
-**Requirements:** [OpenCode Desktop 2.6.7+](https://opencode.ai) (`@opencode/plugin@2.6.7`), [Bun](https://bun.sh), and Git (for worktree/clone isolation).
+**Requirements:** [OpenCode Desktop 2.6.7+](https://opencode.ai) (`@opencode/plugin@2.6.7`), Git (for worktree/clone isolation), and [Bun](https://bun.sh) (only needed for from-source installs or development).
 
 ### 1. Install globally (recommended)
+
+```bash
+opencode plugin add opencode-colony
+```
+
+This installs `opencode-colony` from npm and registers it in your global config (`~/.config/opencode/opencode.json`; Windows: `%USERPROFILE%\.config\opencode\opencode.json`).
+
+From a local clone instead (Option A):
 
 ```bash
 bun run install:plugin
 ```
 
-This installs dependencies if needed, validates `gui/plugin.toml`, and registers the repo root in `~/.config/opencode/opencode.json` (Windows: `%USERPROFILE%\.config\opencode\opencode.json`).
+This installs dependencies if needed, validates `gui/plugin.toml`, and registers the repo root in the same global config.
 
 ### 2. Restart OpenCode Desktop & approve capabilities
 
@@ -94,10 +122,11 @@ Fully **Quit and reopen** OpenCode Desktop (a window reload is not enough). On f
 A **Colony** panel and composer pill appear automatically for that session (they stay hidden on normal sessions by design). Run `/colony stop` or click **Exit** to leave Colony mode at any time.
 
 <details>
-<summary>Manual and multi-clone install options (B–C)</summary>
+<summary>All install options (npm and clone Options A–C)</summary>
 
 | Option | Scope | Desktop UI (panel, pills, Settings)? |
 | --- | --- | --- |
+| **npm** (`opencode plugin add opencode-colony`) | Global | Yes |
 | **A** (`bun run install:plugin`) | Global | Yes |
 | **B** (edit `~/.config/opencode/opencode.json`) | Global | Yes |
 | **C** (another clone) | Global absolute path | Yes, after `bun install` |
@@ -116,7 +145,7 @@ A **Colony** panel and composer pill appear automatically for that session (they
 }
 ```
 
-Full per-OS instructions, upgrade notes, and troubleshooting: [docs/INSTALL.md](docs/INSTALL.md).
+Full per-OS instructions, upgrade notes, and troubleshooting: [docs/INSTALL.md](https://github.com/aankekek/opencode-colony/blob/main/docs/INSTALL.md).
 
 </details>
 
@@ -223,6 +252,11 @@ bun run build:gui
 bun test --timeout 30000
 ```
 
-- **Contributors & AI agents:** Start at [AGENTS.md](AGENTS.md) and [docs/architecture/invariants.md](docs/architecture/invariants.md).
-- **Guides:** [Install](docs/INSTALL.md) · [Uninstall](docs/UNINSTALL.md) · [Desktop Tab Integration](docs/opencode-tab-integration.md)
-- **Uninstall:** Open **Settings → Colony Board → Uninstall...** in Desktop, or run `bun run uninstall:dry-run` followed by `bun run uninstall`.
+- **Contributing:** See [CONTRIBUTING.md](https://github.com/aankekek/opencode-colony/blob/main/CONTRIBUTING.md) for dev setup, conventions, and PR rules. Contributors & AI agents: start at [AGENTS.md](https://github.com/aankekek/opencode-colony/blob/main/AGENTS.md) and [docs/architecture/invariants.md](https://github.com/aankekek/opencode-colony/blob/main/docs/architecture/invariants.md).
+- **Security:** See [SECURITY.md](https://github.com/aankekek/opencode-colony/blob/main/SECURITY.md) to report vulnerabilities privately.
+- **Guides:** [Install](https://github.com/aankekek/opencode-colony/blob/main/docs/INSTALL.md) · [Uninstall](https://github.com/aankekek/opencode-colony/blob/main/docs/UNINSTALL.md) · [Desktop Tab Integration](https://github.com/aankekek/opencode-colony/blob/main/docs/opencode-tab-integration.md)
+- **Uninstall:** Run `opencode plugin remove opencode-colony` (npm installs), open **Settings → Colony Board → Uninstall...** in Desktop, or from a clone run `bun run uninstall:dry-run` followed by `bun run uninstall`.
+
+---
+
+*OpenCode Colony is a personal, experimental project. It is not affiliated with OpenCode/Anomaly or Google/Antigravity.*
