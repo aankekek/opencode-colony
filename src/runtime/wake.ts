@@ -1,5 +1,10 @@
 import type { ColonyBoardDB } from "../storage/db.js";
-import { checkPendingWakePosts, parseMentionsFromText, resolveWakeTargets } from "../core/mentions.js";
+import {
+  checkPendingWakePosts,
+  filterKnownMentions,
+  parseMentionsFromText,
+  resolveWakeTargets,
+} from "../core/mentions.js";
 import { hasFreshVerifierPass, isVerifierAuthor } from "./monitor.js";
 import { parseVerifierVerdict } from "../core/verdict.js";
 import type { ColonyChangedEvent } from "../bridge/rpc.js";
@@ -470,11 +475,17 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     }
 
     const parsed = parseMentionsFromText(text);
+    const colonyMembers =
+      typeof db.listMembers === "function" ? db.listMembers(colonyId, true) : [];
+    const resolvedMentions =
+      colonyMembers.length > 0
+        ? filterKnownMentions(parsed.memberMentions, colonyMembers)
+        : parsed.memberMentions;
     const post = db.addPost({
       colonyId,
       authorName,
       channel,
-      mentions: parsed.memberMentions,
+      mentions: resolvedMentions,
       channelMentions: parsed.channelMentions,
       isAll: parsed.isAll,
       body: text,

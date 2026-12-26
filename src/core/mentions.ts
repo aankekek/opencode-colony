@@ -80,6 +80,29 @@ export function parseMentionsFromText(text: string): ParsedMentions {
   };
 }
 
+const BUILTIN_MENTION_HANDLES = new Set(["coordinator", "verifier", "monitor", "narrator"]);
+
+/**
+ * Filters parsed `@mentions` down to known colony member handles, group prefixes,
+ * and built-in role handles so CSS at-rules (`@media`, `@keyframes`), npm scopes
+ * (`@types`, `@opencode`), and code annotations (`@override`) do not pollute board
+ * recipients, mention edges, or stall detection.
+ */
+export function filterKnownMentions(
+  mentions: string[],
+  members: Array<Pick<MemberRow, "name" | "group_prefix" | "role">>,
+): string[] {
+  if (mentions.length === 0) return [];
+  const allowed = new Set<string>(BUILTIN_MENTION_HANDLES);
+  for (const m of members) {
+    allowed.add(m.name.toLowerCase());
+    if (m.group_prefix) {
+      allowed.add(m.group_prefix.toLowerCase());
+    }
+  }
+  return mentions.filter((name) => allowed.has(name.toLowerCase()));
+}
+
 /**
  * Resolves which live members should be woken by a post.
  */

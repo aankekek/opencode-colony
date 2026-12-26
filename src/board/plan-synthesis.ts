@@ -111,6 +111,27 @@ function extractThreadOutcome(
   return "";
 }
 
+const VERIFICATION_TASK_RE =
+  /^(?:(?:independent|final|read[- ]?only)\s+)?verification\b|^(?:independent|final|read[- ]?only)\s+verif(?:y|ying)\b|^verif(?:y|ying)\s+(?:all\b|worker\b|workers\b|diffs?\b|changes?\b|output\b|results?\b|tracks?\b|colony\b)/i;
+
+/**
+ * Identifies an open, unassigned plan task that describes colony verification
+ * so it can be folded into the verifier's Verification thread instead of
+ * rendering a duplicate unstarted 0/1 track alongside `@verifier`.
+ */
+export function isUnassignedVerificationTask(
+  task: Pick<ColonyTaskRow, "label" | "status" | "assignee_member_id" | "assignee_name">,
+): boolean {
+  if (task.status !== "open" || task.assignee_member_id != null || task.assignee_name != null) {
+    return false;
+  }
+  const cleaned = String(task.label ?? "")
+    .replace(/^\s*(?:[-*]|#+|\d+[.)])\s+/, "")
+    .replace(/\*\*|__|`/g, "")
+    .trim();
+  return VERIFICATION_TASK_RE.test(cleaned);
+}
+
 export function synthesizeColonyPlan(args: SynthesizePlanArgs): SynthesizedColonyPlan {
   const { colony, members, dbTasks, posts } = args;
   const title = (colony.title ?? "").trim() || "Colony";
@@ -123,18 +144,18 @@ export function synthesizeColonyPlan(args: SynthesizePlanArgs): SynthesizedColon
 
   let goalLine = "";
   if (objective && objective.toLowerCase() !== title.toLowerCase()) {
-    goalLine = clipText(objective, 140);
+    goalLine = clipText(objective, 120);
   } else if (dbTasks.length > 0) {
     const labels = dbTasks.slice(0, 3).map((t) => shortTitle(shortenDisplayPaths(t.label), 36));
     const more = dbTasks.length > 3 ? `, +${dbTasks.length - 3} more` : "";
-    goalLine = clipText(`${dbTasks.length} ${dbTasks.length === 1 ? "task" : "tasks"} · ${labels.join(", ")}${more}`, 140);
+    goalLine = clipText(`${dbTasks.length} ${dbTasks.length === 1 ? "task" : "tasks"} · ${labels.join(", ")}${more}`, 120);
   } else if (teamWorkers.length > 0) {
     const active = teamWorkers.filter((m) => m.state === "working");
     const listed = (active.length > 0 ? active : teamWorkers).slice(0, 4).map((m) => `@${m.name}`).join(", ");
     const countLabel = active.length > 0
       ? `${active.length} active`
       : `${teamWorkers.length} ${teamWorkers.length === 1 ? "worker" : "workers"}`;
-    goalLine = clipText(`${countLabel} · ${listed}`, 140);
+    goalLine = clipText(`${countLabel} · ${listed}`, 120);
   }
 
   const tasksMap: Record<string, string> = {};
@@ -160,7 +181,23 @@ export function synthesizeColonyPlan(args: SynthesizePlanArgs): SynthesizedColon
     const resolveTaskAssignee = (t: SynthesizePlanArgs["dbTasks"][number]): string | undefined =>
       t.assignee_name || (t.assignee_member_id ? memberNameById.get(t.assignee_member_id) : undefined);
 
-    for (const t of dbTasks.slice(0, 6)) {
+    const unassigned = teamWorkers.filter(
+      (m) => !assignedIds.has(m.id) && !assignedNames.has(m.name),
+    );
+    const unassignedVerifiers = unassigned.filter((m) => m.role === "verifier");
+    const unassignedSupport = unassigned.filter((m) => m.role !== "verifier");
+
+    const foldedVerTasks =
+      unassignedVerifiers.length > 0
+        ? dbTasks.filter((t) => isUnassignedVerificationTask(t))
+        : [];
+    const foldedVerTaskIds = new Set(foldedVerTasks.map((t) => t.id));
+    const displayTasks =
+      foldedVerTaskIds.size > 0
+        ? dbTasks.filter((t) => !foldedVerTaskIds.has(t.id))
+        : dbTasks;
+
+    for (const t of displayTasks.slice(0, 6)) {
       const assignee = resolveTaskAssignee(t);
       const authorSet = new Set<string>(assignee ? [assignee] : []);
       const displayLabel = shortenDisplayPaths(t.label);
@@ -176,8 +213,8 @@ export function synthesizeColonyPlan(args: SynthesizePlanArgs): SynthesizedColon
       });
     }
 
-    if (dbTasks.length > 6) {
-      const overflow = dbTasks.slice(6);
+    if (displayTasks.length > 6) {
+      const overflow = displayTasks.slice(6);
       const overflowAuthors = new Set<string>();
       for (const t of overflow) {
         const assignee = resolveTaskAssignee(t);
@@ -192,21 +229,18 @@ export function synthesizeColonyPlan(args: SynthesizePlanArgs): SynthesizedColon
       });
     }
 
-    const unassigned = teamWorkers.filter(
-      (m) => !assignedIds.has(m.id) && !assignedNames.has(m.name),
-    );
-    const unassignedVerifiers = unassigned.filter((m) => m.role === "verifier");
-    const unassignedSupport = unassigned.filter((m) => m.role !== "verifier");
-
     if (unassignedVerifiers.length > 0) {
       const names = unassignedVerifiers.map((m) => m.name);
-      const goal = unassignedVerifiers.map((m) => tasksMap[m.name]).find(Boolean) || "Independent verification";
+      const goal =
+        foldedVerTasks.map((t) => shortTitle(shortenDisplayPaths(t.label), 100)).find(Boolean) ||
+        unassignedVerifiers.map((m) => tasksMap[m.name]).find(Boolean) ||
+        "Independent verification";
       threads.push({
         id: "thread-verification",
         title: "Verification",
         goal: clipText(goal, 100),
         outcome: extractThreadOutcome(posts, new Set(names), verifierNames),
-        tasks: names,
+        tasks: foldedVerTasks.length > 0 ? foldedVerTasks.map((t) => `task-${t.id}`) : names,
       });
     }
     if (unassignedSupport.length > 0) {

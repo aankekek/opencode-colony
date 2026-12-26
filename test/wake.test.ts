@@ -251,4 +251,56 @@ describe("verification requests are serialized per colony", () => {
     );
     expect(addedPosts.filter((p) => p.body.includes("[verify]"))).toHaveLength(1);
   });
+
+  test("postToBoard filters unknown @tokens like @media out of stored mentions", async () => {
+    const coord = makeMember({
+      id: "m_coord",
+      name: "coordinator",
+      role: "coordinator",
+      session_id: "sess_coord",
+    });
+    const worker = makeMember({
+      id: "m_css",
+      name: "css-dev",
+      role: "worker",
+      session_id: "sess_css",
+    });
+    const recordedMentions: string[][] = [];
+    const dbStub = {
+      getColony: () => ({ id: "sw1", status: "running" }),
+      getChannel: () => ({ id: "ch_main", colony_id: "sw1", name: "main", archived: 0 }),
+      getMemberByName: (_colonyId: string, name: string) =>
+        name === coord.name ? coord : name === worker.name ? worker : undefined,
+      getMemberChannels: () => ["main"],
+      listMembers: () => [coord, worker],
+      addPost: (args: { body: string; mentions: string[] }) => {
+        recordedMentions.push(args.mentions);
+        return makePost({
+          author_name: "verifier",
+          body: args.body,
+          mentions_json: JSON.stringify(args.mentions),
+        });
+      },
+      setMemberState: () => {},
+      advanceReadCursor: () => {},
+      getPostsPage: () => ({ posts: [], hasMore: false }),
+    };
+
+    const controller = createWakeController({
+      db: dbStub as unknown as ColonyBoardDB,
+      getAutoSpawnVerifier: () => false,
+      waiters: new Map<string, WaiterEntry>(),
+      promptSession: async () => undefined,
+      emitColonyChanged: () => {},
+      spawnVerifier: async () => undefined,
+    });
+
+    await controller.postToBoard(
+      "sw1",
+      "verifier",
+      "main",
+      "PASS @coordinator — checked @media (prefers-reduced-motion) and @css-dev output.",
+    );
+    expect(recordedMentions).toEqual([["coordinator", "css-dev"]]);
+  });
 });

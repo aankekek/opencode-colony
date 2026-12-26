@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ColonyBoardDB, openSqliteDatabase } from "../src/storage/db.js";
-import { parseMentionsFromText, stripFencedCodeBlocks } from "../src/core/mentions.js";
+import { filterKnownMentions, parseMentionsFromText, stripFencedCodeBlocks } from "../src/core/mentions.js";
 import { validateChannelName } from "../src/core/security.js";
 import { buildMemberOpeningPrompt } from "../src/core/prompts.js";
 import { evaluateActionForMember, resolveEffectivePluginOptions } from "../src/core/policy.js";
@@ -253,6 +253,26 @@ describe("fence-aware mention parsing", () => {
     expect(parsed.isAll).toBe(false);
     expect(parsed.channelMentions).toEqual([]);
     expect(parsed.memberMentions).toEqual(["outside", "inline-worker"]);
+  });
+
+  test("filterKnownMentions drops CSS at-rules and npm scopes while preserving members, group prefixes, and built-in roles", () => {
+    const parsed = parseMentionsFromText(
+      "PASS @coordinator — verified @media (prefers-reduced-motion), @keyframes spin, @opencode/plugin, @types/node, @lint, and @css-dev.",
+    );
+    const filtered = filterKnownMentions(parsed.memberMentions, [
+      { name: "coordinator", group_prefix: null, role: "coordinator" },
+      { name: "css-dev", group_prefix: null, role: "worker" },
+      { name: "lint-1", group_prefix: "lint", role: "worker" },
+    ]);
+    expect(filtered).toEqual(["coordinator", "lint", "css-dev"]);
+
+    // Built-in roles (verifier, monitor) are kept even before spawning.
+    expect(filterKnownMentions(["verifier", "monitor", "media"], [])).toEqual(["verifier", "monitor"]);
+
+    // If a member is actually named "media", it is preserved.
+    expect(
+      filterKnownMentions(["media"], [{ name: "media", group_prefix: null, role: "worker" }]),
+    ).toEqual(["media"]);
   });
 });
 

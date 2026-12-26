@@ -13,6 +13,7 @@ import {
   readColonyViewSnapshot,
 } from "./snapshot.js";
 import {
+  isUnassignedVerificationTask,
   synthesizeColonyPlan,
   type SynthesizedColonyPlan,
   type SynthesizePlanArgs,
@@ -389,6 +390,11 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
 
         const postCounts = new Map<string, number>();
         const edgeMap = new Map<string, { from: string; to: string; count: number; viaAll: boolean }>();
+        const knownEdgeTargets = new Set<string>();
+        for (const m of members) {
+          knownEdgeTargets.add(m.name);
+          if (m.group_prefix) knownEdgeTargets.add(m.group_prefix);
+        }
         for (const p of posts) {
           postCounts.set(p.author_name, (postCounts.get(p.author_name) ?? 0) + 1);
           const mentions = safeParseStringArray(p.mentions_json);
@@ -402,6 +408,7 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
             }
           }
           for (const target of mentions) {
+            if (!knownEdgeTargets.has(target)) continue;
             const key = `${p.author_name}->${target}`;
             const cur = edgeMap.get(key) ?? { from: p.author_name, to: target, count: 0, viaAll: false };
             cur.count += 1;
@@ -462,6 +469,23 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
             posts,
           });
 
+        const assignedTaskMemberIds = new Set(dbTasks.map((t) => t.assignee_member_id).filter(Boolean));
+        const assignedTaskMemberNames = new Set(dbTasks.map((t) => t.assignee_name).filter(Boolean));
+        const unassignedVerifier =
+          members.find(
+            (m) =>
+              m.role === "verifier" &&
+              m.state !== "killed" &&
+              !assignedTaskMemberIds.has(m.id) &&
+              !assignedTaskMemberNames.has(m.name),
+          ) ??
+          members.find(
+            (m) =>
+              m.role === "verifier" &&
+              !assignedTaskMemberIds.has(m.id) &&
+              !assignedTaskMemberNames.has(m.name),
+          );
+
         const payload = {
           conversationId: conversationIdParam ?? "",
           member: convMember?.name ?? null,
@@ -478,13 +502,30 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
           builtinOverview: true,
           systemAttention,
           channels: channels.filter((c) => c.name !== "main"),
-          tasks: dbTasks.map((t) => ({
-            id: t.id,
-            seq: t.seq,
-            label: t.label,
-            status: t.status,
-            assignee: t.assignee_name,
-          })),
+          tasks: dbTasks.map((t) => {
+            if (unassignedVerifier && isUnassignedVerificationTask(t)) {
+              const verStatus =
+                unassignedVerifier.track_status === "done" || colony.status === "completed"
+                  ? "done"
+                  : unassignedVerifier.state === "working"
+                    ? "assigned"
+                    : "open";
+              return {
+                id: t.id,
+                seq: t.seq,
+                label: t.label,
+                status: verStatus,
+                assignee: unassignedVerifier.name,
+              };
+            }
+            return {
+              id: t.id,
+              seq: t.seq,
+              label: t.label,
+              status: t.status,
+              assignee: t.assignee_name,
+            };
+          }),
           members: members.map((m) => ({
             id: m.id,
             name: m.name,

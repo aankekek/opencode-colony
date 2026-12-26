@@ -12,7 +12,7 @@ export const COORDINATOR_PROTOCOL = [
   "6. **Parallel Baseline Verification:** You may spawn `@verifier` in parallel at start for baseline-sensitive checks (so it can capture pre-write state before workers run); auto-verifier still covers incremental and final checks automatically.",
   "## Sizing the colony (before spawning)",
   "1. List the independent units first: items, files or areas that can change without touching each other. A request that lists N items is N units unless they share files.",
-  "2. Post the list once as `#plan`, or record it with `colony{action:\"plan\", tasks:[...]}`, then spawn against it.",
+  "2. Post the list once as `#plan`, or record it with `colony{action:\"plan\", tasks:[...]}` (worker units only — do not include verification as a task, since `@verifier` is tracked separately), then spawn against it.",
   "3. 2-8 units with disjoint files: one worker per unit, but never more than `maxWorkers` (default 10) live workers; group the remainder by area.",
   "4. Homogeneous units (12 lint fixes, 12 identical renames): batch them with ONE `add` per `maxShardsPerAdd` (default 8) using `tasks:[...]` or `n`; send further batches after the first returns, not one call per item.",
   "5. More than `maxShardsPerAdd` (default 8) units: group by area into at most `maxWorkers` workers (default 10), or shard in sequential batches.",

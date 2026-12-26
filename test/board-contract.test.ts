@@ -606,6 +606,104 @@ describe("synthesizeColonyPlan", () => {
     expect(t2.title).toBe("Short label");
     expect(t2.goal).toBe("");
   });
+
+  test("folds an open unassigned verification task into thread-verification instead of duplicating tracks", () => {
+    const plan = synthesizeColonyPlan({
+      colony: {
+        title: "Bee-Yellow Static Demo Page",
+        objective:
+          "Build a tiny static demo page in demo-output/: index.html with a heading and a counter button, style.css with a bee-yellow theme, and app.js.",
+        status: "completed",
+      },
+      members: [
+        { id: "m-coord", name: "coordinator", role: "coordinator", state: "waiting", brief: "Lead" },
+        { id: "m-w1", name: "html-dev", role: "worker", state: "waiting", brief: "index.html" },
+        { id: "m-w2", name: "css-dev", role: "worker", state: "waiting", brief: "style.css" },
+        { id: "m-ver", name: "verifier", role: "verifier", state: "waiting", brief: "Independent verifier" },
+      ],
+      dbTasks: [
+        { id: 1, label: "demo-output/index.html", status: "done", assignee_member_id: "m-w1", assignee_name: "html-dev" },
+        { id: 2, label: "demo-output/style.css", status: "done", assignee_member_id: "m-w2", assignee_name: "css-dev" },
+        { id: 3, label: "Independent verification — all files exist", status: "open", assignee_member_id: null, assignee_name: null },
+        { id: 4, label: "Verify user token in auth.ts", status: "open", assignee_member_id: null, assignee_name: null },
+      ],
+      posts: [
+        { colony_seq: 1, author_name: "verifier", body: "PASS — final verification complete." },
+      ],
+    });
+
+    // Task 3 ("Independent verification...") is folded into thread-verification;
+    // Task 4 ("Verify user token in auth.ts") is a feature task and stays separate.
+    expect(plan.threads.map((t) => t.id)).toEqual([
+      "task-thread-1",
+      "task-thread-2",
+      "task-thread-4",
+      "thread-verification",
+    ]);
+    const verThread = plan.threads.find((t) => t.id === "thread-verification")!;
+    expect(verThread.tasks).toEqual(["task-3"]);
+    expect(verThread.goal).toContain("Independent verification");
+    expect(verThread.outcome).toContain("PASS");
+
+    // goal.line stays within hive.js's 120-char display ceiling with a clean word boundary + ellipsis.
+    expect(plan.goal.line.length).toBeLessThanOrEqual(120);
+    expect(plan.goal.line.endsWith("…")).toBe(true);
+  });
+
+  test("/api/colony omits non-member edge targets and maps folded verification tasks to the unassigned verifier", async () => {
+    const board = await makeBoard();
+    try {
+      const verifier = board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "verifier",
+        sessionId: "sess-contract-ver",
+        role: "verifier",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "Independent verification",
+        channels: ["main"],
+      });
+      board.db.setTrackStatus(verifier.id, "done");
+
+      const tasks = board.db.createPlan(board.colony.id, [
+        "Build widget",
+        "Independent verification — all files exist",
+      ]);
+      const w1 = board.db.getMemberByName(board.colony.id, "w1")!;
+      board.db.assignTasks(board.colony.id, w1.id, w1.name, [tasks[0].id]);
+      board.db.completeTasksForMember(w1.id);
+
+      // Legacy post containing a non-member @media mention must not produce a phantom graph edge.
+      board.db.addPost({
+        colonyId: board.colony.id,
+        channel: "main",
+        authorName: "verifier",
+        mentions: ["coordinator", "media"],
+        channelMentions: [],
+        isAll: false,
+        body: "PASS @coordinator — checked @media rule",
+      });
+
+      const snap = await board.get();
+      expect(snap.edges.some((e: { to: string }) => e.to === "media")).toBe(false);
+      expect(snap.edges.some((e: { from: string; to: string }) => e.from === "verifier" && e.to === "coordinator")).toBe(true);
+
+      const verTask = snap.tasks.find((t: { id: number }) => t.id === tasks[1].id);
+      expect(verTask).toMatchObject({
+        assignee: "verifier",
+        status: "done",
+      });
+      expect(snap.plan.threads.map((t: { id: string }) => t.id)).toEqual([
+        `task-thread-${tasks[0].id}`,
+        "thread-verification",
+      ]);
+      const verThread = snap.plan.threads.find((t: { id: string }) => t.id === "thread-verification");
+      expect(verThread.tasks).toEqual([`task-${tasks[1].id}`]);
+    } finally {
+      await board.close();
+    }
+  });
 });
 
 describe("board token exchange", () => {
