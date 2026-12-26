@@ -10,7 +10,7 @@ Provisions and cleans isolated worker checkouts and recovers crashed provisions.
 
 - `inherit` — Shares the repo root directly; coordinate writes with `owned_globs` locks.
 - `share` — Git worktree on branch `colony/<colonyId>/<name>` under `~/.opencode-colony/<hash>/worktrees/`.
-- `branch` — Full Git clone under `clones/`, or bounded directory copy (`.colony-dircopy`, skipping symlinks and `.opencode`/data dir) for non-git roots.
+- `branch` — Full Git clone under `clones/`, or bounded directory copy (`.colony-dircopy`, skipping symlinks and OpenCode config/data dirs) for non-git roots.
 
 ## Safety Rules
 

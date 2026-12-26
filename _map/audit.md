@@ -17,14 +17,13 @@ Status ledger produced during the ICM restructure so agents know what is active,
 - `scripts/{install,uninstall}.ts` — CLI installer and uninstaller.
 - `test/*.test.ts` (20 suites) + `test/bun-test.d.ts` — Active verification suite.
 - `docs/{INSTALL,UNINSTALL,architecture-blueprint,opencode-tab-integration}.md` — Synced user/operator docs.
-- `.opencode/opencode.jsonc` — Project-local plugin config pointing at `"package": "../"`.
 - `.github/workflows/ci.yml` — Ubuntu + Windows matrix running install, typecheck, `build:gui`, `check:icm`, and `bun test`.
 
 ## `leftover` — Quarantined or Reconciled (do not cite as live specs)
 
 - `_archive/upstream-colony-board-README.md` — Original upstream Antigravity sidecar README moved from `assets/colony_board/README.md`. References nonexistent files (`main.mjs`, `remote_board.json`, `ANTIGRAVITY_LS_ADDRESS`, `colony_board_golden_test.go`). Superseded by [assets/colony_board/CONTEXT.md](../assets/colony_board/CONTEXT.md).
 - `tools/opencode-colony/` wrapper layout — Flattened to repo root; duplicate `tools/opencode-colony/README.md` (which had drifted defaults) was removed after consolidating into root [README.md](../README.md).
-- `sandbox-test-repo/.opencode/opencode.jsonc` handling in [src/bridge/uninstall.ts](../src/bridge/uninstall.ts) / [test/uninstall.test.ts](../test/uninstall.test.ts) — Legacy cleanup support only; the directory itself does not exist in this repo.
+- Legacy project-scoped colony config cleanup in [src/bridge/uninstall.ts](../src/bridge/uninstall.ts) / [test/uninstall.test.ts](../test/uninstall.test.ts) — Cleanup support only; this repo ships no project-local config.
 - `dist/` cleanup in [src/bridge/uninstall.ts](../src/bridge/uninstall.ts) — Retained solely to clean legacy pre-Psychoscript GUI builds on upgrading machines.
 
 ## `ghost` — Partially Wired or Absent (do not implement against these)

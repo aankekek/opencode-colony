@@ -18,7 +18,7 @@ Config file locations:
 | Windows | `%USERPROFILE%\.config\opencode\opencode.json` |
 | macOS / Linux | `~/.config/opencode/opencode.json` |
 
-The project file is `.opencode/opencode.jsonc` at the repo root.
+This repository ships no project-scoped config; register the plugin in the global config (Option A or B).
 
 ## Option A — global, one command
 
@@ -67,27 +67,7 @@ Edit the global config (create it if absent):
 
 `package` is an absolute path to the repository root (the folder containing `package.json`), not to `index.ts`. Forward slashes are fine on Windows. Restart the app.
 
-## Option C — project only
-
-```jsonc
-// .opencode/opencode.jsonc — resolved relative to this file
-{
-  "plugins": [
-    {
-      "package": "../",
-      "options": { "boardServer": true }
-    }
-  ]
-}
-```
-
-This registers the plugin for this repo only. The tools and board server work. The **desktop tab, pills, and Settings page need the global entry** in current builds, so use this together with A, B, or D if you want the UI.
-
-## Option D — global + project
-
-Install globally (A or B), then add the project entry (C). OpenCode reads both. For that repo, **project options win** over global options; the global entry is what lets the desktop GUI load. This is the setup used by this repo's own `.opencode/opencode.jsonc`.
-
-## Option E — another folder or clone
+## Option C — another folder or clone
 
 Copy or clone the repo anywhere, then point both paths at that location:
 

@@ -8,7 +8,7 @@ Use any of the three options below to review what will be removed and cleanly un
 
 1. Open **Settings → Colony Board → Uninstall...** (or run **Uninstall Colony Plugin** from the Command Palette).
 2. Review the interactive checklist of exact paths detected on your machine:
-   - **1. Plugin Registration & Configs** (edits global config to remove `opencode-colony` while preserving other plugins like `@slkiser/opencode-quota`; deletes dedicated project `.opencode/opencode.jsonc` & empty `.opencode/` folders, including relative `"package": "../"` and legacy `"package": ".."` entries)
+   - **1. Plugin Registration & Configs** (edits global config to remove `opencode-colony` while preserving other plugins like `@slkiser/opencode-quota`; removes colony entries from legacy project-scoped config files when present, including relative `"package": "../"` and `"package": ".."` entries, and prunes any emptied config folder)
    - **2. Git Worktrees & Colony Branches** (removes orphan `.opencode-colony` worktrees, runs `git worktree prune`, deletes `colony/*` branches)
    - **3. Runtime Data (`~/.opencode-colony`)** (stops active board server & closes SQLite DBs before deleting all workspace hashes, WALs, clones, `workspace-policy.json`, and `role-models.json`)
    - **4. Build Artifacts** (`node_modules/` and any legacy `dist/` inside the plugin root)
@@ -43,8 +43,7 @@ Useful CLI flags:
 ## Option C — Manual Full Uninstall Checklist
 
 ### 1. Plugin Registration
-- [ ] Delete project config (and empty `.opencode/` dir):
-  - `<workspace>/.opencode/opencode.jsonc`
+- [ ] Delete any legacy project-scoped colony config you created earlier (remove the colony entry and the emptied config folder)
 - [ ] Edit global config — remove only the `opencode-colony` entry from `plugins` (keep other plugins intact):
   - Windows: `%USERPROFILE%\.config\opencode\opencode.json` (or `%APPDATA%\opencode\opencode.json`)
   - macOS / Linux: `~/.config/opencode/opencode.json`

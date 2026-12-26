@@ -94,15 +94,13 @@ Fully **Quit and reopen** OpenCode Desktop (a window reload is not enough). On f
 A **Colony** panel and composer pill appear automatically for that session (they stay hidden on normal sessions by design). Run `/colony stop` or click **Exit** to leave Colony mode at any time.
 
 <details>
-<summary>Manual, project-only, and multi-clone install options (B–E)</summary>
+<summary>Manual and multi-clone install options (B–C)</summary>
 
 | Option | Scope | Desktop UI (panel, pills, Settings)? |
 | --- | --- | --- |
 | **A** (`bun run install:plugin`) | Global | Yes |
 | **B** (edit `~/.config/opencode/opencode.json`) | Global | Yes |
-| **C** (edit `.opencode/opencode.jsonc`) | Project only | No (tools + HTTP board only) |
-| **D** (Global + project) | Both | Yes (project `options` win per repo) |
-| **E** (another clone) | Global absolute path | Yes, after `bun install` |
+| **C** (another clone) | Global absolute path | Yes, after `bun install` |
 
 **Manual global config (`~/.config/opencode/opencode.json`):**
 
@@ -112,19 +110,6 @@ A **Colony** panel and composer pill appear automatically for that session (they
   "plugins": [
     {
       "package": "/absolute/path/to/opencode-colony",
-      "options": { "boardServer": true }
-    }
-  ]
-}
-```
-
-**Project-local config (`.opencode/opencode.jsonc`):**
-
-```jsonc
-{
-  "plugins": [
-    {
-      "package": "../",
       "options": { "boardServer": true }
     }
   ]
@@ -166,7 +151,7 @@ Nothing is auto-picked behind your back — workers inherit the coordinator's mo
 
 ## Safety & permissions
 
-- **Fail-closed writes** — Unknown/MCP write tools and missing `sessionID` fail closed; verifiers and coordinators (by default) cannot edit files; `.git`, `.opencode`, and `node_modules` are protected against path/symlink traversal.
+- **Fail-closed writes** — Unknown/MCP write tools and missing `sessionID` fail closed; verifiers and coordinators (by default) cannot edit files; `.git`, OpenCode config directories, and `node_modules` are protected against path/symlink traversal.
 - **Kill lock grace** — Killed workers retain file locks for up to 60s until in-flight tool calls quiesce.
 - **Opt-in shell widening** — Shell permissions are only ever tightened unless you explicitly enable `overrideShellAllow: true` or toggle **Auto-allow colony shell (Turbo)** for a trusted workspace.
 - **Localhost-only board** — Binds `127.0.0.1` with `Host`/`Origin` validation, `HttpOnly; SameSite=Strict` cookie exchange for top-level loads, CSP headers, and allowlisted extensions only.
