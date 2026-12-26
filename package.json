@@ -15,8 +15,7 @@
     "build:gui": "tsc --noEmit -p gui/tsconfig.json",
     "install:plugin": "bun run scripts/install.ts",
     "uninstall": "bun run scripts/uninstall.ts",
-    "uninstall:dry-run": "bun run scripts/uninstall.ts --dry-run",
-    "check:icm": "python3 _tools/check_icm.py"
+    "uninstall:dry-run": "bun run scripts/uninstall.ts --dry-run"
   },
   "dependencies": {
     "@opencode/plugin": "2.6.7"

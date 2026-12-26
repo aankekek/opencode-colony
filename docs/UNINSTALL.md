@@ -77,8 +77,8 @@ Useful CLI flags:
 - [ ] `<TEMP>/opencode-debug.json`
 
 ### 5. Preserved by Default (No Runtime Effect)
-- Source files: `{src,gui,test,assets,docs,scripts,_map,_shared,_tools,index.ts,package.json,tsconfig.json,bun.lock}`
-- Repo context & docs: `AGENTS.md`, `CLAUDE.md`, `CONTEXT.md`, `README.md`, `.gitignore`
+- Source files: `{src,gui,test,assets,docs,scripts,index.ts,package.json,tsconfig.json,bun.lock}`
+- Repo context & docs: `AGENTS.md`, `CLAUDE.md`, `README.md`, `.gitignore`
 - Existing backups in `~/.config/opencode/`
 
 ### 6. Optional — Remove the Source Folder Completely

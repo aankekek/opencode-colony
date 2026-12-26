@@ -19,10 +19,9 @@
 - Never mutate real `~/.config/opencode/` or `~/.opencode-colony/` in tests; pass explicit `homeDir`, `tempDir`, `globalConfigDirs`, or `dbPath`.
 - Keep Windows path semantics (case-insensitive roots, drive letters, CRLF) in mind — CI runs on both `ubuntu-latest` and `windows-latest`.
 
-## ICM Documentation
+## Documentation & Verification
 
-- `AGENTS.md`: strictly `<= 60` lines (catalog & routing only).
-- `CLAUDE.md`: `@AGENTS.md` pointer.
-- Every scoped `CONTEXT.md`: `<= 120` lines, naming owned files, public contract, boundaries, and test coverage.
-- Link files with relative Markdown paths so `_tools/links.py` verifies them.
-- Archive obsolete upstream reference docs under `_archive/` with a provenance header; never delete historical evidence silently.
+- Keep [AGENTS.md](../../AGENTS.md) concise (`<= 60` lines) as the contributor and agent entry point; [CLAUDE.md](../../CLAUDE.md) stays an `@AGENTS.md` pointer.
+- Link repository files with relative Markdown paths.
+- Run `bun run uninstall:dry-run` when touching `scripts/` or `src/bridge/uninstall.ts`.
+- Update [nouns.md](nouns.md) and [impact.md](impact.md) when adding/renaming modules, changing `PluginOptions`, RPC methods, SQLite tables, or `SETTINGS_ENTRIES`.

@@ -538,8 +538,8 @@ export function buildUninstallPlan(env?: UninstallEnvOptions): UninstallPlan {
     runtimeDataDir,
     categories,
     preserved: [
-      "Source files: {src,gui,test,assets,docs,scripts,_map,_shared,_tools,index.ts,package.json,tsconfig.json,bun.lock}",
-      "Repo context & docs: AGENTS.md, CLAUDE.md, CONTEXT.md, README.md, .gitignore",
+      "Source files: {src,gui,test,assets,docs,scripts,index.ts,package.json,tsconfig.json,bun.lock}",
+      "Repo context & docs: AGENTS.md, CLAUDE.md, README.md, .gitignore",
       "Existing backups in ~/.config/opencode/",
     ],
     reloadCommands,

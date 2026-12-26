@@ -1,8 +1,8 @@
 # OpenCode Colony
 
-> **Note:** This project is 100% vibecoded — I really like how Swarm Mode works in Antigravity, so I recreated it for OpenCode v2. Expect rough edges and feel free to fork or open issues!
+> "When I say swarm, open up a bunch of sub agents and start macrotasking." — xQc, December 2026 stream
 
-Parallel multi-agent orchestration for **OpenCode Desktop 2.6.7+** (`@opencode/plugin@2.6.7`, Rune GPU UI) — inspired by [Antigravity Swarm](https://antigravity.google/docs/swarm/). Run `/colony <task>` to turn your session into a hands-off coordinator that splits work across isolated workers, tracks progress on a shared SQLite message board, and verifies results before finishing.
+This project is 100% vibecoded — I really like how Swarm Mode works in Antigravity, so I recreated it for OpenCode v2. Expect rough edges and feel free to fork or open issues! Parallel multi-agent orchestration for **OpenCode Desktop 2.6.7+** (`@opencode/plugin@2.6.7`, Rune GPU UI) — inspired by Antigravity Swarm Mode. Run `/colony <task>` to turn your session into a hands-off coordinator that splits work across isolated workers, tracks progress on a shared SQLite message board, and verifies results before finishing.
 
 ---
 
@@ -71,7 +71,7 @@ In **OpenCode Desktop 2.6.7+**, `opencode-colony` loads a zero-build Psychoscrip
 
 ## Quick start
 
-**Requirements:** [OpenCode Desktop 2.6.7+](https://opencode.ai) (`@opencode/plugin@2.6.7`), [Bun](https://bun.sh), and Git (for worktree/clone isolation). Python 3 is optional for `bun run check:icm`.
+**Requirements:** [OpenCode Desktop 2.6.7+](https://opencode.ai) (`@opencode/plugin@2.6.7`), [Bun](https://bun.sh), and Git (for worktree/clone isolation).
 
 ### 1. Install globally (recommended)
 
@@ -221,9 +221,8 @@ bun install --frozen-lockfile
 bun run typecheck
 bun run build:gui
 bun test --timeout 30000
-bun run check:icm
 ```
 
-- **Contributors & AI agents:** Start at [AGENTS.md](AGENTS.md), [CONTEXT.md](CONTEXT.md), and [_map/CONTEXT.md](_map/CONTEXT.md) (ICM System Map).
-- **Guides:** [Install](docs/INSTALL.md) · [Uninstall](docs/UNINSTALL.md) · [Architecture Blueprint](docs/architecture-blueprint.md) · [Desktop Tab Integration](docs/opencode-tab-integration.md)
+- **Contributors & AI agents:** Start at [AGENTS.md](AGENTS.md) and [docs/architecture/invariants.md](docs/architecture/invariants.md).
+- **Guides:** [Install](docs/INSTALL.md) · [Uninstall](docs/UNINSTALL.md) · [Desktop Tab Integration](docs/opencode-tab-integration.md)
 - **Uninstall:** Open **Settings → Colony Board → Uninstall...** in Desktop, or run `bun run uninstall:dry-run` followed by `bun run uninstall`.
