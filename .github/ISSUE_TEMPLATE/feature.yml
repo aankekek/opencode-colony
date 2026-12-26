@@ -1,0 +1,48 @@
+name: Feature request
+description: Suggest an improvement to opencode-colony
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what is missing or painful today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior you would like — commands, options, UI, defaults.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you already use, or other approaches you ruled out.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of the project would this touch?
+      multiple: true
+      options:
+        - Runtime / orchestration (src/runtime)
+        - Core policy (src/core)
+        - Storage / SQLite (src/storage)
+        - Workspace isolation (src/workspace)
+        - Board server (src/board)
+        - RPC / bridge (src/bridge)
+        - Desktop GUI (gui)
+        - Colony Board web UI (assets/colony_board)
+        - Install / uninstall tooling (scripts)
+        - Documentation
+        - Tests / CI
+  - type: checkboxes
+    id: fit
+    attributes:
+      label: Fit check
+      options:
+        - label: This fits parallel multi-agent orchestration (it can be split across colony workers), rather than a normal single session.

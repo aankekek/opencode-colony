@@ -1,0 +1,73 @@
+name: Bug report
+description: Something isn't working as expected
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please do **not** report security vulnerabilities here —
+        use [SECURITY.md](../../SECURITY.md) / private vulnerability reporting instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the bug, and the behavior you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps, including the `/colony` task or config involved if relevant.
+      placeholder: |
+        1. …
+        2. …
+    validations:
+      required: true
+  - type: input
+    id: colony-version
+    attributes:
+      label: opencode-colony version
+      placeholder: "e.g. 0.1.0, or a commit hash"
+    validations:
+      required: true
+  - type: input
+    id: opencode-version
+    attributes:
+      label: OpenCode Desktop version
+      placeholder: "e.g. 2.6.7"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: How did you install the plugin?
+      options:
+        - "bun run install:plugin"
+        - Manual global config (docs/INSTALL.md Option B/C)
+        - Other
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: |
+        Paste relevant logs/screenshots. Redact board tokens (`?token=…`), personal
+        paths, and anything you would not want public.
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant config (optional)
+      description: The `plugins` entry for opencode-colony from your global `opencode.json` — without secrets.
+      placeholder: |
+        "options": { … }

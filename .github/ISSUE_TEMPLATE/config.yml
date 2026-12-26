@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/aankekek/opencode-colony/security/advisories/new
+    about: Report vulnerabilities privately per SECURITY.md — do not open a public issue.
+  - name: Installation help
+    url: https://github.com/aankekek/opencode-colony/blob/main/docs/INSTALL.md
+    about: Setup, manual install, verification, and uninstall steps.
+  - name: Project overview
+    url: https://github.com/aankekek/opencode-colony/blob/main/README.md
+    about: What Colony does, roles, and quick start.
