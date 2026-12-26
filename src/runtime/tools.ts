@@ -415,7 +415,7 @@ export async function registerColonyTools(
             return toolJson({ ok: false, error: "task_ids must contain at least one unit id." });
           }
           const uniqueTaskIds = requestedTaskIds ? Array.from(new Set(requestedTaskIds)) : undefined;
-          const cap = positiveInt(deps.options.maxWorkers) ?? 6;
+          const cap = positiveInt(deps.options.maxWorkers) ?? 10;
           const shardCap = positiveInt(deps.options.maxShardsPerAdd) ?? 8;
 
           if (count !== undefined && count > shardCap) {

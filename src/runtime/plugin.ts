@@ -113,7 +113,7 @@ export const colonyRuntimePlugin = Plugin.define({
       Number.isInteger(options.maxWorkers) &&
       options.maxWorkers > 0
         ? options.maxWorkers
-        : 6;
+        : 10;
     const debugEvents = options.debugEvents ?? false;
     const debugHooks = options.debugHooks ?? false;
     let autoSpawnVerifier = options.autoSpawnVerifier !== false;

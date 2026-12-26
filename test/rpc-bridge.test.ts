@@ -689,7 +689,7 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       expect(res.ok).toBe(true);
       expect(res.spawned).toHaveLength(3);
       expect(res.workers).toBe(3);
-      expect(res.cap).toBe(6);
+      expect(res.cap).toBe(10);
       expect(res.open_tracks).toBe(3);
       expect(res.shard_cap).toBe(8);
     });
@@ -1095,7 +1095,7 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
           }, toolCtx),
         );
         expect(six.ok).toBe(true);
-        expect(six.cap).toBe(6);
+        expect(six.cap).toBe(10);
         expect(six.workers).toBe(6);
       },
       { maxWorkers: 0, maxShardsPerAdd: -3 },

@@ -5,7 +5,7 @@ import { parseVerifierVerdict } from "../core/verdict.js";
 export interface MonitorConfig {
   stallTimeoutMs: number;
   monitorIntervalMs: number;
-  /** Worker cap used by the coverage nudge. Defaults to 6 when omitted. */
+  /** Worker cap used by the coverage nudge. Defaults to 10 when omitted. */
   maxWorkers?: number;
 }
 
@@ -217,7 +217,7 @@ export function startStallMonitor(
   // next stalled tick escalates to @coordinator instead of re-pinging forever.
   const pingedUnanswered = new Map<string, { memberName: string; mentionSeq: number }>();
   const postTimeoutMs = Math.max(100, Math.min(config.monitorIntervalMs, 15_000));
-  const maxWorkers = config.maxWorkers ?? 6;
+  const maxWorkers = config.maxWorkers ?? 10;
 
   const timer = setInterval(async () => {
     try {

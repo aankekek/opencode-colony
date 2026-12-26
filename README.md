@@ -1,6 +1,6 @@
-# opencode colony
+# OpenCode Colony
 
-> **Note:** This project is 100% vibecoded — I really like how Colony Mode works in Antigravity, so I recreated it for OpenCode v2. Expect rough edges and feel free to fork or open issues!
+> **Note:** This project is 100% vibecoded — I really like 'Swarm Mode', so I recreated it for OpenCode v2. Expect rough edges and feel free to fork or open issues!
 
 Parallel multi-agent orchestration for **OpenCode Desktop 2.6.7+** (`@opencode/plugin@2.6.7`, Rune GPU UI) — inspired by [Antigravity Swarm](https://antigravity.google/docs/swarm/). Run `/colony <task>` to turn your session into a hands-off coordinator that splits work across isolated workers, tracks progress on a shared SQLite message board, and verifies results before finishing.
 
@@ -32,7 +32,7 @@ You ──▶ /colony <task>
            └──▶ Colony Board UI (Desktop split pane, Hive graph, Overview, Pills)
 ```
 
-1. **Plan & split** — `/colony` promotes your session to `@coordinator`, lists independent units (`colony{action:"plan"}`), and assigns each slice to named workers (up to `maxWorkers`, default `6`).
+1. **Plan & split** — `/colony` promotes your session to `@coordinator`, lists independent units (`colony{action:"plan"}`), and assigns each slice to named workers (up to `maxWorkers`, default `10`, configurable).
 2. **Parallel execution** — Workers run in parallel with isolated Git worktrees (`share`), clones (`branch`), or lock-guarded shared folders (`inherit`). Workers can also spawn helper workers when needed.
 3. **Zero-token sleep** — Waiting or finished members park via `colony_wait` at zero tokens and wake automatically when `@mentioned`, addressed via `@#channel`, or broadcast via `@all`.
 4. **Independent verification** — A read-only `@verifier` captures baselines, inspects diffs, and runs checks incrementally as tracks finish. Only after `@verifier` posts `PASS` does `@coordinator` call `colony{action:"complete"}` to release locks and clean up workspaces.
@@ -196,7 +196,7 @@ Nothing is auto-picked behind your back — workers inherit the coordinator's mo
 | `dbPath` | unset | Explicit SQLite path (defaults to `~/.opencode-colony/<repoHash>/board.db`). |
 | `autoSpawnVerifier` | `true` | Auto-spawn or wake `@verifier` when worker tracks finish. |
 | `autoSpawnMonitor` | `false` | Auto-spawn an LLM `@monitor` session alongside the built-in watchdog. |
-| `maxWorkers` | `6` | Maximum live workers per colony. |
+| `maxWorkers` | `10` | Maximum live workers per colony (configurable). |
 | `maxShardsPerAdd` | `8` | Maximum sharded members created in a single `add` call. |
 | `quotaResumeDelayMs` | `30000` | Base exponential backoff before auto-resuming a quota-paused member (up to 3 retries). |
 | `branchCopyMaxEntries` | `5000` | Max file/dir entries copied in non-git `branch` mode. |

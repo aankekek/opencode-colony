@@ -71,7 +71,7 @@ export interface PluginOptions {
   autoSpawnVerifier?: boolean;
   /** Auto-spawn a stall-watchdog @monitor when a worker is spawned (default: false). */
   autoSpawnMonitor?: boolean;
-  /** Maximum live workers per colony; extra units must be grouped (default: 6). */
+  /** Maximum live workers per colony; extra units must be grouped (default: 10). */
   maxWorkers?: number;
   /** Maximum members spawned by one `add` call; split into sequential batches (default: 8). */
   maxShardsPerAdd?: number;
