@@ -2,6 +2,7 @@ import type { Plugin } from "@opencode/plugin";
 import { randomBytes } from "node:crypto";
 import { KILL_LOCK_GRACE_MS, type ColonyBoardDB } from "../storage/db.js";
 import { formatModelSpec, isModelSpecInCatalog, listAvailableModels, resolveAndValidateModel } from "../core/models.js";
+import { resolveRecommendedRoleModels } from "../core/recommended-models.js";
 import type { ColonyChangedEvent, UninstallResult, UninstallSelection } from "./rpc.js";
 import type { MemberRole, ModelSelection, PendingKillCleanupEntry } from "../types.js";
 import { buildUninstallPlan, executeUninstallPlan } from "./uninstall.js";
@@ -504,6 +505,11 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           ? `${catalog.models[0].providerID}/${catalog.models[0].id}`
           : "";
       const liveMembers = colony ? db.listMembers(colony.id, false) : [];
+      // Per-role recommended specs (Setup Wizard targets), resolved from the
+      // same catalog the GUI sees. No fallback override is passed, so a role
+      // with no catalog match surfaces its target `fallbackSpec`, exactly as
+      // the wizard resolver does. Display only: nothing is persisted here.
+      const recommendedRoleModels = resolveRecommendedRoleModels(catalog.models);
       const pickRoleModel = (role: "coordinator" | "worker" | "verifier" | "monitor" | "narrator") => {
         const member = liveMembers.find((m) => m.role === role);
         if (member?.model_provider && member?.model_id) {
@@ -516,6 +522,12 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         const configured = deps.roleModels[role];
         if (configured && (catalog.models.length === 0 || isModelSpecInCatalog(configured, catalog.models))) {
           return configured;
+        }
+        if (role !== "narrator") {
+          const recommended = recommendedRoleModels[role];
+          if (recommended) {
+            return recommended;
+          }
         }
         return defaultSpec;
       };

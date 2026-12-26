@@ -1329,6 +1329,105 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
     expect(picker.isOpen("role-picker")).toBe(false);
   });
 
+  test("expanded picker keeps listbox option-only and renders labelled effort panels outside the listbox with opaque fills", () => {
+    const uiMock = createUiMock();
+    const pickerMod = loadGuiCommonJs(join(GUI_DIR, "model_picker.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerModelPicker: (deps: { ctx: unknown; changed: ReturnType<typeof createSignal<[]>> }) => {
+        renderTrigger: (args: Record<string, unknown>) => MockUiNode;
+        isOpen: (key: string) => boolean;
+      };
+    };
+
+    const options = [
+      { spec: "zeta/recommended-pro#high", label: "zeta/recommended-pro#high", isRecommended: true },
+      { spec: "zeta/recommended-pro#low", label: "zeta/recommended-pro#low" },
+      { spec: "alpha/model-a#high", label: "alpha/model-a#high" },
+      { spec: "alpha/model-a#max", label: "alpha/model-a#max" },
+      { spec: "opencode/big-pickle-free", label: "opencode/big-pickle-free (Big Pickle Free)" },
+    ];
+
+    const changed = createSignal<[]>();
+    const harness = createMockWindowContext({
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+    });
+    const picker = pickerMod.registerModelPicker({ ctx: harness.ctx, changed });
+    const mockView = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    const renderPicker = (value = "") =>
+      picker.renderTrigger({
+        view: mockView,
+        key: "struct-picker",
+        value,
+        options,
+        onSelect: () => {},
+      });
+
+    const trigger = findUiNode(
+      renderPicker("zeta/recommended-pro#high"),
+      (node, props) => node.type === "button" && props.key === "struct-picker",
+    );
+    expect(trigger).toBeDefined();
+    (getNodeProps(trigger!).onPress as () => void)();
+    expect(picker.isOpen("struct-picker")).toBe(true);
+
+    const tree = renderPicker("zeta/recommended-pro#high");
+    const panel = findUiNode(tree, (_node, props) => props.key === "struct-picker-panel");
+    expect(panel).toBeDefined();
+    expect(getNodeProps(panel!).fill).toBe("surface-2");
+
+    const panelChildren = panel!.args[1] as MockUiNode[];
+    const listbox = findUiNode(
+      panel,
+      (node, props) => node.type === "listbox" && props.key === "struct-picker-list",
+    );
+    expect(listbox).toBeDefined();
+    const listChildren = listbox!.args[1] as MockUiNode[];
+    expect(listChildren).toHaveLength(3);
+    expect(listChildren.every((node) => node.type === "option")).toBe(true);
+    expect(
+      collectUiNodes(listbox!, (node) => node.type === "col" && JSON.stringify(node).includes("Thinking effort")),
+    ).toEqual([]);
+
+    const effortKeyPrefix = "struct-picker-effort-";
+    const effortPanels = panelChildren.filter((node) =>
+      String(getNodeProps(node).key ?? "").startsWith(effortKeyPrefix),
+    );
+    expect(effortPanels).toHaveLength(1);
+    expect(panelChildren.indexOf(listbox!)).toBeLessThan(panelChildren.indexOf(effortPanels[0]!));
+    expect(getNodeProps(effortPanels[0]!).fill).toBe("surface-1");
+    expect(JSON.stringify(effortPanels[0]!)).toContain("Thinking effort");
+    expect(JSON.stringify(effortPanels[0]!)).toContain("zeta/recommended-pro");
+    expect(JSON.stringify(effortPanels[0]!)).toContain("High");
+    expect(JSON.stringify(effortPanels[0]!)).toContain("Low");
+
+    // Variant search can auto-expand multiple groups: every strip is a labelled sibling after the listbox, in group order
+    const searchField = findUiNode(tree, (_node, props) => props.key === "struct-picker-search");
+    expect(searchField).toBeDefined();
+    (getNodeProps(searchField!).editor as { SetText: (val: string) => void }).SetText("high");
+
+    const searchedTree = renderPicker("zeta/recommended-pro#high");
+    const searchedPanel = findUiNode(searchedTree, (_node, props) => props.key === "struct-picker-panel");
+    const searchedListbox = findUiNode(
+      searchedPanel,
+      (node, props) => node.type === "listbox" && props.key === "struct-picker-list",
+    );
+    expect(searchedListbox).toBeDefined();
+    expect((searchedListbox!.args[1] as MockUiNode[]).every((node) => node.type === "option")).toBe(true);
+
+    const searchedChildren = searchedPanel!.args[1] as MockUiNode[];
+    const searchedEfforts = searchedChildren.filter((node) =>
+      String(getNodeProps(node).key ?? "").startsWith(effortKeyPrefix),
+    );
+    expect(searchedEfforts).toHaveLength(2);
+    expect(searchedChildren.indexOf(searchedListbox!)).toBeLessThan(
+      searchedChildren.indexOf(searchedEfforts[0]!),
+    );
+    expect(getNodeProps(searchedEfforts[1]!).fill).toBe("surface-1");
+    expect(JSON.stringify(searchedEfforts[0]!)).toContain("zeta/recommended-pro");
+    expect(JSON.stringify(searchedEfforts[1]!)).toContain("alpha/model-a");
+  });
+
   test("split-pane hosting, pane fallback, preferSplitPane=false, panel.onFocus refresh, loading skeleton, and expand/restore width", async () => {
     const uiMock = createUiMock();
     const pluginMock = {

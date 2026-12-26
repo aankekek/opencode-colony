@@ -416,7 +416,9 @@ function registerModelPicker(deps) {
     }
 
     /** @type {UiNode[]} */
-    const listChildren = [];
+    const optionChildren = [];
+    /** @type {UiNode[]} */
+    const effortChildren = [];
     for (let idx = 0; idx < filtered.length; idx++) {
       const { group, autoExpand } = filtered[idx];
       const isSelectedGroup =
@@ -477,7 +479,7 @@ function registerModelPicker(deps) {
         );
       }
 
-      listChildren.push(
+      optionChildren.push(
         ui.option(
           {
             key: key + "-opt-" + idx,
@@ -572,7 +574,7 @@ function registerModelPicker(deps) {
           );
         }
 
-        listChildren.push(
+        effortChildren.push(
           ui.col(
             {
               key: key + "-effort-" + idx,
@@ -584,10 +586,18 @@ function registerModelPicker(deps) {
               gap: 4,
             },
             [
-              ui.text("Thinking effort", {
-                size: 11,
-                color: "text-weak",
-              }),
+              ui.row({ gap: 6, align: "center" }, [
+                ui.text("Thinking effort", {
+                  size: 11,
+                  color: "text-weak",
+                }),
+                ui.text(group.displayName || group.baseSpec, {
+                  size: 10,
+                  color: "text-weak",
+                  truncate: true,
+                  grow: 1,
+                }),
+              ]),
               ui.row({ gap: 4, wrap: true }, effortButtons),
             ]
           )
@@ -628,8 +638,9 @@ function registerModelPicker(deps) {
                 scrollY: true,
                 gap: 4,
               },
-              listChildren
+              optionChildren
             ),
+        ...effortChildren,
       ]
     );
   }

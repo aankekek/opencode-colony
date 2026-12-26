@@ -2532,7 +2532,7 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
     }
   });
 
-  test("verifier opening prompt includes baseline-at-spawn, handoff-ref comparison, and Markdown table guidance; coordinator protocol links board", () => {
+  test("verifier opening prompt includes baseline-at-spawn timing/attribution, handoff-ref comparison, and Markdown table guidance; coordinator protocol links board", () => {
     expect(COORDINATOR_PROTOCOL).toContain("[Open the Colony Board](colony://board)");
 
     const verifierPrompt = buildMemberOpeningPrompt({
@@ -2550,6 +2550,14 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
     expect(verifierPrompt).toContain("Baseline-at-spawn");
     expect(verifierPrompt).toContain("Handoff-ref comparison");
     expect(verifierPrompt).toContain("| Check | Result |");
+    expect(verifierPrompt).toContain('citing capture time, latest board `#seq` seen, and observed state compared against worker spawn/`[done]` (`#seq`)');
+    expect(verifierPrompt).toContain('NEVER "pre-existing before writer" based only on observing an existing file in a late/parallel baseline');
+    expect(verifierPrompt).toContain('baseline capture time vs writer spawn/handoff and file mtime, or true pre-writer capture');
+    expect(verifierPrompt).toContain("report the baseline timing race / ambiguous state and verify against the worker's handoff `#seq`, mtime/hash, and diff");
+    expect(verifierPrompt).toContain('Explicitly flag pre-existing targets only when evidence proves they existed prior to the writer running');
+    expect(verifierPrompt).toContain('report the timing race/ambiguity and verify against worker handoff `#seq` + mtime/hash/diff');
+    expect(verifierPrompt).toContain('do not attribute pre-existence without pre-writer evidence');
+    expect(verifierPrompt).toContain("Start final verdict lines with `PASS` or `FAIL`");
   });
 
   test("parseVerifierVerdict parses PASS and FAIL posts containing Markdown | Check | Result | verification tables", () => {

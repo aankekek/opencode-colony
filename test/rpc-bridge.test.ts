@@ -124,6 +124,75 @@ async function withBridgeHarness(
   }
 }
 
+async function createDirectRoleConfigHandlers(
+  tempDir: string,
+  opts: {
+    catalog: any[];
+    defaultModel?: { providerID: string; modelID: string };
+    roleModels?: Record<string, string>;
+  },
+) {
+  const db = new ColonyBoardDB(await openSqliteDatabase(":memory:"), tempDir);
+  const persisted = { calls: 0 };
+  const roleModels: Record<string, string> = { ...(opts.roleModels ?? {}) };
+  const handlers = createRpcHandlers({
+    db,
+    isDbClosed: () => false,
+    ctx: {
+      model: {
+        list: async () => opts.catalog,
+        default: async () => opts.defaultModel,
+      },
+      session: { switchModel: async () => {} },
+    } as any,
+    getBoardUrl: () => "http://127.0.0.1:0",
+    getBoardToken: () => "tok",
+    canonicalWorkspaceRoot: tempDir,
+    roleModels: roleModels as any,
+    persistRoleModels: () => {
+      persisted.calls++;
+    },
+    getAutoSpawnVerifier: () => true,
+    setAutoSpawnVerifier: () => {},
+    emitColonyChanged: () => {},
+    resolveWaiterAborted: () => {},
+    waitForQuiesce: async () => true,
+    pendingKillCleanup: new Map(),
+    switchMemberModelInPlace: async () => ({
+      name: "w1",
+      model: "opencode-go/muse-ember-1.1",
+      preserved_history: true,
+      rerun: false,
+    }),
+    beforeUninstallRuntimeDataDelete: async () => {},
+  });
+  return { db, handlers, persisted, roleModels };
+}
+
+const wizardCatalogFixture = [
+  {
+    providerID: "opencode-go",
+    id: "deepseek-v4.1-flash",
+    enabled: true,
+    status: "active",
+    variants: [{ id: "low" }, { id: "high" }, { id: "max" }],
+  },
+  {
+    providerID: "opencode-go",
+    id: "muse-ember-1.1",
+    enabled: true,
+    status: "active",
+    variants: [{ id: "max" }],
+  },
+  {
+    providerID: "opencode-go",
+    id: "iceman-contributor-free",
+    enabled: true,
+    status: "active",
+    variants: [],
+  },
+];
+
 describe("COLONY_RPC_DEF and RPC bridge", () => {
   test("COLONY_RPC_DEF defines id, 12 methods, and changed event", () => {
     expect(COLONY_RPC_DEF.id).toBe("local.opencode-colony");
@@ -1393,7 +1462,7 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
     });
   });
 
-  test("getRoleConfig filters out persisted non-catalog role model and falls back to defaultModel", async () => {
+  test("getRoleConfig filters out persisted non-catalog role model and falls back to recommended model", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "colony-role-catalog-"));
     try {
       const db = new ColonyBoardDB(await openSqliteDatabase(":memory:"), tempDir);
@@ -1438,7 +1507,153 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       const cfg = (await handlers.getRoleConfig({})) as {
         roleModels: Record<string, string>;
       };
-      expect(cfg.roleModels.worker).toBe("opencode-go/muse-ember-1.1");
+      expect(cfg.roleModels.worker).toBe("opencode-go/muse-ember-1.1#max");
+      db.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("getRoleConfig on fresh config falls back to per-role recommended models (wizard agreement)", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-role-fresh-"));
+    try {
+      const { db, handlers, persisted, roleModels } = await createDirectRoleConfigHandlers(tempDir, {
+        catalog: wizardCatalogFixture,
+        defaultModel: { providerID: "opencode-go", modelID: "muse-ember-1.1" },
+        roleModels: {},
+      });
+
+      const cfg = (await handlers.getRoleConfig({})) as {
+        roleModels: Record<string, string>;
+      };
+      expect(cfg.roleModels).toEqual({
+        coordinator: "opencode-go/deepseek-v4.1-flash#high",
+        worker: "opencode-go/muse-ember-1.1#max",
+        verifier: "opencode-go/deepseek-v4.1-flash#max",
+        monitor: "opencode-go/iceman-contributor-free",
+        narrator: "opencode-go/muse-ember-1.1",
+      });
+      // Display-only fallback: recommended specs are not persisted.
+      expect(persisted.calls).toBe(0);
+      expect(roleModels).toEqual({});
+      db.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("getRoleConfig recommendations stay display-only until setRoleModel explicitly persists one role", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-role-apply-"));
+    try {
+      const { db, handlers, persisted, roleModels } = await createDirectRoleConfigHandlers(tempDir, {
+        catalog: wizardCatalogFixture,
+        defaultModel: { providerID: "opencode-go", modelID: "muse-ember-1.1" },
+        roleModels: {},
+      });
+
+      const initial = (await handlers.getRoleConfig({})) as {
+        roleModels: Record<string, string>;
+      };
+      expect(initial.roleModels.coordinator).toBe("opencode-go/deepseek-v4.1-flash#high");
+      expect(initial.roleModels.worker).toBe("opencode-go/muse-ember-1.1#max");
+      expect(persisted.calls).toBe(0);
+      expect(roleModels).toEqual({});
+
+      const chosen = "opencode-go/deepseek-v4.1-flash#low";
+      const applied = (await handlers.setRoleModel({ role: "worker", model: chosen })) as {
+        ok: boolean;
+        model?: string;
+      };
+      expect(applied.ok).toBe(true);
+      expect(applied.model).toBe(chosen);
+      expect(persisted.calls).toBe(1);
+      // Only the explicitly applied role is persisted; other recommendations are not.
+      expect(roleModels).toEqual({ worker: chosen });
+
+      const updated = (await handlers.getRoleConfig({})) as {
+        roleModels: Record<string, string>;
+      };
+      expect(updated.roleModels.worker).toBe(chosen);
+      expect(updated.roleModels.coordinator).toBe("opencode-go/deepseek-v4.1-flash#high");
+      expect(updated.roleModels.verifier).toBe("opencode-go/deepseek-v4.1-flash#max");
+      expect(updated.roleModels.monitor).toBe("opencode-go/iceman-contributor-free");
+      db.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("getRoleConfig prefers live member model over persisted and recommended models", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-role-live-"));
+    try {
+      const { db, handlers, persisted } = await createDirectRoleConfigHandlers(tempDir, {
+        catalog: wizardCatalogFixture,
+        defaultModel: { providerID: "opencode-go", modelID: "muse-ember-1.1" },
+        roleModels: {
+          worker: "opencode-go/muse-ember-1.1#max",
+          verifier: "opencode-go/deepseek-v4.1-flash#low",
+        },
+      });
+      const { colony } = db.createColonyWithCoordinator({
+        title: "Live member precedence",
+        objective: "Live model wins",
+        coordinatorSessionId: "sess-coord",
+        workspaceDir: tempDir,
+      });
+      db.insertMember({
+        colonyId: colony.id,
+        name: "w1",
+        sessionId: "sess-w1",
+        role: "worker",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: tempDir,
+        brief: "work",
+        model: { providerID: "openai", id: "gpt-5.4", variant: "high" },
+      });
+
+      const cfg = (await handlers.getRoleConfig({ colonyId: colony.id })) as {
+        roleModels: Record<string, string>;
+      };
+      // Live worker model beats valid persisted worker model.
+      expect(cfg.roleModels.worker).toBe("openai/gpt-5.4#high");
+      // Valid persisted verifier model beats the recommended verifier model.
+      expect(cfg.roleModels.verifier).toBe("opencode-go/deepseek-v4.1-flash#low");
+      // No live/persisted coordinator or monitor: recommended specs apply.
+      expect(cfg.roleModels.coordinator).toBe("opencode-go/deepseek-v4.1-flash#high");
+      expect(cfg.roleModels.monitor).toBe("opencode-go/iceman-contributor-free");
+      expect(persisted.calls).toBe(0);
+      db.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("getRoleConfig narrator falls back to global catalog default, not recommended", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-role-narrator-"));
+    try {
+      const { db, handlers, persisted } = await createDirectRoleConfigHandlers(tempDir, {
+        catalog: [
+          ...wizardCatalogFixture,
+          {
+            providerID: "zeta",
+            id: "default-model",
+            enabled: true,
+            status: "active",
+            variants: [],
+          },
+        ],
+        defaultModel: { providerID: "zeta", modelID: "default-model" },
+        roleModels: {},
+      });
+
+      const cfg = (await handlers.getRoleConfig({})) as {
+        roleModels: Record<string, string>;
+      };
+      expect(cfg.roleModels.narrator).toBe("zeta/default-model");
+      expect(cfg.roleModels.worker).toBe("opencode-go/muse-ember-1.1#max");
+      expect(cfg.roleModels.monitor).toBe("opencode-go/iceman-contributor-free");
+      expect(persisted.calls).toBe(0);
       db.close();
     } finally {
       rmSync(tempDir, { recursive: true, force: true });

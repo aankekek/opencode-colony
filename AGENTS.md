@@ -8,7 +8,7 @@ OpenCode Desktop 2.6.7+ (`@opencode/plugin@2.6.7`) plugin implementing Antigravi
 - `gui/` — Zero-build Psychoscript Rune GPU UI (`plugin.toml` + CommonJS `.js`)
 - `assets/colony_board/` — Local HTTP Colony Board static UI
 - `scripts/` — CLI `install.ts` and `uninstall.ts`
-- `test/` — 20 Bun test suites (unit, contract, RPC, GUI, e2e)
+- `test/` — 22 Bun test suites (unit, contract, RPC, GUI, e2e)
 - `docs/` — User guides (`INSTALL.md`, `UNINSTALL.md`, `opencode-tab-integration.md`) and `docs/architecture/` (`invariants.md`, `conventions.md`, `nouns.md`, `movements.md`, `impact.md`)
 
 ## Task Routing

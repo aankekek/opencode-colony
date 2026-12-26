@@ -181,14 +181,55 @@ function registerControlDialog(deps) {
   const guard = createDismissGuard();
 
   /**
+   * Effective display baseline for every control role. Explicitly configured
+   * (or live-member-overridden) values from the RPC response win; roles with
+   * no configured model fall back to the same per-role recommendations the
+   * Setup Wizard uses. Recommendations are display-only: they are never
+   * persisted unless the user picks them and clicks Apply.
+   *
+   * @returns {Record<ColonyControlRole, string>}
+   */
+  function effectiveRoleModels() {
+    const catalog = config && Array.isArray(config.models) ? config.models : [];
+    const configured = config && config.roleModels ? config.roleModels : undefined;
+    /** @type {Record<ColonyControlRole, string>} */
+    const effective = {
+      coordinator: "",
+      worker: "",
+      verifier: "",
+      monitor: "",
+    };
+    /** @type {ColonyControlRole[]} */
+    const missing = [];
+    for (const item of ROLE_META) {
+      const configuredSpec = configured ? configured[item.role] : "";
+      if (configuredSpec && configuredSpec.trim()) {
+        effective[item.role] = configuredSpec;
+      } else {
+        missing.push(item.role);
+      }
+    }
+    if (missing.length > 0) {
+      const recommended = resolveRecommendedRoleModels(catalog, configured);
+      for (const role of missing) {
+        effective[role] = recommended[role] || "";
+      }
+    }
+    return effective;
+  }
+
+  /**
    * @param {ColonyControlRole} role
    * @returns {string}
    */
   function savedModelFor(role) {
-    return (config && config.roleModels && config.roleModels[role]) || "";
+    return effectiveRoleModels()[role] || "";
   }
 
   /**
+   * Draft entries exist only for explicit user selections. When absent, the
+   * effective baseline (configured value or recommended default) is shown.
+   *
    * @param {ColonyControlRole} role
    * @returns {string}
    */
@@ -250,9 +291,7 @@ function registerControlDialog(deps) {
       const res = await loadRoleConfig();
       if (guard.isDismissed()) return;
       config = res;
-      if (res && res.roleModels) {
-        draftModels = { ...res.roleModels };
-      }
+      draftModels = {};
     } catch (err) {
       if (guard.isDismissed()) return;
       errorMsg = err instanceof Error ? err.message : String(err);
@@ -268,9 +307,7 @@ function registerControlDialog(deps) {
    * @returns {void}
    */
   function handleReset() {
-    if (config && config.roleModels) {
-      draftModels = { ...config.roleModels };
-    }
+    draftModels = {};
     errorMsg = null;
     changed.Fire();
   }
@@ -358,6 +395,7 @@ function registerControlDialog(deps) {
         }
         const appliedModel = res.model || nextSpec;
         updatedRoleModels[item.role] = appliedModel;
+        delete draftModels[item.role];
         appliedSummaries.push(`${item.title} → ${appliedModel}`);
         for (const h of res.rerunMembers || []) {
           if (!rerunHandles.includes(h)) rerunHandles.push(h);
@@ -423,6 +461,10 @@ function registerControlDialog(deps) {
     const hasChanges = changes.length > 0;
     const affectedWorking = getAffectedWorkingCount(snapshot, changes);
     const catalog = config && Array.isArray(config.models) ? config.models : [];
+    const recommended = resolveRecommendedRoleModels(
+      catalog,
+      config ? config.roleModels : undefined,
+    );
 
     /** @type {UiNode[]} */
     const statNodes = [
@@ -730,10 +772,6 @@ function registerControlDialog(deps) {
         ),
       );
     } else {
-      const recommended = resolveRecommendedRoleModels(
-        catalog,
-        config ? config.roleModels : undefined,
-      );
       const openRole = !saving
         ? ROLE_META.find((item) => modelPicker.isOpen(`control-role-select-${item.role}`))
         : undefined;
@@ -810,7 +848,11 @@ function registerControlDialog(deps) {
               options,
               onSelect: (spec) => {
                 if (!spec) return;
-                draftModels[item.role] = spec;
+                if (spec === savedModelFor(item.role)) {
+                  delete draftModels[item.role];
+                } else {
+                  draftModels[item.role] = spec;
+                }
                 errorMsg = null;
                 changed.Fire();
               },
