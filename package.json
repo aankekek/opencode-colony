@@ -1,7 +1,32 @@
 {
   "name": "opencode-colony",
   "version": "0.1.0",
-  "private": true,
+  "description": "Antigravity-style parallel agent orchestration for OpenCode Desktop: coordinator, isolated workers, shared board, independent verifier.",
+  "license": "MIT",
+  "homepage": "https://github.com/aankekek/opencode-colony",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aankekek/opencode-colony.git"
+  },
+  "bugs": {
+    "url": "https://github.com/aankekek/opencode-colony/issues"
+  },
+  "keywords": [
+    "opencode-plugin",
+    "opencode",
+    "ai-agents",
+    "multi-agent",
+    "orchestration",
+    "swarm"
+  ],
+  "files": [
+    "index.ts",
+    "src",
+    "gui",
+    "assets",
+    "scripts",
+    "CHANGELOG.md"
+  ],
   "type": "module",
   "exports": {
     ".": "./index.ts",
