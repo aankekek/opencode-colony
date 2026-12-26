@@ -1,6 +1,6 @@
 # OpenCode Colony
 
-> **Note:** This project is 100% vibecoded — I really like 'Swarm Mode', so I recreated it for OpenCode v2. Expect rough edges and feel free to fork or open issues!
+> **Note:** This project is 100% vibecoded — I really like how Swarm Mode works in Antigravity, so I recreated it for OpenCode v2. Expect rough edges and feel free to fork or open issues!
 
 Parallel multi-agent orchestration for **OpenCode Desktop 2.6.7+** (`@opencode/plugin@2.6.7`, Rune GPU UI) — inspired by [Antigravity Swarm](https://antigravity.google/docs/swarm/). Run `/colony <task>` to turn your session into a hands-off coordinator that splits work across isolated workers, tracks progress on a shared SQLite message board, and verifies results before finishing.
 
