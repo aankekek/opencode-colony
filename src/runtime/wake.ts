@@ -265,6 +265,9 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     if (prevReq && prevReq.seq === latestPost.colony_seq && (incremental || !prevReq.incremental)) {
       return "in_progress";
     }
+    if (incremental && hasIncrementalVerifierPostAfter(colonyId, latestPost.colony_seq, liveVerifiers)) {
+      return "in_progress";
+    }
     const verifyMsg = incremental
         ? `@${fresh.name} [verify] Incremental verification ready: ${latestPost.author_name} finished (#${latestPost.colony_seq}; completed: ${doneNames}; still open: ${openNames}). Verify the completed track(s) now with read_board, compare against your [baseline] (if captured) and worker handoff #${latestPost.colony_seq} plus git diff/timestamps, and run concrete checks — do not wait for remaining workers. Include a concise \`| Check | Result |\` table; start with FAIL to the owning @worker if issues are found, or VERIFIED/OK to @${coord.name} (reserve final PASS until all tracks are complete).`
         : `@${fresh.name} [verify] All worker tracks are complete (latest #${latestPost.colony_seq}). Independently verify completed worker output against the colony objective: read board with read_board, compare against your [baseline] (if captured) and worker handoff #${latestPost.colony_seq} plus git diff/timestamps, and run concrete checks. Include a concise \`| Check | Result |\` table with leading PASS to @${coord.name} or FAIL with exact file:line issues naming the responsible @worker.`;
@@ -282,6 +285,40 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       return "unavailable";
     } finally {
       verificationRequestsInFlight.delete(colonyId);
+    }
+  }
+
+  function isBaselineVerifierPost(body: string): boolean {
+    return /^\s*(?:@[a-zA-Z0-9._-]+\s+)*\[baseline\]/i.test(body);
+  }
+
+  function hasIncrementalVerifierPostAfter(colonyId: string, sinceSeq: number, liveVerifiers: MemberRow[]): boolean {
+    if (typeof db.getPostsPage !== "function") return false;
+    try {
+      const byName = new Map<string, MemberRow>();
+      if (typeof db.listMembers === "function") {
+        for (const m of db.listMembers(colonyId, true)) byName.set(m.name, m);
+      }
+      for (const m of liveVerifiers) byName.set(m.name, m);
+
+      let satisfied = false;
+      let cursor = sinceSeq;
+      while (true) {
+        const page = db.getPostsPage(colonyId, cursor, 100, "*");
+        if (!page || page.posts.length === 0) break;
+        for (const post of page.posts) {
+          const author = byName.get(post.author_name);
+          if (!isVerifierAuthor(post.author_name, author)) continue;
+          if (isBaselineVerifierPost(post.body)) continue;
+          satisfied = parseVerifierVerdict(post.body) !== "FAIL";
+        }
+        const lastInPage = page.posts[page.posts.length - 1];
+        if (!page.hasMore || lastInPage.colony_seq <= cursor) break;
+        cursor = lastInPage.colony_seq;
+      }
+      return satisfied;
+    } catch {
+      return false;
     }
   }
 

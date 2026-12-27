@@ -58,7 +58,7 @@
    - **Details:** `isDonePost` tests `/@\S+\s+\[done\]/i` on raw post text without stripping code fences or blockquotes. Quoting `@api [done]` in prose or inside ```` ``` ```` prematurely closes the caller's `track_status` and `colony_tasks` and triggers `@verifier`; conversely, `@coordinator — [done] ...` fails to match and strands finished worker tracks.
    - **Fix:** Strip fenced code blocks (` ``` ` / `~~~`) and `>` blockquotes (mirroring `src/core/verdict.ts`) and match line-anchored `[done]` handoffs with optional leading `@mention` and punctuation separators (`:`, `—`, `-`).
 
-9. **Duplicate incremental `[verify]` post when `@verifier` is already busy on `#k` and posts an incremental `VERIFIED` summary**
+9. [x] **Duplicate incremental `[verify]` post when `@verifier` is already busy on `#k` and posts an incremental `VERIFIED` summary**
    - **Location:** [src/runtime/wake.ts](src/runtime/wake.ts#L253-L279), [src/runtime/wake.ts](src/runtime/wake.ts#L346-L356).
    - **Details:** When `@verifier` is already `working` as `@worker-1` posts `#5 [done]`, `ensureVerifierForCompletedWork` returns `"in_progress"` before recording `lastVerificationRequest`. When `@verifier` finishes and posts `#6: "VERIFIED ..."` (withholding `PASS`/`FAIL` as instructed for incremental runs, so `isVerifierReport` is `false`), `maybeWakeIdleCoordinator` re-finds `#5` and posts a redundant incremental `[verify]` request for `#5`.
    - **Fix:** Treat any non-fail verifier post created after `donePost.colony_seq` (or an in-progress verification watermark) as satisfying incremental verification for `donePost.colony_seq`.

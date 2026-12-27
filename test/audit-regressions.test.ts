@@ -3969,4 +3969,87 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       } catch {}
     }
   });
+
+  test("Bug 9: incremental VERIFIED summary after busy verifier prevents duplicate incremental [verify] while still requiring final [verify]", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug9-dup-incremental-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, pushEvent } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const handlers = (ctx as any)._rpcHandlers;
+
+      const addW1 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "worker-1", brief: "Track 1" }, { sessionID: "sess_coord" })).content,
+      );
+      const addW2 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "worker-2", brief: "Track 2" }, { sessionID: "sess_coord" })).content,
+      );
+      const addVer = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "verifier", role: "verifier", brief: "Verify tracks" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addW1.ok).toBe(true);
+      expect(addW2.ok).toBe(true);
+      expect(addVer.ok).toBe(true);
+      const w1Sess = addW1.spawned[0].session_id as string;
+      const w2Sess = addW2.spawned[0].session_id as string;
+      const verSess = addVer.spawned[0].session_id as string;
+
+      // Ensure verifier is actively working when worker-1 posts [done].
+      pushEvent({ type: "session.status", data: { sessionID: verSess, status: { type: "busy" } } });
+      await new Promise((r) => setTimeout(r, 25));
+
+      // 1. @worker-1 posts [done] while @worker-2 is still open and @verifier is already working.
+      await postTool.execute({ text: "[done] finished track 1" }, { sessionID: w1Sess });
+      await new Promise((r) => setTimeout(r, 25));
+
+      let snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap.members.find((m: any) => m.name === "worker-1").track_status).toBe("done");
+      expect(snap.members.find((m: any) => m.name === "worker-2").track_status).toBe("open");
+      expect(
+        snap.board_posts.filter((p: any) => p.author === "coordinator" && /\[verify\]/i.test(p.body)),
+      ).toHaveLength(0);
+
+      // 2. @verifier posts incremental VERIFIED summary (withholding final PASS) and goes idle.
+      // Mentioning @worker-1 wakes worker-1 back to working, so settle worker-1 idle afterward.
+      await postTool.execute(
+        { text: "@coordinator VERIFIED @worker-1's track (reserving final PASS)" },
+        { sessionID: verSess },
+      );
+      pushEvent({ type: "session.status", data: { sessionID: w1Sess, status: { type: "idle" } } });
+      pushEvent({ type: "session.status", data: { sessionID: verSess, status: { type: "idle" } } });
+      await new Promise((r) => setTimeout(r, 25));
+
+      // 3. No duplicate incremental [verify] post is emitted for @worker-1's [done] post.
+      snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(
+        snap.board_posts.filter((p: any) => p.author === "coordinator" && /\[verify\]/i.test(p.body)),
+      ).toHaveLength(0);
+
+      // 4. When @worker-2 later finishes (all work done), final [verify] IS still requested because hasFreshPass is false.
+      await postTool.execute({ text: "[done] finished track 2" }, { sessionID: w2Sess });
+      await new Promise((r) => setTimeout(r, 25));
+
+      snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      const verifyPosts = snap.board_posts.filter(
+        (p: any) => p.author === "coordinator" && /\[verify\]/i.test(p.body),
+      );
+      expect(verifyPosts).toHaveLength(1);
+      expect(verifyPosts[0].body).toContain("All worker tracks are complete");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
 });
