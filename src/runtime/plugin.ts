@@ -904,6 +904,39 @@ export const colonyRuntimePlugin = Plugin.define({
           });
           const forked = await forkFn({ sessionID: forkTarget.session_id });
           childSessionId = forked.id;
+          // Journal the fork before changing its location or settings so startup
+          // recovery can remove it if any of those operations fail.
+          if (pendingProvisionId !== undefined) {
+            try {
+              db.setPendingProvisionSession(pendingProvisionId, childSessionId);
+            } catch (err) {
+              console.warn("[opencode-colony] Failed to record pending provision session id:", err);
+            }
+          }
+          const sessionApi = ctx.session as unknown as {
+            move?: (input: { sessionID: string; directory: string }) => Promise<unknown>;
+          };
+          if (wsMode !== "inherit" || provisioned.dir !== forkTarget.workspace_dir) {
+            if (typeof sessionApi.move !== "function") {
+              throw new Error(`ctx.session.move is not available; forked member @${cleanName} cannot be placed in its provisioned workspace.`);
+            }
+            await sessionApi.move({ sessionID: childSessionId, directory: provisioned.dir });
+          }
+          if (resolvedModel) {
+            await ctx.session.switchModel({
+              sessionID: childSessionId,
+              model: {
+                providerID: resolvedModel.providerID,
+                id: resolvedModel.id,
+                ...(resolvedModel.variant ? { variant: resolvedModel.variant } : {}),
+              },
+            });
+          }
+          await ctx.session.update({
+            sessionID: childSessionId,
+            title: `[colony:${args.colonyId}] @${cleanName}`,
+            permissions: buildRolePermissions(args.role, getEffectiveOptions()),
+          });
         } else {
           if (wsMode !== "inherit") {
             const paths = provisionedWorkspacePaths({

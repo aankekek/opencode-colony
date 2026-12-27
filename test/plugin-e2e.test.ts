@@ -88,6 +88,8 @@ function createMockContext(
   const hooks: Record<string, Function> = {};
   const sessions = new Map<string, any>();
   const switchModelCalls: any[] = [];
+  const moveCalls: any[] = [];
+  const updateCalls: any[] = [];
   const promptCalls: any[] = [];
   const syntheticCalls: any[] = [];
   const interruptCalls: any[] = [];
@@ -160,6 +162,14 @@ function createMockContext(
       },
     },
     session: {
+      async fork({ sessionID }: { sessionID: string }) {
+        const id = `sess_${seqCounter++}`;
+        sessions.set(id, { ...sessions.get(sessionID), id });
+        return { id };
+      },
+      async move(input: any) {
+        moveCalls.push(input);
+      },
       async create(input: any) {
         const id = `sess_${seqCounter++}`;
         sessions.set(id, { id, ...input });
@@ -168,7 +178,9 @@ function createMockContext(
       async get({ sessionID }: { sessionID: string }) {
         return sessions.get(sessionID);
       },
-      async update() {},
+      async update(input: any) {
+        updateCalls.push(input);
+      },
       async prompt(input: any) {
         promptCalls.push(input);
       },
@@ -210,6 +222,8 @@ function createMockContext(
     hooks,
     sessions,
     switchModelCalls,
+    moveCalls,
+    updateCalls,
     promptCalls,
     syntheticCalls,
     interruptCalls,
@@ -392,6 +406,91 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       try {
         rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       } catch {}
+    }
+  });
+
+  test("forked members move to their provisioned workspace and receive model and role settings", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-fork-settings-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.email", "test@local"], { stdio: "ignore" });
+    writeFileSync(join(repoDir, "README.md"), "# Test\n");
+    execFileSync("git", ["-C", repoDir, "add", "."], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+    const harness = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(harness.ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = harness.tools.get("colony");
+      await harness.commands.get("colony").execute({ sessionID: "sess_coord", prompt: "Fork", delivery: "queue" });
+      const source = JSON.parse((await colonyTool.execute({ action: "add", name: "source", brief: "source" }, { sessionID: "sess_coord" })).content);
+      expect(source.ok).toBe(true);
+      const fork = JSON.parse((await colonyTool.execute({
+        action: "add", name: "forked", role: "verifier", brief: "verify", fork: "source",
+        workspace: "share", model: "openai/gpt-5.4#medium",
+      }, { sessionID: "sess_coord" })).content);
+      expect(fork.ok).toBe(true);
+      const forkSession = fork.spawned[0].session_id;
+      const status = JSON.parse((await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content);
+      const forkedMember = status.members.find((member: any) => member.name === "forked");
+      expect(harness.moveCalls).toContainEqual({ sessionID: forkSession, directory: forkedMember.workspace_dir });
+      expect(harness.switchModelCalls).toContainEqual({
+        sessionID: forkSession,
+        model: { providerID: "openai", id: "gpt-5.4", variant: "medium" },
+      });
+      const settings = harness.updateCalls.find((call) => call.sessionID === forkSession);
+      expect(settings.title).toContain("@forked");
+      expect(settings.permissions).toContainEqual({ action: "edit", resource: "*", effect: "deny" });
+      expect(settings.permissions).toContainEqual({ action: "external_directory", resource: "*", effect: "deny" });
+    } finally {
+      await cleanup();
+      rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
+
+  test("fork move failure removes the fork and its provisioned workspace without inserting a member", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-fork-move-fail-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.email", "test@local"], { stdio: "ignore" });
+    writeFileSync(join(repoDir, "README.md"), "# Test\n");
+    execFileSync("git", ["-C", repoDir, "add", "."], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+    const harness = createMockContext(repoDir, dbPath);
+    const removed: string[] = [];
+    harness.ctx.session.remove = async ({ sessionID }: { sessionID: string }) => { removed.push(sessionID); };
+    const cleanup = (await colonyRuntimePlugin.setup(harness.ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = harness.tools.get("colony");
+      await harness.commands.get("colony").execute({ sessionID: "sess_coord", prompt: "Fork", delivery: "queue" });
+      const source = JSON.parse((await colonyTool.execute({ action: "add", name: "source", brief: "source" }, { sessionID: "sess_coord" })).content);
+      expect(source.ok).toBe(true);
+      harness.ctx.session.move = async (input: any) => {
+        harness.moveCalls.push(input);
+        throw new Error("move rejected");
+      };
+      const failed = JSON.parse((await colonyTool.execute({
+        action: "add", name: "forked", brief: "fork", fork: "source", workspace: "share",
+      }, { sessionID: "sess_coord" })).content);
+      expect(failed.ok).toBe(false);
+      expect(failed.error).toContain("move rejected");
+      expect(removed).toHaveLength(1);
+      expect(existsSync(harness.moveCalls[0].directory)).toBe(false);
+      const status = JSON.parse((await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content);
+      expect(status.members.some((member: any) => member.name === "forked")).toBe(false);
+      delete harness.ctx.session.move;
+      const missingMove = JSON.parse((await colonyTool.execute({
+        action: "add", name: "forked", brief: "fork", fork: "source", workspace: "share",
+      }, { sessionID: "sess_coord" })).content);
+      expect(missingMove.ok).toBe(false);
+      expect(missingMove.error).toContain("ctx.session.move is not available");
+      expect(removed).toHaveLength(2);
+    } finally {
+      await cleanup();
+      rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     }
   });
 
