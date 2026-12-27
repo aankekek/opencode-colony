@@ -150,22 +150,38 @@ function registerUninstallDialog(opts) {
     try {
       const res = await onExecute({ ...selected }, plan ? plan.confirmationNonce : "");
       if (guard.isStale(tok)) return;
-      if (resetGuiStore) {
-        onResetGuiStore();
-      }
-      result = res;
-      if (res && res.ok) {
+      if (!res) {
+        result = null;
+        errorMsg = "Uninstall request failed (no response from plugin backend).";
         Toast.Show({
-          title: "Colony plugin uninstalled",
-          description: "Reload or restart OpenCode to finish unloading.",
-          variant: "success",
-        });
-      } else if (res) {
-        Toast.Show({
-          title: "Uninstall completed with warnings",
-          description: `${res.errors.length} error(s) — check verification checklist.`,
+          title: "Uninstall failed",
+          description: errorMsg,
           variant: "error",
         });
+      } else {
+        const uninstallExecuted = Boolean(
+          res &&
+            (res.ok ||
+              (Array.isArray(res.removed) && res.removed.length > 0) ||
+              (Array.isArray(res.edited) && res.edited.length > 0)),
+        );
+        if (resetGuiStore && uninstallExecuted) {
+          onResetGuiStore();
+        }
+        result = res;
+        if (res.ok) {
+          Toast.Show({
+            title: "Colony plugin uninstalled",
+            description: "Reload or restart OpenCode to finish unloading.",
+            variant: "success",
+          });
+        } else {
+          Toast.Show({
+            title: "Uninstall completed with warnings",
+            description: `${res.errors.length} error(s) — check verification checklist.`,
+            variant: "error",
+          });
+        }
       }
     } catch (err) {
       if (guard.isStale(tok)) return;

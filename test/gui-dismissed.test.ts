@@ -293,3 +293,218 @@ describe("dialog reopen-race runtime guards", () => {
     expect(closedCount).toBe(0);
   });
 });
+
+function collectUiNodesForTest(root: unknown, out: Array<Record<string, any>> = []): Array<Record<string, any>> {
+  if (Array.isArray(root)) {
+    for (const item of root) collectUiNodesForTest(item, out);
+    return out;
+  }
+  if (root && typeof root === "object") {
+    const node = root as Record<string, any>;
+    if (typeof node.type === "string" && Array.isArray(node.args)) {
+      out.push(node);
+      for (const arg of node.args) collectUiNodesForTest(arg, out);
+    }
+  }
+  return out;
+}
+
+function getTestNodeProps(node: Record<string, any>): Record<string, any> {
+  for (const arg of node.args ?? []) {
+    if (
+      arg &&
+      typeof arg === "object" &&
+      !Array.isArray(arg) &&
+      !(typeof arg.type === "string" && Array.isArray(arg.args))
+    ) {
+      return arg as Record<string, any>;
+    }
+  }
+  return {};
+}
+
+function findNodeByKeyForTest(root: unknown, key: string): Record<string, any> | undefined {
+  return collectUiNodesForTest(root).find((node) => getTestNodeProps(node).key === key);
+}
+
+async function flushUninstallTicks(ticks = 25) {
+  for (let i = 0; i < ticks; i++) {
+    await Promise.resolve();
+  }
+}
+
+async function setupUninstallAndConfirm(onExecuteResult: unknown) {
+  const toasts: Array<{ title?: string; description?: string; variant?: string }> = [];
+  let resetCount = 0;
+  let executeCount = 0;
+
+  const { registerUninstallDialog } = loadDialogModule("uninstall_dialog.js");
+  let registered: { onDismiss: () => void; render: (view: any) => unknown } | null = null;
+  const planDeferred = deferred<any>();
+  const dialog = registerUninstallDialog({
+    ctx: {
+      AddDialog(def: any) {
+        registered = def;
+      },
+    },
+    Dialog: {
+      Open() {},
+      Close() {},
+    },
+    Toast: {
+      Show(msg: { title?: string; description?: string; variant?: string }) {
+        toasts.push(msg);
+      },
+    },
+    changed: createMockSignal(),
+    loadPlan: () => planDeferred.promise,
+    onExecute: async () => {
+      executeCount++;
+      return onExecuteResult;
+    },
+    onResetGuiStore() {
+      resetCount++;
+    },
+  });
+
+  const view = {
+    Handler: (fn: unknown) => fn,
+    Subscribe() {},
+  };
+
+  dialog.open();
+  planDeferred.resolve({
+    confirmationNonce: "nonce-1",
+    categories: [
+      {
+        id: "runtimeData",
+        title: "Runtime Data",
+        description: "runtime data",
+        defaultChecked: true,
+        items: [],
+      },
+    ],
+    preserved: [],
+  });
+  await flushUninstallTicks();
+
+  const planTree = registered!.render(view);
+  const confirmBtn = findNodeByKeyForTest(planTree, "colony-uninstall-confirm");
+  expect(confirmBtn).toBeDefined();
+  const confirmProps = getTestNodeProps(confirmBtn!);
+  expect(typeof confirmProps.onPress).toBe("function");
+  // resetGuiStore defaults to true on open(), so the GUI-store checkbox is checked.
+  (confirmProps.onPress as () => void)();
+  await flushUninstallTicks();
+
+  const tree = registered!.render(view);
+  return {
+    toasts,
+    getResetCount: () => resetCount,
+    getExecuteCount: () => executeCount,
+    tree,
+    text: flattenText(tree),
+    registered: registered!,
+    view,
+    dialog,
+  };
+}
+
+describe("uninstall dialog GUI-store reset gating (Bug #36)", () => {
+  test("rejected/expired-nonce response does not reset GUI store and surfaces report/toast", async () => {
+    const harness = await setupUninstallAndConfirm({
+      ok: false,
+      removed: [],
+      edited: [],
+      skipped: [],
+      errors: ["Confirmation nonce expired"],
+      verification: [],
+      nextSteps: [],
+    });
+
+    expect(harness.getExecuteCount()).toBe(1);
+    expect(harness.getResetCount()).toBe(0);
+    expect(harness.text).toContain("Uninstall completed with remaining items");
+    expect(harness.text).toContain("Confirmation nonce expired");
+    expect(harness.text).toContain("0 removed");
+    expect(harness.toasts).toHaveLength(1);
+    expect(harness.toasts[0]!.title).toBe("Uninstall completed with warnings");
+    expect(harness.toasts[0]!.variant).toBe("error");
+    // running=false is observable via the enabled confirm button in the null-response
+    // test below (same finally block); the report view itself has no running control.
+  });
+
+  test("onExecute returning null does not reset GUI store, sets visible errorMsg, and leaves running=false", async () => {
+    const harness = await setupUninstallAndConfirm(null);
+
+    expect(harness.getExecuteCount()).toBe(1);
+    expect(harness.getResetCount()).toBe(0);
+    expect(harness.text).toContain(
+      "Uninstall request failed (no response from plugin backend).",
+    );
+    // result stays null, so the plan (and its confirm button) is shown again for retry.
+    expect(harness.text).toContain("Confirm & Remove Selected Items");
+    const confirmBtn = findNodeByKeyForTest(harness.tree, "colony-uninstall-confirm");
+    expect(confirmBtn).toBeDefined();
+    const confirmProps = getTestNodeProps(confirmBtn!);
+    expect(confirmProps.text).toBe("Confirm & Remove Selected Items");
+    expect(confirmProps.loading).toBe(false);
+    expect(confirmProps.disabled).toBe(false);
+    expect(harness.toasts).toHaveLength(1);
+    expect(harness.toasts[0]!.variant).toBe("error");
+  });
+
+  test("successful GUI-store-only uninstall (ok:true, nothing removed/edited) does reset GUI store", async () => {
+    const harness = await setupUninstallAndConfirm({
+      ok: true,
+      removed: [],
+      edited: [],
+      skipped: [],
+      errors: [],
+      verification: [],
+      nextSteps: [],
+    });
+
+    expect(harness.getResetCount()).toBe(1);
+    expect(harness.text).toContain("All selected Colony items removed and verified");
+    expect(harness.toasts).toHaveLength(1);
+    expect(harness.toasts[0]!.title).toBe("Colony plugin uninstalled");
+    expect(harness.toasts[0]!.variant).toBe("success");
+  });
+
+  test("partial uninstall (!ok but something removed) does reset GUI store", async () => {
+    const harness = await setupUninstallAndConfirm({
+      ok: false,
+      removed: ["/tmp/x"],
+      edited: [],
+      skipped: [],
+      errors: ["one item failed"],
+      verification: [],
+      nextSteps: [],
+    });
+
+    expect(harness.getResetCount()).toBe(1);
+    expect(harness.text).toContain("1 removed");
+    expect(harness.text).toContain("one item failed");
+    expect(harness.toasts).toHaveLength(1);
+    expect(harness.toasts[0]!.title).toBe("Uninstall completed with warnings");
+    expect(harness.toasts[0]!.variant).toBe("error");
+  });
+
+  test("partial uninstall (!ok but something edited) does reset GUI store", async () => {
+    const harness = await setupUninstallAndConfirm({
+      ok: false,
+      removed: [],
+      edited: ["/tmp/config"],
+      skipped: [],
+      errors: ["one item failed"],
+      verification: [],
+      nextSteps: [],
+    });
+
+    expect(harness.getResetCount()).toBe(1);
+    expect(harness.text).toContain("1 config(s) updated");
+    expect(harness.toasts).toHaveLength(1);
+    expect(harness.toasts[0]!.variant).toBe("error");
+  });
+});
