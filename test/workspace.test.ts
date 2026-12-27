@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { provisionMemberWorkspace } from "../src/workspace/workspace.js";
+import { cleanupMemberWorkspace, provisionMemberWorkspace } from "../src/workspace/workspace.js";
 
 function git(args: string[], cwd: string): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -64,14 +64,68 @@ describe("provisionMemberWorkspace (Bug #29)", () => {
         memberName: "w1",
       });
 
+      const checkoutRoot = join(dataDir, "clones", "sw29sub", "w1");
       expect(ws.mode).toBe("branch");
       expect(ws.branch).toBe("colony/sw29sub/w1");
-      // Clone came from the top-level and materialized all tracked files on disk
-      // with a clean working tree (no files staged as deleted).
-      expect(readNormalized(join(ws.dir, "README.md"))).toBe("top-level\n");
-      expect(readNormalized(join(ws.dir, "packages", "app", "app.txt"))).toBe("app\n");
-      expect(git(["status", "--porcelain"], ws.dir)).toBe("");
+      expect(ws.dir).toBe(join(checkoutRoot, "packages", "app"));
+      // Clone came from the top-level, materialized all tracked files on disk
+      // with a clean working tree, and returned the matching subdirectory.
+      expect(readNormalized(join(checkoutRoot, "README.md"))).toBe("top-level\n");
+      expect(readNormalized(join(ws.dir, "app.txt"))).toBe("app\n");
+      expect(git(["status", "--porcelain"], checkoutRoot)).toBe("");
       expect(git(["rev-parse", "--abbrev-ref", "HEAD"], ws.dir)).toBe("colony/sw29sub/w1");
+
+      const cleaned = cleanupMemberWorkspace({
+        mode: "branch",
+        dir: ws.dir,
+        branch: ws.branch,
+        repoRoot: subdir,
+      });
+      expect(cleaned.ok).toBe(true);
+      expect(existsSync(checkoutRoot)).toBe(false);
+    } finally {
+      cleanupRoot(root);
+    }
+  });
+
+  test("share mode returns matching subdirectory and cleanup removes the full worktree checkout root", () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-ws-sharesubdir-"));
+    const repoDir = join(root, "repo");
+    const dataDir = join(root, "data");
+    try {
+      configureRepo(repoDir);
+      commitFile(repoDir, "README.md", "top-level\n");
+      commitFile(repoDir, join("packages", "web", "index.ts"), "export const ok = true;\n");
+
+      const subdir = join(repoDir, "packages", "web");
+      const checkoutRoot = join(dataDir, "worktrees", "sw5sub", "w1");
+      const ws = provisionMemberWorkspace({
+        mode: "share",
+        repoRoot: subdir,
+        dataDir,
+        colonyId: "sw5sub",
+        memberName: "w1",
+      });
+
+      expect(ws.mode).toBe("share");
+      expect(ws.branch).toBe("colony/sw5sub/w1");
+      expect(ws.dir).toBe(join(checkoutRoot, "packages", "web"));
+      expect(readNormalized(join(ws.dir, "index.ts"))).toBe("export const ok = true;\n");
+      expect(readNormalized(join(checkoutRoot, "README.md"))).toBe("top-level\n");
+      expect(git(["rev-parse", "--abbrev-ref", "HEAD"], ws.dir)).toBe("colony/sw5sub/w1");
+
+      const cleaned = cleanupMemberWorkspace({
+        mode: "share",
+        dir: ws.dir,
+        branch: ws.branch,
+        repoRoot: subdir,
+        deleteBranch: true,
+      });
+      expect(cleaned.ok).toBe(true);
+      expect(existsSync(checkoutRoot)).toBe(false);
+      expect(branchExists(repoDir, "colony/sw5sub/w1")).toBe(false);
+      const worktrees = git(["worktree", "list", "--porcelain"], repoDir);
+      expect(worktrees).not.toContain(checkoutRoot);
     } finally {
       cleanupRoot(root);
     }

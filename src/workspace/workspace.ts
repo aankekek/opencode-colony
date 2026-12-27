@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ColonyBoardDB, PendingProvisionRow } from "../storage/db.js";
 import type { WorkspaceMode } from "../types.js";
 
@@ -38,6 +38,62 @@ export function getGitTopLevel(dir: string): string | null {
   } catch {
     return null;
   }
+}
+
+function canonicalizePath(p: string): string {
+  const resolved = resolve(p);
+  try {
+    return existsSync(resolved) ? realpathSync(resolved) : resolved;
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * When `repoRoot` is a subdirectory inside a Git work tree, returns the
+ * relative path from the Git top-level to `repoRoot` (using canonicalized
+ * paths so symlinks such as `/var` vs `/private/var` or `/tmp` match).
+ * Returns `""` when `repoRoot` is at the top-level or not inside a repo.
+ */
+function getGitSubdir(repoRoot: string): string {
+  const gitRoot = getGitTopLevel(repoRoot);
+  if (!gitRoot) return "";
+  const rel = relative(canonicalizePath(gitRoot), canonicalizePath(repoRoot));
+  if (!rel || rel === "." || isAbsolute(rel) || rel.startsWith("..")) return "";
+  return rel;
+}
+
+/**
+ * Resolves the worker's working directory inside a provisioned checkout root.
+ * When `relSubdir` is non-empty and exists inside the checkout, returns
+ * `join(checkoutDir, relSubdir)`; otherwise falls back to `checkoutDir`.
+ */
+function resolveCheckoutWorkDir(checkoutDir: string, relSubdir: string): string {
+  if (!relSubdir) return checkoutDir;
+  const subDir = join(checkoutDir, relSubdir);
+  return existsSync(subDir) ? subDir : checkoutDir;
+}
+
+/**
+ * If `dir` ends with `relSubdir`, returns the parent checkout root directory
+ * so cleanup removes the full provisioned worktree/clone instead of only the
+ * nested subdirectory.
+ */
+function stripGitSubdir(dir: string, relSubdir: string): string {
+  if (!relSubdir) return dir;
+  const resolvedDir = resolve(dir);
+  const segs = relSubdir.split(/[\\/]+/).filter(Boolean);
+  let candidate = resolvedDir;
+  for (let i = 0; i < segs.length; i++) {
+    const parent = dirname(candidate);
+    if (parent === candidate) return resolvedDir;
+    candidate = parent;
+  }
+  const joined = join(candidate, relSubdir);
+  if (resolve(joined) === resolvedDir || canonicalizePath(joined) === canonicalizePath(resolvedDir)) {
+    return candidate;
+  }
+  return resolvedDir;
 }
 
 /** Mirrors ColonyBoardDB's pid-liveness check without exposing it as public API. */
@@ -175,11 +231,12 @@ export function provisionMemberWorkspace(args: {
         `workspace:"share" requires a Git repository at "${args.repoRoot}". Initialize git or use workspace:"branch" or workspace:"inherit".`,
       );
     }
-    const { dir, branch } = provisionedWorkspacePaths(args);
+    const { dir: checkoutDir, branch } = provisionedWorkspacePaths(args);
+    const relSubdir = getGitSubdir(args.repoRoot);
     const baseDir = join(args.dataDir, "worktrees", args.colonyId);
     mkdirSync(baseDir, { recursive: true });
-    if (existsSync(dir)) {
-      throw new Error(`Worktree directory "${dir}" already exists for @${args.memberName}.`);
+    if (existsSync(checkoutDir)) {
+      throw new Error(`Worktree directory "${checkoutDir}" already exists for @${args.memberName}.`);
     }
     // Record whether the branch already exists so rollback never deletes a
     // pre-existing branch (e.g. when failure was caused by it existing).
@@ -191,13 +248,13 @@ export function provisionMemberWorkspace(args: {
       branchPreExisted = false;
     }
     try {
-      runGit(["worktree", "add", "-b", branch!, dir, "HEAD"], args.repoRoot);
+      runGit(["worktree", "add", "-b", branch!, checkoutDir, "HEAD"], args.repoRoot);
     } catch (err) {
-      // Roll back partial creation: `dir` did not exist before this call (we
+      // Roll back partial creation: `checkoutDir` did not exist before this call (we
       // checked above), so anything there now is ours to remove.
       try {
-        if (existsSync(dir)) {
-          rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+        if (existsSync(checkoutDir)) {
+          rmSync(checkoutDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
         }
       } catch {
         // Best-effort cleanup
@@ -216,43 +273,44 @@ export function provisionMemberWorkspace(args: {
       }
       throw err;
     }
-    return { mode: "share", dir, branch };
+    return { mode: "share", dir: resolveCheckoutWorkDir(checkoutDir, relSubdir), branch };
   }
 
   // branch: isolated clone (git) or bounded copy (non-git)
-  const { dir, branch } = provisionedWorkspacePaths(args);
+  const { dir: checkoutDir, branch } = provisionedWorkspacePaths(args);
   const cloneBase = join(args.dataDir, "clones", args.colonyId);
   mkdirSync(cloneBase, { recursive: true });
-  if (existsSync(dir)) {
-    throw new Error(`Clone directory "${dir}" already exists for @${args.memberName}.`);
+  if (existsSync(checkoutDir)) {
+    throw new Error(`Clone directory "${checkoutDir}" already exists for @${args.memberName}.`);
   }
   if (!git) {
     const maxEntries = args.copyLimits?.maxEntries ?? MAX_BRANCH_COPY_ENTRIES;
     const maxBytes = args.copyLimits?.maxBytes ?? MAX_BRANCH_COPY_BYTES;
-    copyNonGitWorkspace(args.repoRoot, dir, args.dataDir, maxEntries, maxBytes);
-    return { mode: "branch", dir, branch: null };
+    copyNonGitWorkspace(args.repoRoot, checkoutDir, args.dataDir, maxEntries, maxBytes);
+    return { mode: "branch", dir: checkoutDir, branch: null };
   }
   // `repoRoot` may be a subdirectory inside a Git repo; `git clone` cannot
   // clone a subdirectory that does not contain `.git`, so clone from the
-  // resolved top-level instead.
+  // resolved top-level instead and resolve the matching subdirectory.
   const gitRoot = getGitTopLevel(args.repoRoot) ?? args.repoRoot;
+  const relSubdir = getGitSubdir(args.repoRoot);
   try {
-    runGit(["clone", "--dissociate", gitRoot, dir], args.repoRoot);
-    runGit(["checkout", "-b", branch!], dir);
+    runGit(["clone", "--dissociate", gitRoot, checkoutDir], args.repoRoot);
+    runGit(["checkout", "-b", branch!], checkoutDir);
   } catch (err) {
     // Roll back a partial clone (e.g. `checkout -b` failing on an
     // unborn-HEAD/empty repo) so a retry is not blocked by a leftover dir.
-    // `dir` did not exist before this call (checked above).
+    // `checkoutDir` did not exist before this call (checked above).
     try {
-      if (existsSync(dir)) {
-        rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      if (existsSync(checkoutDir)) {
+        rmSync(checkoutDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       }
     } catch {
       // Best-effort cleanup
     }
     throw err;
   }
-  return { mode: "branch", dir, branch };
+  return { mode: "branch", dir: resolveCheckoutWorkDir(checkoutDir, relSubdir), branch };
 }
 
 export function cleanupMemberWorkspace(args: {
@@ -264,14 +322,16 @@ export function cleanupMemberWorkspace(args: {
 }): { ok: boolean; error?: string } {
   if (args.mode === "inherit") return { ok: true };
   const errors: string[] = [];
-  if (args.mode === "share" && isGitRepo(args.repoRoot)) {
+  const git = isGitRepo(args.repoRoot);
+  const checkoutDir = git ? stripGitSubdir(args.dir, getGitSubdir(args.repoRoot)) : args.dir;
+  if (args.mode === "share" && git) {
     try {
-      runGit(["worktree", "remove", "--force", args.dir], args.repoRoot);
+      runGit(["worktree", "remove", "--force", checkoutDir], args.repoRoot);
     } catch {
       // Fallback to directory removal
     }
     try {
-      if (existsSync(args.dir)) rmSync(args.dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      if (existsSync(checkoutDir)) rmSync(checkoutDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     } catch (err) {
       errors.push(err instanceof Error ? err.message : String(err));
     }
@@ -287,27 +347,27 @@ export function cleanupMemberWorkspace(args: {
         // Ignore if branch was never created
       }
     }
-    if (existsSync(args.dir)) {
-      errors.push(`Workspace directory still exists: ${args.dir}`);
+    if (existsSync(checkoutDir)) {
+      errors.push(`Workspace directory still exists: ${checkoutDir}`);
     }
     if (errors.length > 0) {
-      console.warn(`[opencode-colony] Workspace cleanup warning for ${args.dir}: ${errors.join("; ")}`);
+      console.warn(`[opencode-colony] Workspace cleanup warning for ${checkoutDir}: ${errors.join("; ")}`);
       return { ok: false, error: errors.join("; ") };
     }
     return { ok: true };
   }
   try {
-    if (existsSync(args.dir)) {
-      rmSync(args.dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    if (existsSync(checkoutDir)) {
+      rmSync(checkoutDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     }
   } catch (err) {
     errors.push(err instanceof Error ? err.message : String(err));
   }
-  if (existsSync(args.dir)) {
-    errors.push(`Workspace directory still exists: ${args.dir}`);
+  if (existsSync(checkoutDir)) {
+    errors.push(`Workspace directory still exists: ${checkoutDir}`);
   }
   if (errors.length > 0) {
-    console.warn(`[opencode-colony] Workspace cleanup warning for ${args.dir}: ${errors.join("; ")}`);
+    console.warn(`[opencode-colony] Workspace cleanup warning for ${checkoutDir}: ${errors.join("; ")}`);
     return { ok: false, error: errors.join("; ") };
   }
   return { ok: true };

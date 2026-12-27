@@ -38,7 +38,7 @@
    - **Details:** `roleModels[args.role]` is only wrapped in `try / catch` validation when `!args.model && !args.variant`. Passing `variant: "high"` (without `model`) hits the `else if (roleDefault?.providerID && roleDefault?.id)` branch with an unvalidated `roleDefault` and aborts member spawn if that saved provider/model is offline or removed.
    - **Fix:** Validate `roleDefaultSpec` against the catalog whenever `!args.model`, falling back cleanly to `callerModel` before applying `args.variant`.
 
-5. **Monorepo / Git subdirectory colonies launch `share` and `branch` workers at the Git top-level root instead of the matching subdirectory**
+5. [x] **Monorepo / Git subdirectory colonies launch `share` and `branch` workers at the Git top-level root instead of the matching subdirectory**
    - **Location:** [src/workspace/workspace.ts](src/workspace/workspace.ts#L194), [src/workspace/workspace.ts](src/workspace/workspace.ts#L231-L248), [src/runtime/plugin.ts](src/runtime/plugin.ts#L112), [src/runtime/plugin.ts](src/runtime/plugin.ts#L1022).
    - **Details:** When OpenCode runs inside a monorepo package (e.g. `/repo/packages/web`), `@coordinator` and `inherit` members run in `/repo/packages/web`, whereas `git worktree add` and `git clone` return the top-level checkout root `dir` without appending `relative(gitRoot, args.repoRoot)`. Child sessions therefore start in the wrong working directory, breaking relative paths in briefs and tests.
    - **Fix:** Track the provisioned checkout root for cleanup while resolving the member's session `workspace_dir` to `join(dir, relative(gitRoot, args.repoRoot))`.
