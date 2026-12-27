@@ -605,6 +605,56 @@ function registerModelPicker(deps) {
       }
     }
 
+    const listbox = ui.listbox(
+      effortChildren.length > 0
+        ? {
+            key: key + "-list",
+            grow: 1,
+            shrink: true,
+            minW: 0,
+            maxH: 240,
+            scrollY: true,
+            gap: 4,
+          }
+        : {
+            key: key + "-list",
+            w: "full",
+            maxH: 240,
+            scrollY: true,
+            gap: 4,
+          },
+      optionChildren
+    );
+    const optionsBody =
+      filtered.length === 0
+        ? ui.text("No matching models", {
+            size: 12,
+            color: "text-weak",
+            pad: 8,
+          })
+        : effortChildren.length > 0
+          ? ui.row(
+              {
+                key: key + "-options",
+                w: "full",
+                gap: 8,
+                align: "start",
+              },
+              [
+                listbox,
+                ui.col(
+                  {
+                    key: key + "-efforts",
+                    w: 230,
+                    shrink: false,
+                    gap: 6,
+                  },
+                  effortChildren
+                ),
+              ]
+            )
+          : listbox;
+
     return ui.col(
       {
         key: key + "-panel",
@@ -624,23 +674,7 @@ function registerModelPicker(deps) {
           clearable: query.length > 0,
           w: "full",
         }),
-        filtered.length === 0
-          ? ui.text("No matching models", {
-              size: 12,
-              color: "text-weak",
-              pad: 8,
-            })
-          : ui.listbox(
-              {
-                key: key + "-list",
-                w: "full",
-                maxH: 240,
-                scrollY: true,
-                gap: 4,
-              },
-              optionChildren
-            ),
-        ...effortChildren,
+        optionsBody,
       ]
     );
   }

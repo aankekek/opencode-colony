@@ -1424,12 +1424,12 @@ module.exports = plugin.defineWindow((ctx) => {
   ctx.AddCommand({
     id: "open",
     title: "Open Colony Board",
-    description: "Open the live Antigravity-style Colony Board side panel",
+    description: "Open or close the live Antigravity-style Colony Board side panel",
     group: "Colony",
     section: "navigation",
     bind: "mod+shift+s",
     slash: { name: "colony-board" },
-    run: () => openColonyPanel(false),
+    run: () => openColonyPanel(true),
   });
 
   ctx.AddCommand({

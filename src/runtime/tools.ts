@@ -4,6 +4,7 @@ import { checkPendingWakePosts, parseMentionsFromText, stripFencedCodeBlocks } f
 import { formatModelSpec, isModelSpecInCatalog, listAvailableModels } from "../core/models.js";
 import { hasFreshVerifierPass } from "./monitor.js";
 import { parseVerifierVerdict } from "../core/verdict.js";
+import { isVerificationTask } from "../core/verification-tasks.js";
 import type { ColonyChangedEvent } from "../bridge/rpc.js";
 import { normalizeChannelName, normalizeHandle, validateMemberName } from "../core/security.js";
 import type {
@@ -1085,10 +1086,29 @@ export async function registerColonyTools(
           db.setTrackStatus(caller.id, "done");
           if (caller.role === "worker") {
             try {
-              db.completeTasksForMember(caller.id);
+              // Verification plan units are gates: only a fresh verifier PASS
+              // may complete them, never a worker [done] post.
+              const verificationTaskIds = db
+                .listTasks(caller.colony_id)
+                .filter(
+                  (t) => t.assignee_member_id === caller.id && isVerificationTask(t),
+                )
+                .map((t) => t.id);
+              db.completeTasksForMember(caller.id, verificationTaskIds);
             } catch (err) {
               console.warn("[opencode-colony] Failed to complete plan units for member:", err);
             }
+          }
+        }
+        if (isVerifierPass) {
+          try {
+            const assignedVerificationTaskIds = db
+              .listTasks(caller.colony_id)
+              .filter((t) => t.status === "assigned" && isVerificationTask(t))
+              .map((t) => t.id);
+            db.completeTasksByIds(assignedVerificationTaskIds);
+          } catch (err) {
+            console.warn("[opencode-colony] Failed to complete verification plan units:", err);
           }
         }
         if (caller.role !== "coordinator" && (isDonePost || isVerifierPass || isVerifierFail)) {

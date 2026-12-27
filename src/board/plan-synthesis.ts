@@ -1,4 +1,7 @@
 import type { BoardPostRow, ColonyRow, ColonyTaskRow, MemberRow } from "../types.js";
+import { isVerificationTask, isVerificationTaskLabel } from "../core/verification-tasks.js";
+
+export { isVerificationTask };
 
 export interface SynthesizePlanArgs {
   colony: Pick<ColonyRow, "title" | "objective" | "status">;
@@ -111,13 +114,9 @@ function extractThreadOutcome(
   return "";
 }
 
-const VERIFICATION_TASK_RE =
-  /^(?:(?:independent|final|read[- ]?only)\s+)?verification\b|^(?:independent|final|read[- ]?only)\s+verif(?:y|ying)\b|^verif(?:y|ying)\s+(?:all\b|worker\b|workers\b|diffs?\b|changes?\b|output\b|results?\b|tracks?\b|colony\b)/i;
-
 /**
- * Identifies an open, unassigned plan task that describes colony verification
- * so it can be folded into the verifier's Verification thread instead of
- * rendering a duplicate unstarted 0/1 track alongside `@verifier`.
+ * Identifies a verification plan task so it can be folded into the verifier's
+ * Verification thread or have its completion derived from a fresh PASS.
  */
 export function isUnassignedVerificationTask(
   task: Pick<ColonyTaskRow, "label" | "status" | "assignee_member_id" | "assignee_name">,
@@ -125,11 +124,7 @@ export function isUnassignedVerificationTask(
   if (task.status !== "open" || task.assignee_member_id != null || task.assignee_name != null) {
     return false;
   }
-  const cleaned = String(task.label ?? "")
-    .replace(/^\s*(?:[-*]|#+|\d+[.)])\s+/, "")
-    .replace(/\*\*|__|`/g, "")
-    .trim();
-  return VERIFICATION_TASK_RE.test(cleaned);
+  return isVerificationTaskLabel(task.label);
 }
 
 export function synthesizeColonyPlan(args: SynthesizePlanArgs): SynthesizedColonyPlan {
@@ -187,9 +182,20 @@ export function synthesizeColonyPlan(args: SynthesizePlanArgs): SynthesizedColon
     const unassignedVerifiers = unassigned.filter((m) => m.role === "verifier");
     const unassignedSupport = unassigned.filter((m) => m.role !== "verifier");
 
+    const workerNames = new Set(
+      teamWorkers.filter((m) => m.role === "worker").map((m) => m.name),
+    );
+    const isFoldableVerificationTask = (t: SynthesizePlanArgs["dbTasks"][number]): boolean => {
+      if (!isVerificationTask(t)) return false;
+      if (isUnassignedVerificationTask(t)) return true;
+      // A verifier gate recorded as a worker unit belongs to the Verification
+      // thread when an unassigned verifier is present.
+      const assignee = resolveTaskAssignee(t);
+      return Boolean(assignee && workerNames.has(assignee));
+    };
     const foldedVerTasks =
       unassignedVerifiers.length > 0
-        ? dbTasks.filter((t) => isUnassignedVerificationTask(t))
+        ? dbTasks.filter(isFoldableVerificationTask)
         : [];
     const foldedVerTaskIds = new Set(foldedVerTasks.map((t) => t.id));
     const displayTasks =

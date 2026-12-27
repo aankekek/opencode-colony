@@ -1555,11 +1555,20 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
     expect(getNodeProps(panel!).fill).toBe("surface-2");
 
     const panelChildren = panel!.args[1] as MockUiNode[];
+    const optionsRow = panelChildren.find(
+      (node) => getNodeProps(node).key === "struct-picker-options",
+    );
+    expect(optionsRow).toBeDefined();
+    expect(optionsRow!.type).toBe("row");
+    const rowChildren = optionsRow!.args[1] as MockUiNode[];
+    expect(rowChildren).toHaveLength(2);
     const listbox = findUiNode(
-      panel,
+      optionsRow,
       (node, props) => node.type === "listbox" && props.key === "struct-picker-list",
     );
     expect(listbox).toBeDefined();
+    expect(rowChildren[0]).toBe(listbox);
+    expect(getNodeProps(rowChildren[1]!).key).toBe("struct-picker-efforts");
     const listChildren = listbox!.args[1] as MockUiNode[];
     expect(listChildren).toHaveLength(3);
     expect(listChildren.every((node) => node.type === "option")).toBe(true);
@@ -1568,39 +1577,47 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
     ).toEqual([]);
 
     const effortKeyPrefix = "struct-picker-effort-";
-    const effortPanels = panelChildren.filter((node) =>
-      String(getNodeProps(node).key ?? "").startsWith(effortKeyPrefix),
+    const effortPanels = collectUiNodes(
+      optionsRow!,
+      (node, props) =>
+        node.type === "col" && String(props.key ?? "").startsWith(effortKeyPrefix),
     );
     expect(effortPanels).toHaveLength(1);
-    expect(panelChildren.indexOf(listbox!)).toBeLessThan(panelChildren.indexOf(effortPanels[0]!));
     expect(getNodeProps(effortPanels[0]!).fill).toBe("surface-1");
     expect(JSON.stringify(effortPanels[0]!)).toContain("Thinking effort");
     expect(JSON.stringify(effortPanels[0]!)).toContain("zeta/recommended-pro");
     expect(JSON.stringify(effortPanels[0]!)).toContain("High");
     expect(JSON.stringify(effortPanels[0]!)).toContain("Low");
 
-    // Variant search can auto-expand multiple groups: every strip is a labelled sibling after the listbox, in group order
+    // Variant search can auto-expand multiple groups: every strip stays beside
+    // the listbox in the same bounded row, outside the listbox, in group order.
     const searchField = findUiNode(tree, (_node, props) => props.key === "struct-picker-search");
     expect(searchField).toBeDefined();
     (getNodeProps(searchField!).editor as { SetText: (val: string) => void }).SetText("high");
 
     const searchedTree = renderPicker("zeta/recommended-pro#high");
     const searchedPanel = findUiNode(searchedTree, (_node, props) => props.key === "struct-picker-panel");
-    const searchedListbox = findUiNode(
+    const searchedOptionsRow = findUiNode(
       searchedPanel,
+      (_node, props) => props.key === "struct-picker-options",
+    );
+    expect(searchedOptionsRow).toBeDefined();
+    const searchedRowChildren = searchedOptionsRow!.args[1] as MockUiNode[];
+    expect(searchedRowChildren).toHaveLength(2);
+    const searchedListbox = findUiNode(
+      searchedOptionsRow,
       (node, props) => node.type === "listbox" && props.key === "struct-picker-list",
     );
     expect(searchedListbox).toBeDefined();
+    expect(searchedRowChildren[0]).toBe(searchedListbox);
     expect((searchedListbox!.args[1] as MockUiNode[]).every((node) => node.type === "option")).toBe(true);
 
-    const searchedChildren = searchedPanel!.args[1] as MockUiNode[];
-    const searchedEfforts = searchedChildren.filter((node) =>
-      String(getNodeProps(node).key ?? "").startsWith(effortKeyPrefix),
+    const searchedEfforts = collectUiNodes(
+      searchedRowChildren[1]!,
+      (node, props) =>
+        node.type === "col" && String(props.key ?? "").startsWith(effortKeyPrefix),
     );
     expect(searchedEfforts).toHaveLength(2);
-    expect(searchedChildren.indexOf(searchedListbox!)).toBeLessThan(
-      searchedChildren.indexOf(searchedEfforts[0]!),
-    );
     expect(getNodeProps(searchedEfforts[1]!).fill).toBe("surface-1");
     expect(JSON.stringify(searchedEfforts[0]!)).toContain("zeta/recommended-pro");
     expect(JSON.stringify(searchedEfforts[1]!)).toContain("alpha/model-a");
@@ -1671,6 +1688,15 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
         { id: "colony", opts: { sessionId: "ses_split", pane: "split" } },
       ]);
 
+      // Re-invoking the shortcut/command toggles a visible panel closed
+      harness.hiddenPanels.length = 0;
+      openCmd.run();
+      expect(harness.hiddenPanels).toEqual([
+        { id: "colony", opts: { sessionId: "ses_split" } },
+      ]);
+      expect(harness.openedPanels).toHaveLength(1);
+      harness.setPanelState("closed");
+
       // When host rejects pane option, openColonyPanel falls back cleanly without pane
       harness.openedPanels.length = 0;
       harness.setRejectOpenPanelPane(true);
@@ -1692,6 +1718,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       (getNodeProps(splitSwitch!).onChange as (ev: { checked: boolean }) => void)({ checked: false });
 
       harness.openedPanels.length = 0;
+      harness.setPanelState("closed");
       openCmd.run();
       expect(harness.openedPanels).toEqual([
         { id: "colony", opts: { sessionId: "ses_split", pane: "side" } },

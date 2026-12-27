@@ -1087,13 +1087,42 @@ export class ColonyBoardDB {
     });
   }
 
-  completeTasksForMember(memberId: string): number {
+  completeTasksForMember(memberId: string, excludeTaskIds: number[] = []): number {
+    const excluded = Array.from(
+      new Set(excludeTaskIds.map(Number).filter((id) => Number.isInteger(id) && id > 0)),
+    );
+    const now = Date.now();
+    if (excluded.length === 0) {
+      const res = this.db
+        .prepare(
+          `UPDATE colony_tasks SET status = 'done', updated_at = ?
+           WHERE assignee_member_id = ? AND status != 'done'`,
+        )
+        .run(now, memberId);
+      return Number(res.changes);
+    }
+    const placeholders = excluded.map(() => "?").join(", ");
     const res = this.db
       .prepare(
         `UPDATE colony_tasks SET status = 'done', updated_at = ?
-         WHERE assignee_member_id = ? AND status != 'done'`,
+         WHERE assignee_member_id = ? AND status != 'done' AND id NOT IN (${placeholders})`,
       )
-      .run(Date.now(), memberId);
+      .run(now, memberId, ...excluded);
+    return Number(res.changes);
+  }
+
+  completeTasksByIds(taskIds: number[]): number {
+    const ids = Array.from(
+      new Set(taskIds.map(Number).filter((id) => Number.isInteger(id) && id > 0)),
+    );
+    if (ids.length === 0) return 0;
+    const placeholders = ids.map(() => "?").join(", ");
+    const res = this.db
+      .prepare(
+        `UPDATE colony_tasks SET status = 'done', updated_at = ?
+         WHERE status != 'done' AND id IN (${placeholders})`,
+      )
+      .run(Date.now(), ...ids);
     return Number(res.changes);
   }
 

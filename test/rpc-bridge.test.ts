@@ -1303,6 +1303,86 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
     });
   });
 
+  test("verification plan unit stays not done after worker [done] and completes only on verifier PASS", async () => {
+    await withBridgeHarness(async ({ registeredTools }) => {
+      const colonyTool = registeredTools.get("colony")!;
+      const postTool = registeredTools.get("post_message")!;
+      const toolCtx = { sessionID: "coord-sess-1" };
+      await colonyTool.execute({ action: "title", title: "Verification gate" }, toolCtx);
+      const plan = parseToolResult(
+        await colonyTool.execute(
+          {
+            action: "plan",
+            tasks: [
+              "create: write /tmp/target.txt containing exactly: ok",
+              "verify: verify /tmp/target.txt contains exactly: ok",
+            ],
+          },
+          toolCtx,
+        ),
+      );
+      const addWriter = parseToolResult(
+        await colonyTool.execute(
+          { action: "add", name: "writer", brief: "Write target", task_ids: [plan.task_ids[0]] },
+          toolCtx,
+        ),
+      );
+      const addChecker = parseToolResult(
+        await colonyTool.execute(
+          { action: "add", name: "checker", brief: "Verify target", task_ids: [plan.task_ids[1]] },
+          toolCtx,
+        ),
+      );
+      const addQa = parseToolResult(
+        await colonyTool.execute(
+          { action: "add", name: "qa", role: "verifier", brief: "Independent verification" },
+          toolCtx,
+        ),
+      );
+      expect(addWriter.ok).toBe(true);
+      expect(addChecker.ok).toBe(true);
+      expect(addQa.ok).toBe(true);
+      const checkerCtx = { sessionID: addChecker.spawned[0].session_id };
+      const qaCtx = { sessionID: addQa.spawned[0].session_id };
+
+      const checkerDone = parseToolResult(
+        await postTool.execute(
+          { text: "[done] @coordinator Verification failed: target not found" },
+          checkerCtx,
+        ),
+      );
+      expect(checkerDone.ok).toBe(true);
+
+      const verifyTaskOf = (status: Record<string, any>) =>
+        status.tasks.find((t: { id: number }) => t.id === plan.task_ids[1]);
+
+      let status = parseToolResult(await colonyTool.execute({ action: "status" }, toolCtx));
+      expect(verifyTaskOf(status).status).toBe("assigned");
+      expect(status.done_units).toBe(0);
+
+      const baseline = parseToolResult(
+        await postTool.execute({ text: "[baseline] target absent" }, qaCtx),
+      );
+      expect(baseline.ok).toBe(true);
+      status = parseToolResult(await colonyTool.execute({ action: "status" }, toolCtx));
+      expect(verifyTaskOf(status).status).toBe("assigned");
+
+      const pass = parseToolResult(
+        await postTool.execute(
+          { text: "PASS @coordinator — target exists with exact content." },
+          qaCtx,
+        ),
+      );
+      expect(pass.ok).toBe(true);
+      status = parseToolResult(await colonyTool.execute({ action: "status" }, toolCtx));
+      expect(verifyTaskOf(status).status).toBe("done");
+      expect(status.done_units).toBe(1);
+      expect(
+        status.tasks.find((t: { id: number }) => t.id === plan.task_ids[0]).status,
+      ).toBe("assigned");
+    });
+  });
+
   test("status reports zero units and an empty task list with no plan", async () => {
     await withBridgeHarness(async ({ registeredTools }) => {
       const colonyTool = registeredTools.get("colony")!;

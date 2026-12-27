@@ -19,7 +19,7 @@ End-to-end execution flows citing the exact modules and entry functions.
    - `colony_wait` enforces `colony_park_guard` via `checkPendingWakePosts()` before parking an in-process waiter.
 
 4. **Incremental & final verification + stall monitor**
-   - Worker `[done]` posts or `mark_done` close assigned units and `track_status`.
+   - Worker `[done]` posts or `mark_done` close assigned units and `track_status`, except verification-gate units ([src/core/verification-tasks.ts](../../src/core/verification-tasks.ts)), which only complete on a fresh verifier `PASS`.
    - `ensureVerifierForCompletedWork()` ([src/runtime/wake.ts](../../src/runtime/wake.ts)) spawns or wakes `@verifier` (capped at 3 auto-spawn attempts per cycle; `PASS` resets the cap).
    - Verifier identity (`isVerifierAuthor` in [src/runtime/monitor.ts](../../src/runtime/monitor.ts)) + `parseVerifierVerdict()` ([src/core/verdict.ts](../../src/core/verdict.ts)) gate `PASS` recognition.
    - `startStallMonitor()` re-pings unanswered `@mentions`, emits `@coordinator [coverage]` nudges for >=3 unassigned units, and stops after 3 unanswered alerts without board movement.

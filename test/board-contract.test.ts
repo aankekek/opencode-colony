@@ -1102,6 +1102,97 @@ describe("synthesizeColonyPlan", () => {
     }
   });
 
+  test("assigned verification task stays not done after worker [done] and completes on fresh verifier PASS", async () => {
+    const board = await makeBoard();
+    try {
+      const w1 = board.db.getMemberByName(board.colony.id, "w1")!;
+      const checker = board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "checker",
+        sessionId: "sess-contract-checker",
+        role: "worker",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "Verify target",
+        channels: ["main"],
+      });
+      board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "qa",
+        sessionId: "sess-contract-qa",
+        role: "verifier",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "Independent verification",
+        channels: ["main"],
+        state: "waiting",
+      });
+
+      const tasks = board.db.createPlan(board.colony.id, [
+        "create: write target",
+        "verify: verify target contains exactly ok",
+      ]);
+      board.db.assignTasks(board.colony.id, w1.id, w1.name, [tasks[0].id]);
+      board.db.assignTasks(board.colony.id, checker.id, checker.name, [tasks[1].id]);
+
+      board.db.addPost({
+        colonyId: board.colony.id,
+        channel: "main",
+        authorName: "checker",
+        mentions: ["coordinator"],
+        channelMentions: [],
+        isAll: false,
+        body: "[done] @coordinator Verification failed: target not found",
+      });
+
+      const getVerTask = async () => {
+        const snap = await board.get();
+        return {
+          snap,
+          verTask: snap.tasks.find((t: { id: number }) => t.id === tasks[1].id),
+        };
+      };
+
+      let { snap, verTask } = await getVerTask();
+      expect(verTask).toMatchObject({ status: "open", assignee: "qa" });
+      expect(snap.plan.threads.map((t: { id: string }) => t.id)).toEqual([
+        `task-thread-${tasks[0].id}`,
+        "thread-verification",
+      ]);
+      expect(
+        snap.plan.threads.find((t: { id: string }) => t.id === "thread-verification").tasks,
+      ).toEqual([`task-${tasks[1].id}`]);
+      expect(
+        snap.plan.threads.find((t: { id: string }) => t.id === "thread-verification").outcome,
+      ).toBe("");
+
+      // Even a legacy DB row marked done by a worker [done] must not expose
+      // done before a fresh verifier PASS.
+      board.db.completeTasksForMember(checker.id);
+      ({ verTask } = await getVerTask());
+      expect(verTask).toMatchObject({ status: "open", assignee: "qa" });
+
+      board.db.addPost({
+        colonyId: board.colony.id,
+        channel: "main",
+        authorName: "qa",
+        mentions: ["coordinator"],
+        channelMentions: [],
+        isAll: false,
+        body: "PASS @coordinator — target exists with exact content.",
+      });
+      ({ snap, verTask } = await getVerTask());
+      expect(verTask).toMatchObject({ status: "done", assignee: "qa" });
+      expect(
+        snap.plan.threads.find((t: { id: string }) => t.id === "thread-verification").outcome,
+      ).toContain("PASS");
+    } finally {
+      await board.close();
+    }
+  });
+
   test("unassigned verification task reverts from done when a worker posts new work after PASS", async () => {
     const board = await makeBoard();
     try {

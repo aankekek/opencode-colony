@@ -1234,10 +1234,15 @@ describe("Colony unit plan", () => {
       expect(db.getTaskCounts(colony.id)).toEqual({ total: 3, open: 1, assigned: 2, done: 0 });
       expect(() => db.assignTasks(colony.id, worker.id, worker.name, [t1.id])).toThrow("already assigned");
 
-      expect(db.completeTasksForMember(worker.id)).toBe(2);
+      expect(db.completeTasksForMember(worker.id, [t1.id])).toBe(1);
+      expect(db.getTaskCounts(colony.id)).toEqual({ total: 3, open: 1, assigned: 1, done: 1 });
+      expect(db.listTasks(colony.id).find((t) => t.id === t1.id)?.status).toBe("assigned");
+      expect(db.listTasks(colony.id).find((t) => t.id === t2.id)?.status).toBe("done");
+      expect(db.completeTasksByIds([t1.id])).toBe(1);
       expect(db.getTaskCounts(colony.id)).toEqual({ total: 3, open: 1, assigned: 0, done: 2 });
       expect(db.listTasks(colony.id).find((t) => t.id === t3.id)?.status).toBe("open");
       expect(db.completeTasksForMember(worker.id)).toBe(0);
+      expect(db.completeTasksByIds([])).toBe(0);
 
       db.close();
     } finally {

@@ -13,11 +13,11 @@ import {
   readColonyViewSnapshot,
 } from "./snapshot.js";
 import {
-  isUnassignedVerificationTask,
   synthesizeColonyPlan,
   type SynthesizedColonyPlan,
   type SynthesizePlanArgs,
 } from "./plan-synthesis.js";
+import { isVerificationTask } from "../core/verification-tasks.js";
 import { hasFreshVerifierPass } from "../runtime/monitor.js";
 import type { ColonyBoardDB } from "../storage/db.js";
 import { formatModelSpec, parseModelSpec, type AvailableModelEntry } from "../core/models.js";
@@ -640,7 +640,13 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
               !assignedTaskMemberNames.has(m.name),
           );
 
-        const verifierHasFreshPass = unassignedVerifier
+        const liveVerifier = members.find(
+          (m) => m.role === "verifier" && m.state !== "killed",
+        );
+        const anyVerifier = members.find((m) => m.role === "verifier");
+        const verificationGateVerifier = unassignedVerifier ?? liveVerifier ?? anyVerifier;
+
+        const verifierHasFreshPass = verificationGateVerifier
           ? hasFreshVerifierPass(deps.db, colony.id, members)
           : false;
 
@@ -663,11 +669,11 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
           systemAttention,
           channels: channels.filter((c) => c.name !== "main"),
           tasks: dbTasks.map((t) => {
-            if (unassignedVerifier && isUnassignedVerificationTask(t)) {
+            if (verificationGateVerifier && isVerificationTask(t)) {
               const verStatus =
                 colony.status === "completed" || verifierHasFreshPass
                   ? "done"
-                  : unassignedVerifier.state === "working"
+                  : verificationGateVerifier.state === "working"
                     ? "assigned"
                     : "open";
               return {
@@ -675,7 +681,7 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
                 seq: t.seq,
                 label: t.label,
                 status: verStatus,
-                assignee: unassignedVerifier.name,
+                assignee: verificationGateVerifier.name,
               };
             }
             return {
