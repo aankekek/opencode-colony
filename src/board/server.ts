@@ -17,7 +17,7 @@ import {
   type SynthesizedColonyPlan,
   type SynthesizePlanArgs,
 } from "./plan-synthesis.js";
-import { isVerificationTask } from "../core/verification-tasks.js";
+import { resolvePlanTasks } from "../core/verification-tasks.js";
 import { hasFreshVerifierPass } from "../runtime/monitor.js";
 import type { ColonyBoardDB } from "../storage/db.js";
 import { formatModelSpec, parseModelSpec, type AvailableModelEntry } from "../core/models.js";
@@ -656,32 +656,8 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
             posts,
           });
 
-        const assignedTaskMemberIds = new Set(dbTasks.map((t) => t.assignee_member_id).filter(Boolean));
-        const assignedTaskMemberNames = new Set(dbTasks.map((t) => t.assignee_name).filter(Boolean));
-        const unassignedVerifier =
-          members.find(
-            (m) =>
-              m.role === "verifier" &&
-              m.state !== "killed" &&
-              !assignedTaskMemberIds.has(m.id) &&
-              !assignedTaskMemberNames.has(m.name),
-          ) ??
-          members.find(
-            (m) =>
-              m.role === "verifier" &&
-              !assignedTaskMemberIds.has(m.id) &&
-              !assignedTaskMemberNames.has(m.name),
-          );
-
-        const liveVerifier = members.find(
-          (m) => m.role === "verifier" && m.state !== "killed",
-        );
-        const anyVerifier = members.find((m) => m.role === "verifier");
-        const verificationGateVerifier = unassignedVerifier ?? liveVerifier ?? anyVerifier;
-
-        const verifierHasFreshPass = verificationGateVerifier
-          ? hasFreshVerifierPass(deps.db, colony.id, members)
-          : false;
+        const verifierHasFreshPass =
+          members.some((m) => m.role === "verifier") && hasFreshVerifierPass(deps.db, colony.id, members);
 
         const channelSubscribers = buildChannelSubscribers(deps.db, colony.id, members, posts);
 
@@ -701,30 +677,7 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
           builtinOverview: true,
           systemAttention,
           channels: channels.filter((c) => c.name !== "main"),
-          tasks: dbTasks.map((t) => {
-            if (verificationGateVerifier && isVerificationTask(t)) {
-              const verStatus =
-                colony.status === "completed" || verifierHasFreshPass
-                  ? "done"
-                  : verificationGateVerifier.state === "working"
-                    ? "assigned"
-                    : "open";
-              return {
-                id: t.id,
-                seq: t.seq,
-                label: t.label,
-                status: verStatus,
-                assignee: verificationGateVerifier.name,
-              };
-            }
-            return {
-              id: t.id,
-              seq: t.seq,
-              label: t.label,
-              status: t.status,
-              assignee: t.assignee_name,
-            };
-          }),
+          tasks: resolvePlanTasks(dbTasks, members, colony.status, verifierHasFreshPass),
           members: members.map((m) => {
             const memberChannels = deps.db.getMemberChannels(colony.id, m.id);
             return {

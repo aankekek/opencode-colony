@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_COLONY_SETTINGS,
   applyIfCurrent,
+  deriveComposerPill,
   normalizeColonySnapshot,
   parseVerifierVerdict,
   snapshotSignature,
@@ -73,6 +74,7 @@ describe("snapshotSignature", () => {
     const original = snapshotSignature(base);
     const variants = [
       { ...base, title: "Renamed" },
+      { ...base, members: [{ ...base.members[0], role: "verifier" }] },
       { ...base, members: [{ ...base.members[0], model: "openai/new" }] },
       { ...base, members: [{ ...base.members[0], variant: "high" }] },
       { ...base, members: [{ ...base.members[0], paused_quota: true }] },
@@ -82,6 +84,75 @@ describe("snapshotSignature", () => {
     for (const variant of variants) {
       expect(snapshotSignature(variant)).not.toBe(original);
     }
+  });
+});
+
+describe("composer pill", () => {
+  const pill = (fields: Record<string, unknown> = {}) => deriveComposerPill(normalizeColonySnapshot({
+    colony: { id: "c1", status: "running" },
+    ...fields,
+  }));
+  const worker = { handle: "api", role: "worker", state: "working" };
+  const verifier = { handle: "qa", role: "verifier", state: "working" };
+
+  test("keeps the label compact and names only working workers in the accessible title", () => {
+    const view = pill({
+      members: [
+        worker,
+        { ...worker, handle: "@ui", state: "active" },
+        { ...worker, handle: "db" },
+        ...["waiting", "stopped", "killed"].map((state) => ({ ...worker, handle: state, state })),
+        ...["coordinator", "monitor", "narrator"].map((role) => ({ ...worker, handle: role, role })),
+      ],
+      taskProgress: { done: 2, total: 4 },
+    });
+    expect(view).toEqual({
+      label: "Colony: Buzzing",
+      icon: "colony-buzzing",
+      tone: "accent",
+      title: "Colony: Buzzing · @api, @ui, @db · 2 of 4 tasks done · Open Colony Control",
+    });
+  });
+
+  test("dozes without invented counts for older snapshots and empty or invalid plans", () => {
+    for (const taskProgress of [undefined, { done: 0, total: 0 }, { done: 3, total: 1 }]) {
+      const view = pill({ taskProgress, members: [{ ...worker, state: "waiting" }] });
+      expect(view).toMatchObject({ label: "Colony: Dozing", icon: "colony-dozing" });
+      expect(view.title).not.toContain("task");
+    }
+  });
+
+  test("shows verification during concurrent work and honors even a cleared server verdict", () => {
+    const checking = pill({ members: [worker, verifier] });
+    expect(checking).toMatchObject({ label: "Colony: Buzzing", icon: "magnifying-glass", tone: "accent" });
+    expect(checking.title).toContain("@api · Verifying");
+    const idle = {
+      members: [{ ...verifier, state: "waiting" }],
+      board_posts: [{ seq: 1, author: "qa", body: "PASS" }],
+    };
+    const passed = pill({ ...idle, verifierStatus: "PASS" });
+    expect(passed).toMatchObject({ label: "Colony: Dozing", icon: "circle-check", tone: "success" });
+    expect(passed.title).toContain("Verifier PASS");
+    const stale = pill({ ...idle, verifierStatus: null });
+    expect(stale.icon).toBe("colony-dozing");
+    expect(stale.title).not.toContain("PASS");
+  });
+
+  test("alerts take precedence and the title preserves simultaneous states", () => {
+    const stalled = { stalled: true, verifierStatus: "PASS" };
+    expect(pill(stalled)).toMatchObject({ icon: "warning", tone: "warning" });
+    const failed = { ...stalled, verifierStatus: "FAIL" };
+    expect(pill(failed)).toMatchObject({ icon: "circle-x", tone: "danger" });
+    const paused = pill({ ...failed, members: [{ ...worker, state: "waiting", paused_quota: true }] });
+    expect(paused).toMatchObject({ label: "Colony: Dozing", icon: "colony-paused", tone: "danger" });
+    expect(paused.title).toContain("Paused on quota · Stalled · Verifier FAIL");
+  });
+
+  test("old quota flags on stopped and killed workers do not mask current activity", () => {
+    const retired = ["stopped", "killed"].map((state) => ({ ...worker, handle: state, state, paused_quota: true }));
+    const view = pill({ members: [...retired, worker] });
+    expect(view.icon).toBe("colony-buzzing");
+    expect(view.title).not.toContain("Paused");
   });
 });
 

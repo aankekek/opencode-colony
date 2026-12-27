@@ -5,6 +5,7 @@ import { formatModelSpec, isModelSpecInCatalog, listAvailableModels, resolveAndV
 import { resolveRecommendedRoleModels } from "../core/recommended-models.js";
 import { normalizeHandle } from "../core/security.js";
 import { parseVerifierVerdict } from "../core/verdict.js";
+import { resolvePlanTasks } from "../core/verification-tasks.js";
 import { hasFreshVerifierPass, isVerifierAuthor } from "../runtime/monitor.js";
 import type { ColonyChangedEvent, UninstallCategoryId, UninstallResult, UninstallSelection } from "./rpc.js";
 import type { MemberRole, ModelSelection, PendingKillCleanupEntry } from "../types.js";
@@ -207,6 +208,7 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           }
         }
       }
+      const tasks = resolvePlanTasks(db.listTasks(colony.id), rawMembers, colony.status, verifierStatus === "PASS");
       const latest = db.getLatestPost(colony.id);
       const head = latest?.colony_seq ?? 0;
       const stalled =
@@ -233,6 +235,7 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         head,
         stalled,
         verifierStatus,
+        taskProgress: { done: tasks.filter((t) => t.status === "done").length, total: tasks.length },
         autoAllowShell: getAutoAllowShell(),
         autoSpawnMonitor: getAutoSpawnMonitor(),
         members,

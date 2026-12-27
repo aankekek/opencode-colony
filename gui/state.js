@@ -87,6 +87,7 @@
  * @property {boolean | undefined} [paused_quota]
  * @property {boolean | undefined} [stalled]
  * @property {string | undefined} [verifierStatus]
+ * @property {{ done: number, total: number }} [taskProgress]
  * @property {boolean | undefined} [autoAllowShell]
  * @property {boolean | undefined} [autoSpawnMonitor]
  * @property {ColonyMember[]} members
@@ -163,7 +164,7 @@ const SETTINGS_ENTRIES = [
   {
     id: "colony-board.composerPill",
     title: "Show composer pill",
-    description: "Show active handles and verifier status above the message composer",
+    description: "Show a Buzzing or Dozing pill with activity, verification and alert icons above the composer",
     keywords: "colony composer pill",
   },
   {
@@ -601,7 +602,14 @@ function normalizeColonySnapshot(raw) {
       typeof l.claimed_at === "number" ? new Date(l.claimed_at).toISOString() : l.acquiredAt,
   }));
 
-  const pausedQuota = rawMembers.some((/** @type {any} */ m) => Boolean(m.paused_quota));
+  // Stopping a member cancels quota retries but can leave its old flag set.
+  const pausedQuota = members.some((m) => m.state !== "killed" && m.state !== "stopped" && m.pausedQuota);
+  const progress = r.taskProgress;
+  const taskProgress =
+    Number.isSafeInteger(progress?.total) && progress.total > 0 &&
+    Number.isSafeInteger(progress.done) && progress.done >= 0 && progress.done <= progress.total
+      ? { done: progress.done, total: progress.total }
+      : undefined;
   /** @type {string | undefined} */
   let verifierStatus;
   if (Object.prototype.hasOwnProperty.call(r, "verifierStatus") && r.verifierStatus !== undefined) {
@@ -635,6 +643,7 @@ function normalizeColonySnapshot(raw) {
     paused_quota: pausedQuota,
     stalled: Boolean(r.stalled),
     verifierStatus,
+    taskProgress,
     autoAllowShell: typeof r.autoAllowShell === "boolean" ? r.autoAllowShell : undefined,
     autoSpawnMonitor: typeof r.autoSpawnMonitor === "boolean" ? r.autoSpawnMonitor : undefined,
     members,
@@ -659,6 +668,7 @@ function snapshotSignature(snap) {
     .map((m) =>
       [
         m.handle,
+        m.role ?? "",
         m.state,
         m.trackStatus ?? "",
         m.model ?? "",
@@ -676,8 +686,11 @@ function snapshotSignature(snap) {
     snap.title,
     snap.status,
     snap.boardUrl ?? "",
+    (snap.pausedQuota ?? snap.paused_quota) ? "1" : "0",
     snap.stalled ? "1" : "0",
     snap.verifierStatus ?? "",
+    snap.taskProgress?.done ?? "",
+    snap.taskProgress?.total ?? "",
     snap.autoAllowShell === true ? "1" : snap.autoAllowShell === false ? "0" : "",
     snap.autoSpawnMonitor === true ? "1" : snap.autoSpawnMonitor === false ? "0" : "",
     String(snap.posts.length),
@@ -685,6 +698,11 @@ function snapshotSignature(snap) {
     members,
     locks,
   ].join("\u0000");
+}
+
+/** @param {string} state */
+function isWorkingState(state) {
+  return state === "working" || state === "active";
 }
 
 /**
@@ -699,7 +717,7 @@ function computeCounts(snap) {
   let waiting = 0;
   for (const m of snap.members) {
     const s = m.state.toLowerCase();
-    if (s === "working" || s === "active") active++;
+    if (isWorkingState(s)) active++;
     else if (s === "waiting" || s === "idle") waiting++;
   }
   return {
@@ -725,6 +743,47 @@ function isColonyBuzzing(snap, counts) {
         (snap.status === "running" &&
           snap.members.some((m) => m.state.toLowerCase() === "working"))),
   );
+}
+
+/**
+ * Keep the visible label stable while the accessible title describes the
+ * current work, including details that a higher-priority icon may hide.
+ * @param {ColonySnapshot | null} snap
+ * @returns {{ label: string, title: string, icon: string, tone?: "accent" | "success" | "danger" | "warning" }}
+ */
+function deriveComposerPill(snap) {
+  const counts = computeCounts(snap);
+  const buzzing = isColonyBuzzing(snap, counts);
+  const label = buzzing ? "Colony: Buzzing" : "Colony: Dozing";
+  const active = (snap?.members ?? []).filter(
+    (m) => isWorkingState(m.state.toLowerCase()) && !(m.pausedQuota ?? m.paused_quota),
+  );
+  const workers = active
+    .filter((m) => m.role === "worker" && m.handle)
+    .map((m) => m.handle.startsWith("@") ? m.handle : `@${m.handle}`);
+  const verifying = active.some((m) => m.role === "verifier");
+  const verdict = snap?.verifierStatus?.toUpperCase();
+  const progress = snap?.taskProgress;
+
+  const details = [label];
+  if (counts.paused) details.push("Paused on quota");
+  if (counts.stalled) details.push("Stalled");
+  if (workers.length) details.push(workers.join(", "));
+  if (progress && progress.total > 0) {
+    details.push(`${progress.done} of ${progress.total} ${progress.total === 1 ? "task" : "tasks"} done`);
+  }
+  if (verifying) details.push("Verifying");
+  if (verdict) details.push(`Verifier ${verdict}`);
+  details.push("Open Colony Control");
+  const base = { label, title: details.join(" · ") };
+
+  if (counts.paused) return { ...base, icon: "colony-paused", tone: "danger" };
+  if (verdict === "FAIL") return { ...base, icon: "circle-x", tone: "danger" };
+  if (counts.stalled) return { ...base, icon: "warning", tone: "warning" };
+  if (verifying) return { ...base, icon: "magnifying-glass", tone: "accent" };
+  if (verdict === "PASS") return { ...base, icon: "circle-check", tone: "success" };
+  if (buzzing) return { ...base, icon: "colony-buzzing", tone: "accent" };
+  return { ...base, icon: "colony-dozing" };
 }
 
 /**
@@ -768,6 +827,7 @@ module.exports = {
   snapshotSignature,
   computeCounts,
   isColonyBuzzing,
+  deriveComposerPill,
   shortModelLabel,
   formatBytes,
 };

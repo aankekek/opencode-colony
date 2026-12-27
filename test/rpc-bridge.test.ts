@@ -1329,7 +1329,7 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
   });
 
   test("verification plan unit stays not done after worker [done] and completes only on verifier PASS", async () => {
-    await withBridgeHarness(async ({ registeredTools }) => {
+    await withBridgeHarness(async ({ registeredTools, registeredHandlers }) => {
       const colonyTool = registeredTools.get("colony")!;
       const postTool = registeredTools.get("post_message")!;
       const toolCtx = { sessionID: "coord-sess-1" };
@@ -1369,6 +1369,7 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       expect(addQa.ok).toBe(true);
       const checkerCtx = { sessionID: addChecker.spawned[0].session_id };
       const qaCtx = { sessionID: addQa.spawned[0].session_id };
+      const snapshot = () => registeredHandlers.getColonySnapshot({ sessionId: toolCtx.sessionID });
 
       const checkerDone = parseToolResult(
         await postTool.execute(
@@ -1384,6 +1385,7 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       let status = parseToolResult(await colonyTool.execute({ action: "status" }, toolCtx));
       expect(verifyTaskOf(status).status).toBe("assigned");
       expect(status.done_units).toBe(0);
+      expect(await snapshot()).toMatchObject({ taskProgress: { done: 0, total: 2 } });
 
       const baseline = parseToolResult(
         await postTool.execute({ text: "[baseline] target absent" }, qaCtx),
@@ -1405,11 +1407,16 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       expect(
         status.tasks.find((t: { id: number }) => t.id === plan.task_ids[0]).status,
       ).toBe("assigned");
+      expect(await snapshot()).toMatchObject({ taskProgress: { done: 1, total: 2 }, verifierStatus: "PASS" });
+
+      // A recorded completion can outlive its verdict in storage.
+      await postTool.execute({ text: "[fixed] updated the target" }, { sessionID: addWriter.spawned[0].session_id });
+      expect(await snapshot()).toMatchObject({ taskProgress: { done: 0, total: 2 }, verifierStatus: null });
     });
   });
 
   test("status reports zero units and an empty task list with no plan", async () => {
-    await withBridgeHarness(async ({ registeredTools }) => {
+    await withBridgeHarness(async ({ registeredTools, registeredHandlers }) => {
       const colonyTool = registeredTools.get("colony")!;
       const toolCtx = { sessionID: "coord-sess-1" };
       await colonyTool.execute({ action: "title", title: "No plan" }, toolCtx);
@@ -1422,6 +1429,9 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       expect(status.unassigned_units).toBe(0);
       expect(status.tasks).toEqual([]);
       expect(status.tasks_truncated).toBe(false);
+      expect(await registeredHandlers.getColonySnapshot({ sessionId: toolCtx.sessionID })).toMatchObject({
+        taskProgress: { done: 0, total: 0 },
+      });
     });
   });
 

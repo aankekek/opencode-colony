@@ -59,6 +59,7 @@ export interface ColonySnapshot {
   head: number;
   stalled?: boolean;
   verifierStatus?: "PASS" | "FAIL" | null;
+  taskProgress?: { done: number; total: number };
   autoAllowShell?: boolean;
   autoSpawnMonitor?: boolean;
   members: ColonySnapshotMember[];
