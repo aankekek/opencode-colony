@@ -1418,4 +1418,71 @@ describe("Colony unit plan", () => {
       } catch {}
     }
   });
+
+  test("setMemberState returns false and skips members.json rewrite when state fields are unchanged (plan.md Bug #23)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-noop-state-"));
+    const dbPath = join(dir, "board.db");
+    try {
+      const sqlite = await openSqliteDatabase(dbPath);
+      const db = new ColonyBoardDB(sqlite, dir);
+      const { colony } = db.createColonyWithCoordinator({
+        title: "Noop State Colony",
+        objective: "Verify no-op setMemberState short-circuits",
+        coordinatorSessionId: "sess_noop_coord",
+        workspaceDir: dir,
+      });
+
+      const w1 = db.insertMember({
+        colonyId: colony.id,
+        name: "w1",
+        sessionId: "s_noop_w1",
+        role: "worker",
+        addedBy: "coordinator",
+        groupPrefix: null,
+        model: undefined,
+        workspaceMode: "inherit",
+        workspaceDir: dir,
+        workspaceBranch: null,
+        brief: "work",
+        state: "working",
+        lastReadSeq: 0,
+        channels: ["main"],
+      });
+
+      let syncCount = 0;
+      const origSync = (db as unknown as { syncMembersJson: (colonyId: string) => void }).syncMembersJson.bind(db);
+      (db as unknown as { syncMembersJson: (colonyId: string) => void }).syncMembersJson = (colonyId: string) => {
+        syncCount += 1;
+        origSync(colonyId);
+      };
+
+      // Transition from working -> waiting writes once and returns true
+      expect(db.setMemberState(w1.id, "waiting", { activity: null, pausedQuota: false })).toBe(true);
+      expect(syncCount).toBe(1);
+
+      // Repeated identical calls return false and do not rewrite members.json
+      expect(db.setMemberState(w1.id, "waiting", { activity: null, pausedQuota: false })).toBe(false);
+      expect(db.setMemberState(w1.id, "waiting")).toBe(false);
+      expect(syncCount).toBe(1);
+
+      // Changing any single field (error, pausedQuota, activity, activityKind, state) writes and returns true
+      expect(db.setMemberState(w1.id, "waiting", { error: "Quota/rate limit reached", pausedQuota: true })).toBe(true);
+      expect(syncCount).toBe(2);
+      expect(db.setMemberState(w1.id, "waiting", { error: "Quota/rate limit reached", pausedQuota: true })).toBe(false);
+      expect(syncCount).toBe(2);
+
+      // Missing member and reviving killed member return false without writing
+      expect(db.setMemberState("nonexistent", "waiting")).toBe(false);
+      expect(db.setMemberState(w1.id, "killed")).toBe(true);
+      expect(syncCount).toBe(3);
+      expect(db.setMemberState(w1.id, "waiting")).toBe(false);
+      expect(syncCount).toBe(3);
+
+      db.close();
+    } finally {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
 });

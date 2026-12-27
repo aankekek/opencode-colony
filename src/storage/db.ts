@@ -519,11 +519,14 @@ export class ColonyBoardDB {
       .all(colonyId) as unknown as MemberRow[];
   }
 
-  setMemberState(memberId: string, state: MemberState, opts?: { activity?: string | null; activityKind?: string | null; error?: string | null; pausedQuota?: boolean }) {
+  setMemberState(
+    memberId: string,
+    state: MemberState,
+    opts?: { activity?: string | null; activityKind?: string | null; error?: string | null; pausedQuota?: boolean },
+  ): boolean {
     const member = this.getMemberById(memberId);
-    if (!member) return;
-    if (member.state === "killed" && state !== "killed") return;
-    const now = Date.now();
+    if (!member) return false;
+    if (member.state === "killed" && state !== "killed") return false;
     // `undefined` preserves the stored value; explicit `null` clears it.
     // Clearing `activity` also clears `activity_kind` unless the caller
     // passed an explicit kind — a kind without its activity is stale.
@@ -534,6 +537,18 @@ export class ColonyBoardDB {
         : opts?.activity === null
           ? null
           : member.activity_kind;
+    const lastError = opts?.error === undefined ? member.last_error : opts.error;
+    const pausedQuota = opts?.pausedQuota === undefined ? member.paused_quota : opts.pausedQuota ? 1 : 0;
+    if (
+      member.state === state &&
+      member.activity === activity &&
+      member.activity_kind === activityKind &&
+      member.last_error === lastError &&
+      member.paused_quota === pausedQuota
+    ) {
+      return false;
+    }
+    const now = Date.now();
     this.db
       .prepare(
         `UPDATE members
@@ -545,16 +560,9 @@ export class ColonyBoardDB {
              last_active_at = ?
          WHERE id = ?`,
       )
-      .run(
-        state,
-        activity,
-        activityKind,
-        opts?.error === undefined ? member.last_error : opts.error,
-        opts?.pausedQuota === undefined ? member.paused_quota : opts.pausedQuota ? 1 : 0,
-        now,
-        memberId,
-      );
+      .run(state, activity, activityKind, lastError, pausedQuota, now, memberId);
     this.syncMembersJson(member.colony_id);
+    return true;
   }
 
   setMemberModel(memberId: string, model: ModelSelection) {

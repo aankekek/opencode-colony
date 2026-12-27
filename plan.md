@@ -132,7 +132,7 @@
     - **Details:** In a multi-shard `add`, `spawnSingleMember` posts `@shard-1 <brief>` immediately per shard. If shard 3 fails, the `catch` block kills shards 1–2 and deletes their sessions/workspaces, leaving phantom assignment posts on `main` with no rollback explanation.
     - **Fix:** Post a `[system]` rollback summary notice in the `catch` block (or defer assignment posts until all shards in the batch finish provisioning).
 
-23. **Turn completion emits triple `members.json` atomic disk rewrites and duplicate `member_state` RPC events**
+23. [x] **Turn completion emits triple `members.json` atomic disk rewrites and duplicate `member_state` RPC events**
     - **Location:** [src/runtime/hooks.ts](src/runtime/hooks.ts#L465-L504), [src/storage/db.ts](src/storage/db.ts#L526).
     - **Details:** OpenCode fires `session.execution.succeeded`, `session.status` (`idle`), and `session.idle` at the end of a turn; all three unconditionally call `db.setMemberState(member.id, "waiting", ...)` and rewrite `members.json` via temp-file + `renameSync` even when the member is already `"waiting"` with `activity === null`.
     - **Fix:** Short-circuit `setMemberState` / `emitColonyChanged` when `state`, `activity`, `last_error`, and `paused_quota` are unchanged.

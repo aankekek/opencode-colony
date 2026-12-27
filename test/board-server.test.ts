@@ -1464,6 +1464,89 @@ describe("board-server", () => {
     }
   });
 
+  test("turn completion events only emit one member_state change when back-to-back (plan.md Bug #23)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-dedupe-state-"));
+    const { db, sqlite } = await createTestDeps(dir);
+    const { colony } = db.createColonyWithCoordinator({
+      title: "Dedupe State Colony",
+      objective: "Verify single member_state event on turn completion",
+      coordinatorSessionId: "sess-coord",
+      workspaceDir: dir,
+    });
+    const worker = db.insertMember({
+      colonyId: colony.id,
+      name: "worker-1",
+      sessionId: "sess-w1",
+      role: "worker",
+      addedBy: "coordinator",
+      groupPrefix: null,
+      model: undefined,
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      workspaceBranch: null,
+      brief: "work",
+      state: "working",
+      lastReadSeq: 0,
+      channels: ["main"],
+    });
+
+    const emitted: Array<{ colonyId: string; reason: string; handle?: string }> = [];
+    let wakePendingCalls = 0;
+    let wakeCoordCalls = 0;
+    let doneResolve!: () => void;
+    const done = new Promise<void>((resolve) => {
+      doneResolve = resolve;
+    });
+    const ctx = {
+      event: {
+        subscribe: () =>
+          (async function* () {
+            yield { type: "session.execution.succeeded", data: { sessionID: worker.session_id } };
+            yield { type: "session.status", data: { sessionID: worker.session_id, status: { type: "idle" } } };
+            yield { type: "session.idle", data: { sessionID: worker.session_id } };
+            doneResolve();
+          })(),
+      },
+    } as never;
+
+    const consumer = startEventStreamConsumer(ctx, {
+      db,
+      debugEvents: false,
+      eventDebugLogPath: "",
+      logDebug: () => {},
+      pendingCalls: new Map(),
+      decrementActiveTool: () => {},
+      clearActiveTools: () => {},
+      cancelQuotaAutoResume: () => {},
+      scheduleQuotaAutoResume: () => {},
+      isQuotaOrRateLimitError: () => false,
+      emitColonyChanged: (ev) => {
+        emitted.push(ev);
+      },
+      maybeWakePendingMember: async () => {
+        wakePendingCalls += 1;
+        return false;
+      },
+      maybeWakeIdleCoordinator: async () => {
+        wakeCoordCalls += 1;
+      },
+      resolveWaiterAborted: () => {},
+    });
+
+    try {
+      await done;
+      await new Promise((r) => setTimeout(r, 25));
+      expect(emitted.filter((e) => e.reason === "member_state")).toHaveLength(1);
+      expect(emitted[0]).toEqual({ colonyId: colony.id, reason: "member_state", handle: "worker-1" });
+      expect(wakePendingCalls).toBe(3);
+      expect(wakeCoordCalls).toBe(3);
+    } finally {
+      consumer.abortController.abort();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("computes unread over subscribed channels excluding self-authored posts in /api/colony (Bug #18)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "colony-board-unread-"));
     const { db, sqlite, deps } = await createTestDeps(dir);
