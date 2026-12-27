@@ -2993,4 +2993,43 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       harness.disposing.Fire();
     }
   });
+
+  test("rejected exit keeps Colony UI active and reports the RPC error", async () => {
+    const initExport = loadGuiCommonJs(join(GUI_DIR, "init.js"), {
+      "@opencode/plugin": { defineWindow: (fn: (ctx: unknown) => void) => fn },
+      "@opencode/ui": createUiMock(),
+    }) as (ctx: unknown) => void;
+    const rejection = "Only @coordinator may complete the colony.";
+    const harness = createMockWindowContext({
+      session: { id: "ses_rejected_exit", directory: "/tmp/test-repo" },
+      rpcHandler: async (_pluginId, method) => {
+        if (method === "listColonies") return { ok: true, json: { output: { colonies: [{ id: "sw_rejected", title: "Rejected", status: "running" }] } } };
+        if (method === "getColonySnapshot") return { ok: true, json: { output: {
+          colony: { id: "sw_rejected", title: "Rejected", status: "running" },
+          boardUrl: "http://127.0.0.1:43123/", members: [], board_posts: [], file_locks: [],
+        } } };
+        if (method === "completeColony") return { ok: true, json: { output: { ok: false, error: rejection } } };
+        return { ok: true, json: { output: {} } };
+      },
+    });
+    try {
+      initExport(harness.ctx);
+      await flushMicrotasks(40);
+      (harness.commands.find((item) => item.id === "exit-session")!.run as () => void)();
+      await flushMicrotasks(40);
+
+      expect(harness.panels.find((item) => item.id === "colony")!.enabled("ses_rejected_exit")).toBe(true);
+      expect(harness.toasts.some((toast) =>
+        typeof toast === "object" && toast !== null &&
+        (toast as { title?: string }).title === "Exited Colony mode",
+      )).toBe(false);
+      expect(harness.toasts.some((toast) =>
+        typeof toast === "object" && toast !== null &&
+        (toast as { title?: string }).title === "Could not exit Colony mode",
+      )).toBe(true);
+      expect(harness.titlebarItems[0]!.show()).toBeDefined();
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
 });

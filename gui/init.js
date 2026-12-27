@@ -941,20 +941,40 @@ module.exports = plugin.defineWindow((ctx) => {
     return res;
   }
 
-  async function exitColonyModeForCurrentSession() {
+  /**
+   * @param {{ throwOnReject?: boolean }} [opts]
+   */
+  async function exitColonyModeForCurrentSession(opts) {
     const sid = currentSessionId();
     if (!sid) return;
     const activeId = sessionColonyId || (snapshot && snapshot.colonyId) || "";
+    let rejectedError = "";
     try {
-      await callRpc("completeColony", {
+      const res = await callRpc("completeColony", {
         colonyId: activeId,
         exitSession: true,
         callerSessionId: sid,
         sessionId: sid,
         summary: "Exited Colony mode",
       });
+      const error = res && typeof res.error === "string" ? res.error : "";
+      const alreadyEnded = /not found|already ended|already completed/i.test(error);
+      if (res && res.ok === false && snapshot && snapshot.status === "running" && !alreadyEnded) {
+        rejectedError = error || "Failed to stop colony.";
+      }
     } catch {
       // Still clear local GUI state even if RPC failed or colony already ended
+    }
+    if (rejectedError) {
+      if (opts && opts.throwOnReject) {
+        throw new Error(rejectedError);
+      }
+      Toast.Show({
+        title: "Could not exit Colony mode",
+        description: rejectedError,
+        variant: "error",
+      });
+      return;
     }
     clearColonyUiForSession(sid, activeId);
     Toast.Show({
@@ -1033,13 +1053,16 @@ module.exports = plugin.defineWindow((ctx) => {
     },
     onCompleteColony: async (/** @type {string} */ colonyId) => {
       const sid = currentSessionId();
-      await callRpc("completeColony", {
+      const res = await callRpc("completeColony", {
         colonyId,
         ...(sid ? { callerSessionId: sid } : {}),
       });
+      if (!res || !res.ok) {
+        throw new Error((res && res.error) || "Failed to complete colony.");
+      }
       await refresh();
     },
-    onExitColonyMode: exitColonyModeForCurrentSession,
+    onExitColonyMode: () => exitColonyModeForCurrentSession({ throwOnReject: true }),
   });
 
   const uninstallDialog = registerUninstallDialog({
@@ -1094,10 +1117,13 @@ module.exports = plugin.defineWindow((ctx) => {
     },
     onCompleteColony: async (/** @type {string} */ colonyId) => {
       const sid = currentSessionId();
-      await callRpc("completeColony", {
+      const res = await callRpc("completeColony", {
         colonyId,
         ...(sid ? { callerSessionId: sid } : {}),
       });
+      if (!res || !res.ok) {
+        throw new Error((res && res.error) || "Failed to complete colony.");
+      }
       await refresh();
     },
     onExitColonyMode: exitColonyModeForCurrentSession,
