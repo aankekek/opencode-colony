@@ -137,7 +137,7 @@
     - **Details:** OpenCode fires `session.execution.succeeded`, `session.status` (`idle`), and `session.idle` at the end of a turn; all three unconditionally call `db.setMemberState(member.id, "waiting", ...)` and rewrite `members.json` via temp-file + `renameSync` even when the member is already `"waiting"` with `activity === null`.
     - **Fix:** Short-circuit `setMemberState` / `emitColonyChanged` when `state`, `activity`, `last_error`, and `paused_quota` are unchanged.
 
-24. **`PRELOAD_JS` iframe bearer-token `fetch` shim misses `URL` instances, and static asset path prefix check omits trailing `sep`**
+24. [x] **`PRELOAD_JS` iframe bearer-token `fetch` shim misses `URL` instances, and static asset path prefix check omits trailing `sep`**
     - **Location:** [src/board/server.ts](src/board/server.ts#L372), [src/board/server.ts](src/board/server.ts#L917).
     - **Details:** `PRELOAD_JS` reads `input.url` (valid for `Request`, undefined for `URL`, which uses `.href`). Separately, `filePath.startsWith(ASSETS_DIR)` lacks a trailing path separator (`ASSETS_DIR + sep`).
     - **Fix:** Handle `input instanceof URL ? input.href : ...` in `PRELOAD_JS` and check `filePath.startsWith(ASSETS_DIR + sep)`.

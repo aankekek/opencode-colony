@@ -1801,4 +1801,95 @@ describe("board-server", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("preload fetch shim attaches bearer token for URL, string, and Request-like inputs (Bug #24)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-preload-fetch-"));
+    const { sqlite, deps } = await createTestDeps(dir);
+    const handle = await startBoardServer(deps, 0);
+    try {
+      const origin = `http://127.0.0.1:${handle.port}`;
+      const source = await (await fetch(`${origin}/preload.js`)).text();
+      const recorded: Array<{ input: unknown; init: { headers?: Headers } }> = [];
+      const window: Record<string, unknown> = {
+        parent: null,
+        opener: null,
+        location: { search: `?token=${handle.token}`, origin },
+        addEventListener: () => {},
+        fetch: async (input: unknown, init: { headers?: Headers } = {}) => {
+          recorded.push({ input, init });
+          return { ok: true };
+        },
+      };
+      window.parent = window;
+      const document = {
+        documentElement: {
+          dataset: {} as Record<string, string>,
+          style: { colorScheme: "", setProperty: () => {} },
+        },
+      };
+      runInNewContext(source, { window, document, URL, URLSearchParams, Headers });
+      const shimmedFetch = window.fetch as (input: unknown, init?: Record<string, unknown>) => Promise<unknown>;
+
+      // URL instance pointing at /api/colony
+      await shimmedFetch(new URL(`${origin}/api/colony`));
+      expect(recorded[0].init.headers?.get("Authorization")).toBe(`Bearer ${handle.token}`);
+
+      // Relative string URL
+      await shimmedFetch("/api/colony");
+      expect(recorded[1].init.headers?.get("Authorization")).toBe(`Bearer ${handle.token}`);
+
+      // Absolute string URL
+      await shimmedFetch(`${origin}/api/colony`, { method: "POST" });
+      expect(recorded[2].init.headers?.get("Authorization")).toBe(`Bearer ${handle.token}`);
+      expect(recorded[2].init.headers?.get("Content-Type")).toBe("application/json");
+
+      // Request-like object with existing headers
+      await shimmedFetch({
+        url: `${origin}/api/colony`,
+        headers: new Headers({ "X-Custom": "yes" }),
+      });
+      expect(recorded[3].init.headers?.get("Authorization")).toBe(`Bearer ${handle.token}`);
+      expect(recorded[3].init.headers?.get("X-Custom")).toBe("yes");
+
+      // Non-API URL instance must NOT receive the bearer token
+      await shimmedFetch(new URL("https://example.com/other"));
+      expect(recorded[4].init.headers).toBeUndefined();
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("static asset serving serves valid assets and rejects traversal/sibling-prefix paths (Bug #24)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-static-boundary-"));
+    const { sqlite, deps } = await createTestDeps(dir);
+    const handle = await startBoardServer(deps, 0);
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      // Valid asset under ASSETS_DIR
+      const valid = await fetch(`${base}/app.js`);
+      expect(valid.status).toBe(200);
+      expect(valid.headers.get("content-type")).toContain("application/javascript");
+
+      // Traversal and sibling-prefix attempts must be rejected (404)
+      for (const badPath of [
+        "/../colony_board_secret/app.js",
+        "/%2e%2e/colony_board_secret/app.js",
+        "/../package.json",
+        "/../../src/board/server.ts",
+      ]) {
+        const res = await fetch(`${base}${badPath}`);
+        expect(res.status).toBe(404);
+      }
+
+      // Source invariant: containment check enforces trailing path separator
+      const serverSrc = readFileSync(new URL("../src/board/server.ts", import.meta.url), "utf8");
+      expect(serverSrc).toContain("filePath.startsWith(ASSETS_DIR + sep)");
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

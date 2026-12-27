@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
-import { dirname, extname, join, normalize } from "node:path";
+import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_URL_HOSTS,
@@ -372,9 +372,13 @@ const PRELOAD_JS = `(() => {
   if (token && typeof window.fetch === 'function') {
     const origFetch = window.fetch.bind(window);
     window.fetch = (input, init = {}) => {
-      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input && input.url) || '';
       if (url.startsWith('/api/') || url.startsWith(window.location.origin + '/api/')) {
-        const headers = new Headers(init.headers || (typeof input !== 'string' && input.headers) || undefined);
+        const headers = new Headers(
+          init.headers ||
+            (typeof input !== 'string' && !(input instanceof URL) && input && input.headers) ||
+            undefined,
+        );
         if (!headers.has('Authorization')) headers.set('Authorization', 'Bearer ' + token);
         if (init.method && init.method.toUpperCase() === 'POST' && !headers.has('Content-Type')) {
           headers.set('Content-Type', 'application/json');
@@ -979,7 +983,7 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
         const filePath = join(ASSETS_DIR, safeRel);
         const ext = extname(filePath).toLowerCase();
         const mime = MIME_TYPES[ext];
-        if (mime && filePath.startsWith(ASSETS_DIR) && existsSync(filePath)) {
+        if (mime && filePath.startsWith(ASSETS_DIR + sep) && existsSync(filePath)) {
           res.writeHead(200, {
             "Content-Type": mime,
             "Cache-Control": "no-store",
