@@ -524,6 +524,8 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
             monitor: deps.roleModels.monitor ?? "",
             narrator: deps.roleModels.narrator ?? "",
           },
+          configuredRoleModels: { ...deps.roleModels },
+          recommendedRoleModels: {},
           models: [],
         };
       }
@@ -567,6 +569,13 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           }
         : undefined;
       const recommendedRoleModels = resolveRecommendedRoleModels(catalog.models, defaultFallback);
+      const configuredRoleModels: Partial<Record<MemberRole, string>> = {};
+      for (const role of ["coordinator", "worker", "verifier", "monitor", "narrator"] as const) {
+        const configured = deps.roleModels[role];
+        if (configured && (catalog.models.length === 0 || isModelSpecInCatalog(configured, catalog.models))) {
+          configuredRoleModels[role] = configured;
+        }
+      }
       const pickRoleModel = (role: "coordinator" | "worker" | "verifier" | "monitor" | "narrator") => {
         const member = liveMembers.find((m) => m.role === role);
         if (member?.model_provider && member?.model_id) {
@@ -576,8 +585,8 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
             ...(member.model_variant ? { variant: member.model_variant } : {}),
           });
         }
-        const configured = deps.roleModels[role];
-        if (configured && (catalog.models.length === 0 || isModelSpecInCatalog(configured, catalog.models))) {
+        const configured = configuredRoleModels[role];
+        if (configured) {
           return configured;
         }
         if (role !== "narrator") {
@@ -603,6 +612,8 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           monitor: pickRoleModel("monitor"),
           narrator: pickRoleModel("narrator"),
         },
+        configuredRoleModels,
+        recommendedRoleModels,
         models: catalog.models.map((m) => ({
           providerID: m.providerID,
           id: m.id,

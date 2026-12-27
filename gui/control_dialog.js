@@ -16,6 +16,8 @@ const { buildSortedModelOptions, resolveRecommendedRoleModels } = require("./rec
 /**
  * @typedef {object} ColonyRoleConfig
  * @property {Partial<Record<ColonyControlRole, string>>} roleModels
+ * @property {Partial<Record<ColonyControlRole, string>> | undefined} [configuredRoleModels]
+ * @property {Partial<Record<ColonyControlRole, string>> | undefined} [recommendedRoleModels]
  * @property {ColonyModelCatalogItem[]} models
  */
 
@@ -181,16 +183,95 @@ function registerControlDialog(deps) {
   const guard = createDismissGuard();
 
   /**
+   * Explicitly persisted role models. Uses `config.configuredRoleModels` when
+   * provided by the RPC handler so display-only recommendations in
+   * `config.roleModels` are never mistaken for saved defaults.
+   *
+   * @returns {Partial<Record<ColonyControlRole, string>>}
+   */
+  function getConfiguredRoleModels() {
+    if (
+      config &&
+      config.configuredRoleModels &&
+      typeof config.configuredRoleModels === "object"
+    ) {
+      return config.configuredRoleModels;
+    }
+    return config && config.roleModels ? config.roleModels : {};
+  }
+
+  /**
+   * @param {ColonyControlRole} role
+   * @returns {boolean}
+   */
+  function isRoleConfigured(role) {
+    const configured = getConfiguredRoleModels();
+    const spec = configured ? configured[role] : "";
+    return Boolean(spec && spec.trim());
+  }
+
+  /**
+   * Catalog-resolved recommended models for each role.
+   *
+   * @returns {Partial<Record<ColonyControlRole, string>>}
+   */
+  function getResolvedRecommended() {
+    const catalog = config && Array.isArray(config.models) ? config.models : [];
+    const fallback = resolveRecommendedRoleModels(
+      catalog,
+      config ? config.roleModels : undefined,
+    );
+    const fromRpc =
+      config &&
+      config.recommendedRoleModels &&
+      typeof config.recommendedRoleModels === "object"
+        ? config.recommendedRoleModels
+        : undefined;
+    if (!fromRpc) return fallback;
+    /** @type {Partial<Record<ColonyControlRole, string>>} */
+    const merged = {};
+    for (const item of ROLE_META) {
+      const candidate = fromRpc[item.role];
+      if (candidate && (catalog.length === 0 || isSpecInCatalog(catalog, candidate))) {
+        merged[item.role] = candidate;
+      } else {
+        merged[item.role] = fallback[item.role];
+      }
+    }
+    return merged;
+  }
+
+  /**
+   * Unconfigured roles that have a catalog-resolved suggested model available
+   * to persist in one click.
+   *
+   * @returns {Array<{ item: RoleMeta; spec: string }>}
+   */
+  function getUnconfiguredRoles() {
+    const catalog = config && Array.isArray(config.models) ? config.models : [];
+    const recommended = getResolvedRecommended();
+    /** @type {Array<{ item: RoleMeta; spec: string }>} */
+    const result = [];
+    for (const item of ROLE_META) {
+      if (isRoleConfigured(item.role)) continue;
+      const spec = recommended[item.role] || "";
+      if (!spec) continue;
+      if (catalog.length > 0 && !isSpecInCatalog(catalog, spec)) continue;
+      result.push({ item, spec });
+    }
+    return result;
+  }
+
+  /**
    * Effective display baseline for every control role. Explicitly configured
    * (or live-member-overridden) values from the RPC response win; roles with
    * no configured model fall back to the same per-role recommendations the
    * Setup Wizard uses. Recommendations are display-only: they are never
-   * persisted unless the user picks them and clicks Apply.
+   * persisted unless the user picks them and clicks Apply or Save Suggested Defaults.
    *
    * @returns {Record<ColonyControlRole, string>}
    */
   function effectiveRoleModels() {
-    const catalog = config && Array.isArray(config.models) ? config.models : [];
     const configured = config && config.roleModels ? config.roleModels : undefined;
     /** @type {Record<ColonyControlRole, string>} */
     const effective = {
@@ -210,7 +291,7 @@ function registerControlDialog(deps) {
       }
     }
     if (missing.length > 0) {
-      const recommended = resolveRecommendedRoleModels(catalog, configured);
+      const recommended = getResolvedRecommended();
       for (const role of missing) {
         effective[role] = recommended[role] || "";
       }
@@ -399,6 +480,14 @@ function registerControlDialog(deps) {
           ? {
               ...config,
               roleModels: { ...(config.roleModels || {}), [item.role]: appliedModel },
+              ...(config.configuredRoleModels
+                ? {
+                    configuredRoleModels: {
+                      ...config.configuredRoleModels,
+                      [item.role]: appliedModel,
+                    },
+                  }
+                : {}),
             }
           : { roleModels: { [item.role]: appliedModel }, models: [] };
         appliedSummaries.push(`${item.title} → ${appliedModel}`);
@@ -443,6 +532,84 @@ function registerControlDialog(deps) {
   }
 
   /**
+   * Persist catalog-resolved suggested models for all currently unconfigured
+   * (session-inherited) roles in one click.
+   *
+   * @returns {Promise<void>}
+   */
+  async function handleSaveSuggestedDefaults() {
+    const tok = guard.token();
+    const targets = getUnconfiguredRoles();
+    if (targets.length === 0 || saving) return;
+    saving = true;
+    errorMsg = null;
+    changed.Fire();
+
+    /** @type {string[]} */
+    const appliedSummaries = [];
+    /** @type {string[]} */
+    const errors = [];
+
+    try {
+      for (const { item, spec } of targets) {
+        const res = await onSetRoleModel(item.role, spec);
+        if (guard.isStale(tok)) return;
+        if (!res || !res.ok) {
+          errors.push(`${item.title}: ${(res && res.error) || "failed"}`);
+          continue;
+        }
+        const appliedModel = res.model || spec;
+        delete draftModels[item.role];
+        config = config
+          ? {
+              ...config,
+              roleModels: { ...(config.roleModels || {}), [item.role]: appliedModel },
+              ...(config.configuredRoleModels
+                ? {
+                    configuredRoleModels: {
+                      ...config.configuredRoleModels,
+                      [item.role]: appliedModel,
+                    },
+                  }
+                : {}),
+            }
+          : { roleModels: { [item.role]: appliedModel }, models: [] };
+        appliedSummaries.push(`${item.title} → ${appliedModel}`);
+      }
+
+      if (errors.length > 0) {
+        const msg = errors.join("; ");
+        errorMsg = msg;
+        Toast.Show({
+          title: "Some suggested defaults failed to save",
+          description: msg,
+          variant: "error",
+        });
+      } else {
+        Toast.Show({
+          title: `Saved suggested defaults (${appliedSummaries.length})`,
+          description: appliedSummaries.join(" · "),
+          variant: "success",
+        });
+      }
+    } catch (err) {
+      if (guard.isStale(tok)) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      errorMsg = msg;
+      Toast.Show({
+        title: "Failed to save suggested defaults",
+        description: msg,
+        variant: "error",
+      });
+    } finally {
+      if (!guard.isStale(tok)) {
+        saving = false;
+        changed.Fire();
+      }
+    }
+  }
+
+  /**
    * @param {View} view
    * @returns {UiNode}
    */
@@ -456,10 +623,8 @@ function registerControlDialog(deps) {
     const hasChanges = changes.length > 0;
     const affectedWorking = getAffectedWorkingCount(snapshot, changes);
     const catalog = config && Array.isArray(config.models) ? config.models : [];
-    const recommended = resolveRecommendedRoleModels(
-      catalog,
-      config ? config.roleModels : undefined,
-    );
+    const recommended = getResolvedRecommended();
+    const unconfiguredRoles = loading && config === null ? [] : getUnconfiguredRoles();
 
     /** @type {UiNode[]} */
     const statNodes = [
@@ -777,6 +942,7 @@ function registerControlDialog(deps) {
         const rc = roleCounts(snapshot, item.role);
         const draftSpec = draftModelFor(item.role);
         const isDirty = Boolean(draftSpec) && draftSpec !== savedModelFor(item.role);
+        const isConfigured = isRoleConfigured(item.role);
         const rawRec = recommended[item.role];
         const recSpec = isSpecInCatalog(catalog, rawRec) ? rawRec : undefined;
         const options = buildSortedModelOptions(catalog, draftSpec, recSpec);
@@ -785,6 +951,8 @@ function registerControlDialog(deps) {
         const badgeNodes = [];
         if (isDirty) {
           badgeNodes.push(ui.badge({ text: "Modified", variant: "accent" }));
+        } else if (!isConfigured) {
+          badgeNodes.push(ui.badge({ text: "Inherited (session)", variant: "warning" }));
         }
         if (rc.working > 0) {
           badgeNodes.push(
@@ -800,6 +968,19 @@ function registerControlDialog(deps) {
         const pickerOpen = !saving && modelPicker.isOpen(pickerKey);
 
         /** @type {UiNode[]} */
+        const subtitleChildren = [
+          ui.text(item.subtitle, { size: 12, color: "text-weak" }),
+        ];
+        if (!isConfigured && !isDirty) {
+          subtitleChildren.push(
+            ui.text("Not saved — runtime inherits session model until applied.", {
+              size: 11,
+              color: "text-weaker",
+            }),
+          );
+        }
+
+        /** @type {UiNode[]} */
         const cardChildren = [
           ui.row({ gap: 12, align: "center", justify: "between", wrap: true }, [
             ui.col({ gap: 2, grow: 1, shrink: true, minW: 0 }, [
@@ -812,7 +993,7 @@ function registerControlDialog(deps) {
                 }),
                 ...badgeNodes,
               ]),
-              ui.text(item.subtitle, { size: 12, color: "text-weak" }),
+              ...subtitleChildren,
             ]),
             modelPicker.renderTriggerButton({
               view,
@@ -918,6 +1099,46 @@ function registerControlDialog(deps) {
                 disabled: saving || exiting || completing,
                 onChange: view.Handler((ev) => {
                   void onToggleAutoAllowShell(Boolean(ev && ev.checked));
+                }),
+              }),
+            ],
+          ),
+        );
+      }
+
+      if (unconfiguredRoles.length > 0) {
+        bodyChildren.push(
+          ui.row(
+            {
+              key: "control-unconfigured-banner",
+              pad: 10,
+              gap: 10,
+              align: "center",
+              justify: "between",
+              wrap: true,
+              fill: "surface-1",
+              border: "border-weak",
+              radius: 8,
+            },
+            [
+              ui.text(
+                `${unconfiguredRoles.length} role${unconfiguredRoles.length === 1 ? "" : "s"} inherit your session model at runtime until saved.`,
+                {
+                  size: 12,
+                  color: "text-weak",
+                  grow: 1,
+                  shrink: true,
+                  minW: 0,
+                },
+              ),
+              ui.button({
+                key: "control-save-defaults-btn",
+                text: saving ? "Saving..." : "Save Suggested Defaults",
+                variant: "neutral",
+                size: "small",
+                disabled: saving,
+                onPress: view.Handler(() => {
+                  void handleSaveSuggestedDefaults();
                 }),
               }),
             ],

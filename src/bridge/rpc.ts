@@ -104,6 +104,8 @@ export interface ColonyRoleConfig {
     monitor: string;
     narrator?: string;
   };
+  configuredRoleModels?: Partial<Record<"coordinator" | "worker" | "verifier" | "monitor" | "narrator", string>>;
+  recommendedRoleModels?: Partial<Record<"coordinator" | "worker" | "verifier" | "monitor", string>>;
   models: ColonyModelCatalogItem[];
 }
 

@@ -2045,9 +2045,18 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
 
       const initial = (await handlers.getRoleConfig({})) as {
         roleModels: Record<string, string>;
+        configuredRoleModels?: Record<string, string>;
+        recommendedRoleModels?: Record<string, string>;
       };
       expect(initial.roleModels.coordinator).toBe("opencode-go/deepseek-v4.1-flash#high");
       expect(initial.roleModels.worker).toBe("opencode-go/muse-ember-1.1#max");
+      expect(initial.configuredRoleModels).toEqual({});
+      expect(initial.recommendedRoleModels).toEqual({
+        coordinator: "opencode-go/deepseek-v4.1-flash#high",
+        worker: "opencode-go/muse-ember-1.1#max",
+        verifier: "opencode-go/deepseek-v4.1-flash#max",
+        monitor: "opencode-go/iceman-contributor-free",
+      });
       expect(persisted.calls).toBe(0);
       expect(roleModels).toEqual({});
 
@@ -2064,8 +2073,10 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
 
       const updated = (await handlers.getRoleConfig({})) as {
         roleModels: Record<string, string>;
+        configuredRoleModels?: Record<string, string>;
       };
       expect(updated.roleModels.worker).toBe(chosen);
+      expect(updated.configuredRoleModels).toEqual({ worker: chosen });
       expect(updated.roleModels.coordinator).toBe("opencode-go/deepseek-v4.1-flash#high");
       expect(updated.roleModels.verifier).toBe("opencode-go/deepseek-v4.1-flash#max");
       expect(updated.roleModels.monitor).toBe("opencode-go/iceman-contributor-free");

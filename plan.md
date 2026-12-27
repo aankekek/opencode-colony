@@ -70,7 +70,7 @@
 
 ### Medium (`P2`)
 
-11. **Colony Control displays unfiltered `opencode-go/*` recommendations as active baseline when `roleModels` is `{}` (contradicting runtime inheritance)**
+11. [x] **Colony Control displays unfiltered `opencode-go/*` recommendations as active baseline when `roleModels` is `{}` (contradicting runtime inheritance)**
     - **Location:** [gui/control_dialog.js](gui/control_dialog.js#L189), [gui/control_dialog.js](gui/control_dialog.js#L354), [src/bridge/rpc-handlers.ts](src/bridge/rpc-handlers.ts#L624), [test/control-defaults.test.ts](test/control-defaults.test.ts#L281-L345).
     - **Details:** `test/control-defaults.test.ts` pins that fresh unconfigured `roleModels` (`{}`) show recommendations with no `Modified` badges. However, at runtime unconfigured roles actually inherit the caller's session model (`src/runtime/plugin.ts:878`), and `getRoleConfig` sends raw `RECOMMENDED_ROLE_MODELS` (`opencode-go/*`) unfiltered by the live catalog — misleading users without OpenCode Go and preventing users from persisting the recommended model in Colony Control without switching to another model first.
     - **Fix:** Keep `pendingByRole` clean on open, resolve `recommendedRoleModels` against the live catalog in `getRoleConfig`, clearly distinguish unsaved session-inherited roles from saved `roleModels` (with a 1-click **Save Suggested Defaults** action), and update `test/control-defaults.test.ts`.
