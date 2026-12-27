@@ -58,6 +58,7 @@ export interface ColonySnapshot {
   boardUrl: string;
   head: number;
   stalled?: boolean;
+  verifierStatus?: "PASS" | "FAIL" | null;
   autoAllowShell?: boolean;
   autoSpawnMonitor?: boolean;
   members: ColonySnapshotMember[];

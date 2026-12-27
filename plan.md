@@ -80,7 +80,7 @@
     - **Details:** Unlike session `permissions` (which are reset to `[]` when a colony completes or exits), the user's pre-colony session model is never saved before `ctx.session.switchModel(...)` and remains mutated after `/colony stop` or `colony{action:"complete"}`.
     - **Fix:** Record the pre-colony `sessionModel` per coordinator session and restore it on colony completion/exit if the session still holds the coordinator model.
 
-13. **Desktop GUI `verifierStatus` diverges from backend `hasFreshVerifierPass`**
+13. [x] **Desktop GUI `verifierStatus` diverges from backend `hasFreshVerifierPass`**
     - **Location:** [gui/state.js](gui/state.js#L419), [gui/state.js](gui/state.js#L542), [src/runtime/monitor.ts](src/runtime/monitor.ts#L26), [src/core/verdict.ts](src/core/verdict.ts#L23).
     - **Details:** `gui/state.js` inspects only the single latest verifier post: a non-verdict follow-up post by `@verifier` wipes `PASS` back to `undefined`, while subsequent worker edits/posts after a `PASS` leave `verifierStatus === "PASS"` in the GUI even though `hasFreshVerifierPass` has invalidated it. `gui/state.js` also strips only 3-backtick fences, missing `~~~` and 4+ backtick fences supported in `src/core/verdict.ts`.
     - **Fix:** Compute `verifierStatus` / `hasFreshPass` authoritatively on the server snapshot (and mirror the exact fence + freshness scan in `gui/state.js`).

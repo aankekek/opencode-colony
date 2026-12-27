@@ -172,13 +172,21 @@ describe("parseVerifierVerdict", () => {
     expect(parseVerifierVerdict(body)).toBeUndefined();
   });
 
-  test("ignores verdicts inside fenced code blocks and blockquotes", () => {
+  test("ignores verdicts inside fenced code blocks (backtick, 4-backtick, tilde) and blockquotes", () => {
     const body = [
       "Summary of checks:",
       "```",
       "Verdict: FAIL",
       "PASS",
       "```",
+      "````markdown",
+      "PASS",
+      "Verdict: FAIL",
+      "````",
+      "~~~",
+      "Verdict: PASS",
+      "FAIL",
+      "~~~",
       "> Verdict: PASS",
     ].join("\n");
     expect(parseVerifierVerdict(body)).toBeUndefined();
@@ -210,7 +218,7 @@ describe("normalizeColonySnapshot verifier detection", () => {
     expect(snap?.verifierStatus).toBe("PASS");
   });
 
-  test("returns undefined when latest verifier post is incremental without explicit verdict", () => {
+  test("preserves prior FAIL verdict when latest verifier post is incremental without explicit verdict", () => {
     const snap = normalizeColonySnapshot({
       colony: { id: "c2", title: "Run 2", status: "running" },
       members: [{ handle: "verifier", role: "verifier", state: "waiting" }],
@@ -224,6 +232,70 @@ describe("normalizeColonySnapshot verifier detection", () => {
       ],
       file_locks: [],
     });
+    expect(snap?.verifierStatus).toBe("FAIL");
+  });
+
+  test("preserves PASS across non-verdict verifier follow-up and coordinator/ack posts", () => {
+    const snap = normalizeColonySnapshot({
+      colony: { id: "c3", title: "Run 3", status: "running" },
+      members: [
+        { handle: "verifier", role: "verifier", state: "waiting" },
+        { handle: "coordinator", role: "coordinator", state: "waiting" },
+        { handle: "w1", role: "worker", state: "waiting" },
+      ],
+      board_posts: [
+        { seq: 1, author: "verifier", body: "PASS @coordinator — all checks green" },
+        { seq: 2, author: "verifier", body: "Note: archived test log in summary." },
+        { seq: 3, author: "coordinator", body: "Thanks, preparing wrap-up." },
+        { seq: 4, author: "w1", body: "PASS acknowledged, no further action." },
+      ],
+      file_locks: [],
+    });
+    expect(snap?.verifierStatus).toBe("PASS");
+  });
+
+  test("invalidates PASS when a substantive worker post follows it", () => {
+    const snap = normalizeColonySnapshot({
+      colony: { id: "c4", title: "Run 4", status: "running" },
+      members: [
+        { handle: "verifier", role: "verifier", state: "waiting" },
+        { handle: "w1", role: "worker", state: "waiting" },
+      ],
+      board_posts: [
+        { seq: 1, author: "verifier", body: "PASS @coordinator — all checks green" },
+        { seq: 2, author: "w1", body: "[fixed] patched an edge case after review" },
+      ],
+      file_locks: [],
+    });
     expect(snap?.verifierStatus).toBeUndefined();
+  });
+
+  test("prefers server-provided verifierStatus including null over client fallback", () => {
+    const withNull = normalizeColonySnapshot({
+      colony: { id: "c5", title: "Server Null", status: "running" },
+      verifierStatus: null,
+      members: [{ handle: "verifier", role: "verifier", state: "waiting" }],
+      board_posts: [{ seq: 1, author: "verifier", body: "PASS @coordinator — stale in window" }],
+      file_locks: [],
+    });
+    expect(withNull?.verifierStatus).toBeUndefined();
+
+    const withPass = normalizeColonySnapshot({
+      colony: { id: "c6", title: "Server Pass", status: "running" },
+      verifierStatus: "PASS",
+      members: [{ handle: "verifier", role: "verifier", state: "waiting" }],
+      board_posts: [],
+      file_locks: [],
+    });
+    expect(withPass?.verifierStatus).toBe("PASS");
+
+    const withFail = normalizeColonySnapshot({
+      colony: { id: "c7", title: "Server Fail", status: "running" },
+      verifierStatus: "FAIL",
+      members: [{ handle: "verifier", role: "verifier", state: "waiting" }],
+      board_posts: [],
+      file_locks: [],
+    });
+    expect(withFail?.verifierStatus).toBe("FAIL");
   });
 });

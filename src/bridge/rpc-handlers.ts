@@ -4,6 +4,8 @@ import { KILL_LOCK_GRACE_MS, type ColonyBoardDB } from "../storage/db.js";
 import { formatModelSpec, isModelSpecInCatalog, listAvailableModels, resolveAndValidateModel } from "../core/models.js";
 import { resolveRecommendedRoleModels } from "../core/recommended-models.js";
 import { normalizeHandle } from "../core/security.js";
+import { parseVerifierVerdict } from "../core/verdict.js";
+import { hasFreshVerifierPass, isVerifierAuthor } from "../runtime/monitor.js";
 import type { ColonyChangedEvent, UninstallCategoryId, UninstallResult, UninstallSelection } from "./rpc.js";
 import type { MemberRole, ModelSelection, PendingKillCleanupEntry } from "../types.js";
 import { buildUninstallPlan, executeUninstallPlan } from "./uninstall.js";
@@ -114,6 +116,7 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           boardUrl: "",
           head: 0,
           stalled: false,
+          verifierStatus: null,
           autoAllowShell: getAutoAllowShell(),
           autoSpawnMonitor: getAutoSpawnMonitor(),
           members: [],
@@ -142,6 +145,7 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           boardUrl: deps.getBoardUrl(),
           head: 0,
           stalled: false,
+          verifierStatus: null,
           autoAllowShell: getAutoAllowShell(),
           autoSpawnMonitor: getAutoSpawnMonitor(),
           members: [],
@@ -156,7 +160,8 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         arr.push(l.glob_pattern);
         globsByMember.set(l.owner_member_id, arr);
       }
-      const members = db.listMembers(colony.id, true).map((m) => ({
+      const rawMembers = db.listMembers(colony.id, true);
+      const members = rawMembers.map((m) => ({
         id: m.id,
         handle: m.name,
         name: m.name,
@@ -183,6 +188,25 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         body: p.body,
         created_at: p.created_at,
       }));
+      let verifierStatus: "PASS" | "FAIL" | null = null;
+      if (hasFreshVerifierPass(db, colony.id, rawMembers)) {
+        verifierStatus = "PASS";
+      } else {
+        const memberByName = new Map(rawMembers.map((m) => [m.name, m]));
+        for (let i = board_posts.length - 1; i >= 0; i--) {
+          const post = board_posts[i];
+          if (isVerifierAuthor(post.author, memberByName.get(post.author))) {
+            const verdict = parseVerifierVerdict(post.body);
+            if (verdict === "FAIL") {
+              verifierStatus = "FAIL";
+              break;
+            }
+            if (verdict === "PASS") {
+              break;
+            }
+          }
+        }
+      }
       const latest = db.getLatestPost(colony.id);
       const head = latest?.colony_seq ?? 0;
       const stalled =
@@ -208,6 +232,7 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         boardUrl: withColonyId(deps.getBoardUrl(), colony.id),
         head,
         stalled,
+        verifierStatus,
         autoAllowShell: getAutoAllowShell(),
         autoSpawnMonitor: getAutoSpawnMonitor(),
         members,

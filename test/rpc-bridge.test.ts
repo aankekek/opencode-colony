@@ -2457,4 +2457,108 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  test("getColonySnapshot computes authoritative verifierStatus matching hasFreshVerifierPass", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-rpc-verifier-status-"));
+    try {
+      const { db, handlers } = await createDirectRoleConfigHandlers(tempDir, { catalog: [] });
+      const { colony } = db.createColonyWithCoordinator({
+        title: "Verifier Status",
+        objective: "Test verifierStatus",
+        coordinatorSessionId: "coord-s",
+        workspaceDir: tempDir,
+      });
+      db.insertMember({
+        colonyId: colony.id,
+        name: "worker-1",
+        role: "worker",
+        sessionId: "w1-s",
+        workspaceMode: "inherit",
+        workspaceDir: tempDir,
+        addedBy: "coordinator",
+        brief: "Work",
+        state: "waiting",
+      });
+      db.insertMember({
+        colonyId: colony.id,
+        name: "verifier",
+        role: "verifier",
+        sessionId: "ver-s",
+        workspaceMode: "inherit",
+        workspaceDir: tempDir,
+        addedBy: "coordinator",
+        brief: "Verify",
+        state: "waiting",
+      });
+
+      // No verdict yet -> null
+      let snap = (await handlers.getColonySnapshot({ colonyId: colony.id })) as { verifierStatus?: string | null };
+      expect(snap.verifierStatus).toBeNull();
+
+      // Fenced PASS/FAIL (~~~ and 4-backtick) are ignored -> null
+      db.addPost({
+        colonyId: colony.id,
+        authorName: "verifier",
+        channel: "main",
+        body: "Notes:\n~~~\nPASS\n~~~\n````\nVerdict: FAIL\n````",
+        mentions: [],
+        channelMentions: [],
+        isAll: false,
+      });
+      snap = (await handlers.getColonySnapshot({ colonyId: colony.id })) as { verifierStatus?: string | null };
+      expect(snap.verifierStatus).toBeNull();
+
+      // Explicit FAIL -> "FAIL"
+      db.addPost({
+        colonyId: colony.id,
+        authorName: "verifier",
+        channel: "main",
+        body: "Verdict: FAIL — missing test",
+        mentions: [],
+        channelMentions: [],
+        isAll: false,
+      });
+      snap = (await handlers.getColonySnapshot({ colonyId: colony.id })) as { verifierStatus?: string | null };
+      expect(snap.verifierStatus).toBe("FAIL");
+
+      // Explicit PASS followed by non-verdict verifier follow-up -> still "PASS"
+      db.addPost({
+        colonyId: colony.id,
+        authorName: "verifier",
+        channel: "main",
+        body: "PASS @coordinator — all checks green",
+        mentions: ["coordinator"],
+        channelMentions: [],
+        isAll: false,
+      });
+      db.addPost({
+        colonyId: colony.id,
+        authorName: "verifier",
+        channel: "main",
+        body: "FYI: attached timing notes above.",
+        mentions: [],
+        channelMentions: [],
+        isAll: false,
+      });
+      snap = (await handlers.getColonySnapshot({ colonyId: colony.id })) as { verifierStatus?: string | null };
+      expect(snap.verifierStatus).toBe("PASS");
+
+      // Substantive worker post after PASS invalidates it -> null
+      db.addPost({
+        colonyId: colony.id,
+        authorName: "worker-1",
+        channel: "main",
+        body: "[fixed] pushed follow-up tweak",
+        mentions: [],
+        channelMentions: [],
+        isAll: false,
+      });
+      snap = (await handlers.getColonySnapshot({ colonyId: colony.id })) as { verifierStatus?: string | null };
+      expect(snap.verifierStatus).toBeNull();
+
+      db.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

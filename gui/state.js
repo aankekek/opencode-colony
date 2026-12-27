@@ -369,6 +369,106 @@ function normalizeColonyList(raw) {
 }
 
 /**
+ * Parse a CommonMark opening or closing code fence line (0-3 leading spaces).
+ *
+ * @param {string} line
+ * @returns {{ char: "`" | "~", length: number, info: string } | null}
+ */
+function parseFenceLine(line) {
+  const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!m) return null;
+  const marker = m[1];
+  const char = /** @type {"`" | "~"} */ (marker[0]);
+  const info = m[2];
+  // Per CommonMark, backtick fence info strings cannot contain backticks.
+  if (char === "`" && info.includes("`")) return null;
+  return { char, length: marker.length, info };
+}
+
+/**
+ * Strip CommonMark fenced code blocks (backtick or tilde fences, 3+ chars,
+ * 0-3 leading spaces) while leaving inline code spans untouched.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function stripFencedCodeBlocks(text) {
+  const lines = text.split("\n");
+  const out = [];
+  /** @type {{ char: "`" | "~", length: number } | null} */
+  let open = null;
+  for (const line of lines) {
+    const cleanLine = line.endsWith("\r") ? line.slice(0, -1) : line;
+    const fence = parseFenceLine(cleanLine);
+    if (open) {
+      if (fence && fence.char === open.char && fence.length >= open.length && fence.info.trim() === "") {
+        open = null;
+      }
+      continue;
+    }
+    if (fence) {
+      open = { char: fence.char, length: fence.length };
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
+/**
+ * Return true when a post merely acknowledges a verifier PASS without
+ * reporting new edits or implementation work.
+ *
+ * @param {string} body
+ * @returns {boolean}
+ */
+function isPassAcknowledgementPost(body) {
+  return (
+    /\bPASS\b[\s\S]{0,40}acknowledg|acknowledg[\s\S]{0,40}\bPASS\b|no further action|no action open/i.test(body) &&
+    !/\[fixed\]|\bfixed\b|\bpatched\b|\bupdated\b|\bimplemented\b/i.test(body)
+  );
+}
+
+/**
+ * Compute verifier status from board posts and members, matching backend
+ * `hasFreshVerifierPass` semantics:
+ * - Non-verdict follow-up posts by a verifier do not erase an earlier verdict.
+ * - A substantive worker post after a `PASS` invalidates `PASS`.
+ *
+ * @param {ColonyMember[]} members
+ * @param {ColonyBoardPost[]} posts
+ * @returns {"PASS" | "FAIL" | undefined}
+ */
+function deriveVerifierStatus(members, posts) {
+  /** @type {Map<string, ColonyMember>} */
+  const byName = new Map();
+  for (const m of members) {
+    byName.set(m.handle.replace(/^@/, "").toLowerCase(), m);
+  }
+
+  let sawWorkerPost = false;
+  for (let i = posts.length - 1; i >= 0; i--) {
+    const p = posts[i];
+    const author = p.author.replace(/^@/, "").toLowerCase();
+    const member = byName.get(author);
+    const role = (member?.role || "").toLowerCase();
+    const isVerifier = member ? role === "verifier" : /^verifier(-\d+)?$/i.test(author);
+    if (isVerifier) {
+      const verdict = parseVerifierVerdict(p.body);
+      if (verdict === "FAIL") return "FAIL";
+      if (verdict === "PASS") return sawWorkerPost ? undefined : "PASS";
+      continue;
+    }
+    if (author === "system" || author === "monitor" || author === "narrator") continue;
+    if (role === "monitor" || role === "narrator") continue;
+    if (role === "coordinator" || author === "coordinator") continue;
+    if (isPassAcknowledgementPost(p.body)) continue;
+    sawWorkerPost = true;
+  }
+  return undefined;
+}
+
+/**
  * Parse an explicit verifier verdict (`"PASS"` or `"FAIL"`) from a board post body.
  * Strips fenced code blocks, skips markdown blockquotes and empty lines, rejects
  * withheld/pending/deferred/ambiguous phrasing, and uses last-explicit-verdict-wins.
@@ -378,7 +478,7 @@ function normalizeColonyList(raw) {
  */
 function parseVerifierVerdict(body) {
   if (typeof body !== "string" || !body) return undefined;
-  const withoutFences = body.replace(/```[\s\S]*?```/g, "");
+  const withoutFences = stripFencedCodeBlocks(body);
   const lines = withoutFences.split(/\r?\n/);
   const disqualifierRe =
     /^\s*(?:[-–—:,(\s]*)?(?:withheld|pending|deferred|not\s+yet|or\s+(?:fail|pass))\b/i;
@@ -502,16 +602,14 @@ function normalizeColonySnapshot(raw) {
   }));
 
   const pausedQuota = rawMembers.some((/** @type {any} */ m) => Boolean(m.paused_quota));
-  const verifierHandles = new Set(
-    members
-      .filter((m) => (m.role || "").toLowerCase() === "verifier")
-      .map((m) => m.handle.replace(/^@/, "").toLowerCase()),
-  );
-  const latestVerifier = [...posts].reverse().find((p) => {
-    const author = p.author.replace(/^@/, "").toLowerCase();
-    return verifierHandles.has(author) || /^verifier(-\d+)?$/i.test(author);
-  });
-  const verifierStatus = latestVerifier ? parseVerifierVerdict(latestVerifier.body) : undefined;
+  /** @type {string | undefined} */
+  let verifierStatus;
+  if (Object.prototype.hasOwnProperty.call(r, "verifierStatus") && r.verifierStatus !== undefined) {
+    verifierStatus =
+      r.verifierStatus === "PASS" || r.verifierStatus === "FAIL" ? r.verifierStatus : undefined;
+  } else {
+    verifierStatus = deriveVerifierStatus(members, posts);
+  }
 
   /** @type {ColonyHandoff[]} */
   const handoffs = [];
