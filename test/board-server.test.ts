@@ -1103,4 +1103,78 @@ describe("board-server", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("board md() renders GFM tables and preserves multi-token inline code spans", () => {
+    const src = readFileSync(new URL("../assets/colony_board/app.js", import.meta.url), "utf8");
+    const escMatch = src.match(/const esc = [^\n]+;/);
+    const mentionStart = src.indexOf("const MENTION_RE =");
+    const mdEnd = src.indexOf("const canOpenConversation =", mentionStart);
+    expect(escMatch).not.toBeNull();
+    expect(mentionStart).toBeGreaterThan(-1);
+    expect(mdEnd).toBeGreaterThan(mentionStart);
+
+    const escSrc = escMatch![0];
+    const mdSectionSrc = src.slice(mentionStart, mdEnd);
+    const buildMd = new Function(
+      "state",
+      `
+      const hasChannels = () => false;
+      const colonyChannels = () => [];
+      const members = () => state.snap?.members || [];
+      const memberByLower = (lower) => members().find((m) => m.name.toLowerCase() === lower);
+      const statusLabel = (s) => s || "waiting";
+      ${escSrc}
+      ${mdSectionSrc}
+      return md;
+      `,
+    );
+    const md = buildMd({
+      snap: {
+        members: [{ name: "verifier", status: "waiting" }, { name: "types", status: "working" }],
+        messages: [{ seq: 5, agent: "worker-1" }, { seq: 1, agent: "coordinator" }],
+      },
+    }) as (input: string) => string;
+
+    // 1. GFM verification table with alignment markers, escaped HTML, and inline formatting
+    const tableOut = md(
+      [
+        "| Check | Result | Notes |",
+        "| :--- | :---: | ---: |",
+        "| `bun test` | **PASS** | <script>alert(1)</script> \\| `#5` |",
+        "no-outer-pipes | ok | @verifier",
+      ].join("\n"),
+    );
+    expect(tableOut).toContain("<table><thead><tr>");
+    expect(tableOut).toContain('<th style="text-align:left">Check</th>');
+    expect(tableOut).toContain('<th style="text-align:center">Result</th>');
+    expect(tableOut).toContain('<th style="text-align:right">Notes</th>');
+    expect(tableOut).toContain("<tbody><tr>");
+    expect(tableOut).toContain("<code>bun test</code>");
+    expect(tableOut).toContain("<strong>PASS</strong>");
+    expect(tableOut).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(tableOut).not.toContain("<script>");
+    expect(tableOut).toContain('<code class="seq-ref-only"><button type="button" class="ref seq-ref" data-seq-ref="5"');
+    expect(tableOut).toContain('<span class="mention" title="verifier · waiting">@verifier</span>');
+    expect(tableOut).toContain('<td style="text-align:left">no-outer-pipes</td>');
+
+    // 2. Multi-token inline code stays intact without <em>, mention spans, or #seq buttons
+    const multiCode = md("Check `src/*.ts @types/node #1` and `a *b* c` with *real italic*.");
+    expect(multiCode).toContain("<code>src/*.ts @types/node #1</code>");
+    expect(multiCode).toContain("<code>a *b* c</code>");
+    expect(multiCode).not.toContain("<em>b</em>");
+    expect(multiCode).not.toContain("@types</span>");
+    expect(multiCode).not.toContain('data-seq-ref="1"');
+    expect(multiCode).toContain("<em>real italic</em>");
+
+    // 3. Standalone `#5` still renders the seq-ref-only citation pill
+    const standalone = md("See `#5` for details and #1 too.");
+    expect(standalone).toContain(
+      '<code class="seq-ref-only"><button type="button" class="ref seq-ref" data-seq-ref="5" data-ov-seq="5" data-testid="colony-seq-ref" title="Go to #5 (worker-1)">#5</button></code>',
+    );
+    expect(standalone).toContain('data-seq-ref="1"');
+
+    // 4. Pipe line without a separator row stays a paragraph
+    const plain = md("a | b\nnot a separator");
+    expect(plain).toBe("<p>a | b</p><p>not a separator</p>");
+  });
 });

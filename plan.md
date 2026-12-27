@@ -90,7 +90,7 @@
     - **Details:** If a child session dies silently in the same process without emitting `session.idle` / `session.deleted`, its row remains `state === "working"`. `tryReclaimOrphanedColony` bails whenever `anyWorking` is true even if `last_active_at` is far past `stallTimeoutMs`, and does not clear in-process `waiters` or `quotaResumeTimers` on reclaim.
     - **Fix:** Allow orphan reclaim when every `"working"` member has exceeded `Math.max(stallTimeoutMs * 2, 120_000)` with zero active tool calls, and clean up `waiters` / `quotaResumeTimers`.
 
-15. **Web Colony Board `md()` renders verification tables (`| Check | Result |`) as raw pipe text and corrupts multi-token inline `<code>` spans**
+15. [x] **Web Colony Board `md()` renders verification tables (`| Check | Result |`) as raw pipe text and corrupts multi-token inline `<code>` spans**
     - **Location:** [assets/colony_board/app.js](assets/colony_board/app.js#L260-L290), [src/core/prompts.ts](src/core/prompts.ts#L60), [src/runtime/wake.ts](src/runtime/wake.ts#L267).
     - **Details:** Prompts require `@verifier` to output `| Check | Result |` Markdown tables, which `md()` renders as unformatted `<p>` pipe strings. Additionally, `inline()` runs `*italic*`, `@mention`, and `#seq` substitutions across `<code>...</code>` spans, mangling code snippets like `` `src/*.ts @types/node #1` `` into HTML tags.
     - **Fix:** Add GFM table parsing to `md()` and placeholder-tokenize inline backtick spans before `*italic*` / `@mention` / `#seq` passes while preserving the intentional standalone `` `#5` `` `<code class="seq-ref-only">` citation pill.

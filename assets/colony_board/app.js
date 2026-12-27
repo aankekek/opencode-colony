@@ -247,28 +247,82 @@
   // pills that jump to and highlight message #<seq> in the Board tab. Runs on
   // already-escaped HTML; excludes "&#39;" entities and URL/word fragments.
   const CITATION_RE = /(^|[^\p{L}\p{N}_&#/-])#([1-9]\d{0,8})(?![\p{L}\p{N}_-])/gu;
+  function citationButtonHtml(seq) {
+    const target = state.snap?.messages?.find((m) => m.seq === seq);
+    const tip = target ? `Go to #${seq} (${target.agent})` : `Go to #${seq}`;
+    return `<button type="button" class="ref seq-ref" data-seq-ref="${seq}" data-ov-seq="${seq}" data-testid="colony-seq-ref" title="${esc(tip)}">#${seq}</button>`;
+  }
   function highlightCitations(html) {
-    return html
-      .replace(CITATION_RE, (all, pre, digits) => {
-        const seq = Number(digits);
-        if (!Number.isInteger(seq) || seq <= 0) return all;
-        const target = state.snap?.messages?.find((m) => m.seq === seq);
-        const tip = target ? `Go to #${seq} (${target.agent})` : `Go to #${seq}`;
-        return `${pre}<button type="button" class="ref seq-ref" data-seq-ref="${seq}" data-ov-seq="${seq}" data-testid="colony-seq-ref" title="${esc(tip)}">#${seq}</button>`;
-      })
-      .replace(/<code>(<button\b[^>]*\bseq-ref\b[^>]*>#[0-9]+<\/button>)<\/code>/g, '<code class="seq-ref-only">$1</code>');
+    return html.replace(CITATION_RE, (all, pre, digits) => {
+      const seq = Number(digits);
+      if (!Number.isInteger(seq) || seq <= 0) return all;
+      return `${pre}${citationButtonHtml(seq)}`;
+    });
   }
 
-  // Minimal, escape-first markdown renderer (headings, lists, code, bold, italics) + mentions + #seq citations.
+  function splitTableRow(line) {
+    let s = line.trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+    const cells = [];
+    let cur = '';
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '\\' && s[i + 1] === '|') {
+        cur += '|';
+        i++;
+      } else if (s[i] === '|') {
+        cells.push(cur.trim());
+        cur = '';
+      } else {
+        cur += s[i];
+      }
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
+
+  function parseTableAlignments(line) {
+    if (!line || !line.includes('|')) return null;
+    const cells = splitTableRow(line);
+    if (!cells.length) return null;
+    const aligns = [];
+    for (const c of cells) {
+      if (!/^:?-+:?$/.test(c)) return null;
+      const left = c.startsWith(':');
+      const right = c.endsWith(':');
+      aligns.push(left && right ? 'center' : right ? 'right' : left ? 'left' : '');
+    }
+    return aligns;
+  }
+
+  // Minimal, escape-first markdown renderer (headings, lists, tables, code, bold, italics) + mentions + #seq citations.
   function md(src) {
     const lines = String(src || '').split('\n');
     let out = '', inCode = false, code = [], inList = false;
-    const inline = (t) => highlightCitations(highlightMentions(esc(t)
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
-      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/(^|\W)\*([^*]+)\*(?=\W|$)/g, '$1<em>$2</em>')));
+    const inline = (t) => {
+      const codeTokens = [];
+      let html = esc(t).replace(/`([^`]+)`/g, (_, content) => {
+        const idx = codeTokens.length;
+        const seqMatch = content.match(/^#([1-9][0-9]*)$/);
+        if (seqMatch) {
+          const seq = Number(seqMatch[1]);
+          if (Number.isSafeInteger(seq) && seq > 0) {
+            codeTokens.push(`<code class="seq-ref-only">${citationButtonHtml(seq)}</code>`);
+            return `\u0000CODE_${idx}\u0000`;
+          }
+        }
+        codeTokens.push(`<code>${content}</code>`);
+        return `\u0000CODE_${idx}\u0000`;
+      });
+      html = html
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/(^|\W)\*([^*]+)\*(?=\W|$)/g, '$1<em>$2</em>');
+      html = highlightCitations(highlightMentions(html));
+      return html.replace(/\u0000CODE_(\d+)\u0000/g, (_, idx) => codeTokens[Number(idx)]);
+    };
     const closeList = () => { if (inList) { out += '</ul>'; inList = false; } };
-    for (const line of lines) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       if (line.trim().startsWith('```')) {
         if (inCode) {
           out += `<pre>${esc(code.join('\n'))}</pre>`;
@@ -283,6 +337,25 @@
       if (inCode) {
         code.push(line);
         continue;
+      }
+      if (line.includes('|') && i + 1 < lines.length) {
+        const aligns = parseTableAlignments(lines[i + 1]);
+        const headers = aligns ? splitTableRow(line) : null;
+        if (aligns && headers && headers.length === aligns.length) {
+          closeList();
+          const alignAttr = (idx) => (aligns[idx] ? ` style="text-align:${aligns[idx]}"` : '');
+          const thead = `<thead><tr>${headers.map((h, idx) => `<th${alignAttr(idx)}>${inline(h)}</th>`).join('')}</tr></thead>`;
+          const rows = [];
+          let j = i + 2;
+          while (j < lines.length && lines[j].trim() && lines[j].includes('|') && !lines[j].trim().startsWith('```')) {
+            const cells = splitTableRow(lines[j]);
+            rows.push(`<tr>${headers.map((_, idx) => `<td${alignAttr(idx)}>${inline(cells[idx] ?? '')}</td>`).join('')}</tr>`);
+            j++;
+          }
+          out += `<div class="md-table-wrap"><table>${thead}<tbody>${rows.join('')}</tbody></table></div>`;
+          i = j - 1;
+          continue;
+        }
       }
       const h = line.match(/^(#{1,4})\s+(.*)$/);
       if (h) {
