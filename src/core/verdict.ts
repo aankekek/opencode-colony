@@ -1,6 +1,6 @@
-export type VerifierVerdict = "PASS" | "FAIL";
+import { stripFencedCodeBlocks } from "./mentions.js";
 
-const FENCED_CODE_BLOCK_RE = /```[\s\S]*?```/g;
+export type VerifierVerdict = "PASS" | "FAIL";
 const BLOCKQUOTE_LINE_RE = /^\s*>/;
 const MARKDOWN_WRAPPERS_RE = /\*\*|__|\*|_|`/g;
 const LEADING_PREFIX_RE = /^(?:#+\s*|[-*]\s+|\d+\.\s+|@[a-zA-Z0-9._-]+\s+|\[(?:done|verify|verifier)\]\s*)*/i;
@@ -18,7 +18,7 @@ function isUnqualifiedVerdict(rest: string): boolean {
  * Scans top-to-bottom and returns the last explicit, unqualified verdict found.
  */
 export function parseVerifierVerdict(body: string): VerifierVerdict | undefined {
-  const withoutFences = body.replace(FENCED_CODE_BLOCK_RE, "\n");
+  const withoutFences = stripFencedCodeBlocks(body);
   const lines = withoutFences.split(/\r?\n/);
   let verdict: VerifierVerdict | undefined;
 

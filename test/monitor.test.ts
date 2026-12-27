@@ -513,6 +513,34 @@ describe("parseVerifierVerdict", () => {
     expect(parseVerifierVerdict("Verdict: FAIL\nAfter rerun:\nVerdict: PASS")).toBe("PASS");
     expect(parseVerifierVerdict("PASS initially\nVerdict: FAIL")).toBe("FAIL");
   });
+
+  test("does not let tilde, 4-backtick, unclosed, or CRLF fenced blocks override FAIL (Bug #22)", () => {
+    // Tilde fence containing PASS / Verdict: PASS after FAIL
+    expect(
+      parseVerifierVerdict(["FAIL: broken", "~~~", "PASS", "Verdict: PASS", "~~~"].join("\n")),
+    ).toBe("FAIL");
+    // 4-backtick fence containing inner 3-backtick fences and PASS after FAIL
+    expect(
+      parseVerifierVerdict(
+        ["FAIL: broken", "````", "```", "PASS", "Verdict: PASS", "```", "````"].join("\n"),
+      ),
+    ).toBe("FAIL");
+    // Unclosed fenced block containing PASS after FAIL swallows the rest of the body
+    expect(
+      parseVerifierVerdict(["FAIL: broken", "```", "PASS", "Verdict: PASS"].join("\n")),
+    ).toBe("FAIL");
+    // CRLF line endings (Windows CI safety): explicit \r\n joins, not file line endings
+    expect(
+      parseVerifierVerdict(
+        ["FAIL: broken", "```text", "PASS", "Verdict: PASS", "```"].join("\r\n"),
+      ),
+    ).toBe("FAIL");
+    expect(
+      parseVerifierVerdict(
+        ["FAIL: broken", "~~~text", "PASS", "Verdict: PASS", "~~~"].join("\r\n"),
+      ),
+    ).toBe("FAIL");
+  });
 });
 
 describe("monitor stall targeting regressions", () => {
