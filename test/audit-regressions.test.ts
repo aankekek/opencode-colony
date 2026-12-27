@@ -386,7 +386,8 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       // While @coordinator is still working, coordinator gets 0 handoff prompts
       expect(prompts.filter((p) => p.sessionID === "sess_coord").length).toBe(0);
 
-      // Verifier finishes with PASS -> verifier transitions to waiting immediately
+      // Verifier reads worker's [done] handoff and finishes with PASS -> verifier transitions to waiting immediately
+      await tools.get("read_board").execute({}, { sessionID: verSess });
       await postTool.execute({ text: "@coordinator PASS all checks green" }, { sessionID: verSess });
       snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
       const verSnap = snap.members.find((m: any) => m.name === "verifier");
@@ -1668,6 +1669,56 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       expect(listAfterCmd.colonies.length).toBe(2);
       expect(listAfterCmd.colonies.every((s: any) => s.status === "completed")).toBe(true);
       expect((await handlers.getColonySnapshot({ sessionId: "sess_cmd" })).colony).toBeNull();
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("post_message preserves unread mentions for colony_wait and idle wake", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-post-wake-cursor-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, prompts, pushEvent } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const waitTool = tools.get("colony_wait");
+
+      const workerSessions: string[] = [];
+      for (const name of ["w1", "w2", "w3"]) {
+        const addRes = JSON.parse(
+          (await colonyTool.execute({ action: "add", name, brief: `Work ${name}` }, { sessionID: "sess_coord" })).content,
+        );
+        workerSessions.push(addRes.spawned[0].session_id as string);
+      }
+
+      const w1Mention = JSON.parse((await postTool.execute({ text: "@w1 unread mention" }, { sessionID: "sess_coord" })).content);
+      const w1Post = JSON.parse((await postTool.execute({ text: "w1 status" }, { sessionID: workerSessions[0] })).content);
+      const guarded = JSON.parse((await waitTool.execute({ since: w1Post.seq }, { sessionID: workerSessions[0] })).content);
+      expect(guarded.woken).toBe(true);
+      expect(String(guarded.guard)).toContain("read_board before waiting again");
+      expect(guarded.posts.some((p: any) => p.seq === w1Mention.seq && p.text.includes("@w1 unread mention"))).toBe(true);
+
+      const w2Mention = JSON.parse((await postTool.execute({ text: "@w2 unread mention" }, { sessionID: "sess_coord" })).content);
+      const w2Post = JSON.parse((await postTool.execute({ text: "w2 status" }, { sessionID: workerSessions[1] })).content);
+      const immediate = JSON.parse((await waitTool.execute({}, { sessionID: workerSessions[1] })).content);
+      expect(immediate.woken).toBe(true);
+      expect(immediate.posts.some((p: any) => p.seq === w2Mention.seq && p.text.includes("@w2 unread mention"))).toBe(true);
+
+      const w3Mention = JSON.parse((await postTool.execute({ text: "@w3 unread mention" }, { sessionID: "sess_coord" })).content);
+      const w3Post = JSON.parse((await postTool.execute({ text: "w3 status" }, { sessionID: workerSessions[2] })).content);
+      expect(w3Post.seq).toBeGreaterThan(w3Mention.seq);
+      const promptsBeforeIdle = prompts.filter((p) => p.sessionID === workerSessions[2]).length;
+      pushEvent({ type: "session.idle", data: { sessionID: workerSessions[2] } });
+      await new Promise((r) => setTimeout(r, 30));
+      const idleWakePrompts = prompts.filter((p) => p.sessionID === workerSessions[2]).slice(promptsBeforeIdle);
+      expect(idleWakePrompts.some((p) => p.text.includes("@w3 unread mention"))).toBe(true);
     } finally {
       await cleanup();
       try {

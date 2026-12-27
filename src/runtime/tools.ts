@@ -1032,7 +1032,6 @@ export async function registerColonyTools(
           emitColonyChanged({ colonyId: caller.colony_id, reason: "member_state", handle: caller.name });
         }
 
-        deps.recordWakeSeq(caller.id, post.colony_seq);
         try {
           await deps.maybeWakeIdleCoordinator(caller.colony_id, post);
         } catch (err) {
