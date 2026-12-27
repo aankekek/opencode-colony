@@ -109,6 +109,230 @@ describe("board snapshot contract", () => {
     expect(helpers.isRoleWorker("narrator-1")).toBe(true);
   });
 
+  test("messages expose channel_mentions + resolved via_channel in both endpoints; members expose snake_case aliases", async () => {
+    const board = await makeBoard();
+    try {
+      board.db.createChannel(board.colony.id, "ops", "Ops topic", "coordinator");
+      board.db.createChannel(board.colony.id, "dev", "Dev topic", "coordinator");
+      board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "w2",
+        sessionId: "sess-contract-w2",
+        role: "worker",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "ops and dev",
+        channels: ["main", "ops", "dev"],
+      });
+      board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "w3",
+        sessionId: "sess-contract-w3",
+        role: "worker",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "ops only",
+        channels: ["main", "ops"],
+      });
+      const coordinator = board.db.getMemberByName(board.colony.id, "coordinator")!;
+      board.db.subscribeMemberToChannel(board.colony.id, "ops", coordinator.id);
+      board.db.subscribeMemberToChannel(board.colony.id, "dev", coordinator.id);
+
+      const post = board.db.addPost({
+        colonyId: board.colony.id,
+        channel: "main",
+        authorName: "coordinator",
+        mentions: [],
+        channelMentions: ["ops", "dev"],
+        isAll: false,
+        body: "@#ops @#dev heads up",
+      });
+
+      const assertMessageShape = (m: any) => {
+        expect(m).toBeDefined();
+        expect(m.channelMentions).toEqual(["ops", "dev"]);
+        expect(m.channel_mentions).toEqual(["ops", "dev"]);
+        // via_channel: subscribed member names (deduped across channels,
+        // author excluded), never channel names.
+        expect([...m.via_channel].sort()).toEqual(["w2", "w3"]);
+        expect(m.via_channel).not.toContain("coordinator");
+        expect(m.via_channel).not.toContain("ops");
+        expect(m.via_channel).not.toContain("dev");
+        expect(m.via_channel).not.toContain("w1");
+      };
+
+      const snap = await board.get();
+      assertMessageShape(snap.messages.find((m: any) => m.seq === post.colony_seq));
+
+      // Plain messages keep empty (not missing) channel fields.
+      const plain = snap.messages.find((m: any) => m.seq === 1);
+      expect(plain.channelMentions).toEqual([]);
+      expect(plain.channel_mentions).toEqual([]);
+      expect(plain.via_channel).toEqual([]);
+
+      // Member snake_case aliases alongside camelCase (app.js: last_read_seq,
+      // hive.js: workspace / workspace_mode).
+      const w1 = snap.members.find((m: any) => m.name === "w1");
+      expect(w1).toBeDefined();
+      expect(w1.last_read_seq).toBe(w1.lastReadSeq);
+      expect(w1.workspace).toBe(w1.workspaceDir);
+      expect(w1.workspace).toBe(board.dir);
+      expect(w1.workspace_mode).toBe(w1.workspaceMode);
+      expect(w1.workspace_mode).toBe("inherit");
+
+      const res = await fetch(
+        `http://127.0.0.1:${board.handle.port}/api/colony/messages?beforeSeq=${snap.head + 1}&limit=100`,
+        { headers: { Authorization: `Bearer ${board.handle.token}` } },
+      );
+      expect(res.status).toBe(200);
+      const page = (await res.json()) as any;
+      assertMessageShape(page.messages.find((m: any) => m.seq === post.colony_seq));
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("hive.js classifies custom-named monitor/narrator as observers and verifier as team member", async () => {
+    const board = await makeBoard();
+    try {
+      // Custom names deliberately do NOT match /^(narrator|monitor)(-\d+)?$/,
+      // so only the `role` check can classify them as observers (Bug #32).
+      board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "watcher",
+        sessionId: "sess-contract-watcher",
+        role: "monitor",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "observe colony",
+        channels: ["main"],
+      });
+      board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "scribe",
+        sessionId: "sess-contract-scribe",
+        role: "narrator",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "draw overview",
+        channels: ["main"],
+      });
+      board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "checker",
+        sessionId: "sess-contract-checker",
+        role: "verifier",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "independent verification",
+        channels: ["main"],
+      });
+
+      const snap = await board.get();
+
+      const testDir = dirname(fileURLToPath(import.meta.url));
+      const hiveSource = readFileSync(join(testDir, "..", "assets", "colony_board", "hive.js"), "utf8");
+      // isRole and both sibling filters must classify by `role`.
+      expect(hiveSource).toContain("m.role==='monitor'");
+      expect(hiveSource).toContain("m.role==='narrator'");
+      expect(hiveSource).toContain("snap.members.filter(m=>!isRole(m.name))");
+      expect(hiveSource).toContain("snap.members.filter(m=>isRole(m.name))");
+
+      const makeEl = () => {
+        const el: any = {
+          innerHTML: "",
+          className: "",
+          isConnected: true,
+          parentNode: null,
+          dataset: {},
+          style: {},
+          appendChild(child: any) {
+            child.parentNode = el;
+            return child;
+          },
+          closest() {
+            return null;
+          },
+          querySelector() {
+            return null;
+          },
+          querySelectorAll() {
+            return [];
+          },
+          addEventListener() {},
+          setAttribute() {},
+          getAttribute() {
+            return null;
+          },
+          classList: {
+            add() {},
+            remove() {},
+            toggle() {},
+            contains() {
+              return false;
+            },
+          },
+        };
+        return el;
+      };
+      const windowMock: any = {
+        addEventListener() {},
+        removeEventListener() {},
+        devicePixelRatio: 1,
+        matchMedia: () => ({ matches: false, addEventListener() {} }),
+      };
+      const documentMock: any = {
+        createElement: () => makeEl(),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        documentElement: makeEl(),
+        body: makeEl(),
+      };
+      const ctx = vm.createContext({
+        window: windowMock,
+        document: documentMock,
+        location: { search: "", href: "http://127.0.0.1/" },
+        ResizeObserver: class {
+          observe() {}
+          disconnect() {}
+        },
+        navigator: { userAgent: "bun" },
+        requestAnimationFrame: () => 0,
+        cancelAnimationFrame: () => {},
+        setTimeout: () => 0,
+        clearTimeout: () => {},
+        URL,
+        URLSearchParams,
+        console,
+      });
+      vm.runInContext(hiveSource, ctx, { filename: "hive.js" });
+
+      const container = makeEl();
+      let capturedRoot: any = null;
+      container.appendChild = (child: any) => {
+        child.parentNode = container;
+        capturedRoot = child;
+        return child;
+      };
+      windowMock.ColonyHive.update(snap, container, { view: "cards" });
+
+      const html = String(capturedRoot?.innerHTML ?? "");
+      // Verifier (even custom-named) is a team member; observers are not.
+      expect(html).toContain("@checker");
+      expect(html).not.toContain("watcher");
+      expect(html).not.toContain("scribe");
+    } finally {
+      await board.close();
+    }
+  });
+
   test("progress reel frames use authenticated fetch blobs and keep tokens out of frame URLs", async () => {
     const hive = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "assets", "colony_board", "hive.js"), "utf8");
     expect(hive).toContain("window.fetch(url)");

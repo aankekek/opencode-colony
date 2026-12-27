@@ -89,23 +89,66 @@ const BASE_RESPONSE_HEADERS: Record<string, string> = {
   "Referrer-Policy": "no-referrer",
 };
 
-function formatBoardMessage(p: BoardPostRow) {
+function formatBoardMessage(
+  p: BoardPostRow,
+  channelSubscribers?: ReadonlyMap<string, readonly string[]>,
+) {
   const mentions = safeParseStringArray(p.mentions_json);
   const channelMentions = safeParseStringArray(p.channel_mentions_json);
+  // app.js reads `via_channel` as resolved member names reached via
+  // `@#channel` (targetsOf / visibleMessages), not channel names.
+  const viaSeen = new Set<string>();
+  const via_channel: string[] = [];
+  if (channelSubscribers) {
+    for (const ch of channelMentions) {
+      for (const name of channelSubscribers.get(ch) ?? []) {
+        if (name === p.author_name || viaSeen.has(name)) continue;
+        viaSeen.add(name);
+        via_channel.push(name);
+      }
+    }
+  }
   return {
     seq: p.colony_seq,
     channel: p.channel,
     agent: p.author_name,
     author: p.author_name,
     mentions,
-    via_channel: channelMentions,
+    via_channel,
     channelMentions,
+    channel_mentions: channelMentions,
     all: p.is_all === 1,
     isAll: p.is_all === 1,
     text: p.body,
     ts: p.created_at,
     time: new Date(p.created_at).toISOString(),
   };
+}
+
+function buildChannelSubscribers(
+  db: ColonyBoardDB,
+  colonyId: string,
+  members: MemberRow[],
+  posts: BoardPostRow[],
+): Map<string, string[]> {
+  const idToName = new Map(members.map((m) => [m.id, m.name]));
+  const needed = new Set<string>();
+  for (const p of posts) {
+    for (const ch of safeParseStringArray(p.channel_mentions_json)) needed.add(ch);
+  }
+  const map = new Map<string, string[]>();
+  for (const ch of needed) {
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const id of db.getChannelSubscriberIds(colonyId, ch)) {
+      const name = idToName.get(id);
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      names.push(name);
+    }
+    map.set(ch, names);
+  }
+  return map;
 }
 
 function isGlobalReaderRole(role: MemberRole): boolean {
@@ -507,16 +550,26 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
         const stallTimeoutMs = deps.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
         const stallMinutes = Math.max(1, Math.round(stallTimeoutMs / 60_000));
         const now = Date.now();
-        const systemAttention: Array<{ id: string; member: string; kind: "quota" | "error" | "stuck"; detail: string }> = [];
+        const systemAttention: Array<{
+          id: string;
+          member: string;
+          kind: "quota" | "error" | "stuck";
+          detail: string;
+          text: string;
+          conversation_id: string;
+        }> = [];
         if (colony.status === "running") {
           for (const m of members) {
             if (m.state === "killed" || isGlobalReaderRole(m.role)) continue;
             if (m.paused_quota === 1) {
+              const detail = m.last_error || "Paused on provider quota/rate limit";
               systemAttention.push({
                 id: `sys-${m.name}-quota`,
                 member: m.name,
                 kind: "quota",
-                detail: m.last_error || "Paused on provider quota/rate limit",
+                detail,
+                text: detail,
+                conversation_id: m.session_id,
               });
             } else if (m.last_error) {
               systemAttention.push({
@@ -524,14 +577,19 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
                 member: m.name,
                 kind: "error",
                 detail: m.last_error,
+                text: m.last_error,
+                conversation_id: m.session_id,
               });
             }
             if (m.state === "working" && now - m.last_active_at >= stallTimeoutMs) {
+              const detail = `Working without activity for over ${stallMinutes}m`;
               systemAttention.push({
                 id: `sys-${m.name}-stuck`,
                 member: m.name,
                 kind: "stuck",
-                detail: `Working without activity for over ${stallMinutes}m`,
+                detail,
+                text: detail,
+                conversation_id: m.session_id,
               });
             }
           }
@@ -576,6 +634,8 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
         const verifierHasFreshPass = unassignedVerifier
           ? hasFreshVerifierPass(deps.db, colony.id, members)
           : false;
+
+        const channelSubscribers = buildChannelSubscribers(deps.db, colony.id, members, posts);
 
         const payload = {
           conversationId: conversationIdParam ?? "",
@@ -632,7 +692,9 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
             model: m.model_provider && m.model_id ? `${m.model_provider}/${m.model_id}` : null,
             variant: m.model_variant,
             workspaceMode: m.workspace_mode,
+            workspace_mode: m.workspace_mode,
             workspaceDir: m.workspace_dir,
+            workspace: m.workspace_dir,
             channels: deps.db.getMemberChannels(colony.id, m.id),
             wakeMode: m.wake_mode,
             steps: m.steps,
@@ -642,9 +704,10 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
             assignedTasks: dbTasks.filter((t) => t.assignee_member_id === m.id).map((t) => t.label),
             unread: Math.max(0, head - m.last_read_seq),
             lastReadSeq: m.last_read_seq,
+            last_read_seq: m.last_read_seq,
             lastPostSeq: m.last_post_seq,
           })),
-          messages: posts.map(formatBoardMessage),
+          messages: posts.map((p) => formatBoardMessage(p, channelSubscribers)),
           edges: Array.from(edgeMap.values()),
           view: files.view,
           plan: effectivePlan,
@@ -731,9 +794,16 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
           posts = (hasMore ? matched.slice(0, limit) : matched).reverse();
         }
 
+        const channelSubscribers = buildChannelSubscribers(
+          deps.db,
+          colony.id,
+          deps.db.listMembers(colony.id, true),
+          posts,
+        );
+
         return sendJson(res, 200, {
           colony: colony.id,
-          messages: posts.map(formatBoardMessage),
+          messages: posts.map((p) => formatBoardMessage(p, channelSubscribers)),
           hasMore,
         });
       }

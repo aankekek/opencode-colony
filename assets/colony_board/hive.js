@@ -903,7 +903,7 @@
   /* ================= adapter: plugin snapshot -> view model ================= */
   function toModel(snap){
     const byName = new Map(snap.members.map(m=>[m.name,m]));
-    const isRole = n => { const m=byName.get(n); return !!(m && (m.roleWorker || m.narrator)) || /^(?:narrator|monitor)(?:-\d+)?$/.test(n); };
+    const isRole = n => { const m=byName.get(n); return !!(m && (m.roleWorker || m.narrator || m.role==='monitor' || m.role==='narrator')) || /^(?:narrator|monitor)(?:-\d+)?$/.test(n); };
     const leadM = snap.members.find(m=>m.role==='coordinator');
     const L = leadM ? leadM.name : 'coordinator';
     const key = n => n===L ? 'coordinator' : n;
@@ -925,7 +925,7 @@
       threads: (Array.isArray(plan.threads)?plan.threads:[]).filter(t=>t && t.title && Array.isArray(t.tasks))
           .map((t,i)=>({id: t.id || ('t'+i), title: t.title, goal: t.goal || '', outcome: String(t.outcome || '').slice(0, 120), workstreams: t.tasks.filter(n=>typeof n==='string').map(n=>n===L?'coordinator':n)})),
     } : {});
-    const team = snap.members.filter(m=>!m.roleWorker && !m.narrator);
+    const team = snap.members.filter(m=>!isRole(m.name));
     const cleanPath = str => String(str||'').replace(/(?:~\/\.gemini\/[\w.-]+\/brain|\/(?:usr\/local\/google\/home|google\/src\/cloud))\/[^\s`'")]+/g, m=>{
       const parts=m.split('/').filter(Boolean); return parts.length>=2 ? '…/'+parts.slice(-2).join('/') : m;
     });
@@ -1044,7 +1044,7 @@
         workspace: typeof m.workspace==='string' ? m.workspace.trim() : '', workspace_mode: typeof m.workspace_mode==='string' ? m.workspace_mode.trim() : '',
         last_seen: Number.isFinite(m.last_seen) ? m.last_seen : null, channels: Array.isArray(m.channels) ? m.channels.map(String) : [] }; });
     if(!members.coordinator) members.coordinator = { rawName:L, role:'coordinator', title:'Coordinator', model:'', status:'parked', now:'', ask:null, steps:0, posts:0, last:null };
-    snap.members.filter(m=>m.roleWorker||m.narrator).forEach(m=>{ members['~'+m.name]={system:true, status:'parked', model:m.model||'', title:m.role||'role'}; });
+    snap.members.filter(m=>isRole(m.name)).forEach(m=>{ members['~'+m.name]={system:true, status:'parked', model:m.model||'', title:m.role||'role'}; });
     // Without a narrator view: killed, or parked after posting [done] (or after any post
     // once the coordinator closes the colony with [done]), is done;
     // parked after an interim post is in review; waiting on a peer is blocked;

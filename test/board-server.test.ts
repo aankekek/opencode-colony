@@ -584,12 +584,41 @@ describe("board-server", () => {
       expect(r1.status).toBe(200);
       const d1 = (await r1.json()) as {
         etag: string;
-        systemAttention: Array<{ id: string; member: string; kind: string; detail: string }>;
+        systemAttention: Array<{
+          id: string;
+          member: string;
+          kind: string;
+          detail: string;
+          text: string;
+          conversation_id: string;
+        }>;
       };
+      // app.js reads `text` + `conversation_id`; hive.js reads `text || detail`.
       expect(d1.systemAttention).toEqual([
-        { id: "sys-w-quota-quota", member: "w-quota", kind: "quota", detail: "Rate limited 429" },
-        { id: "sys-w-err-error", member: "w-err", kind: "error", detail: "Tool crash" },
-        { id: "sys-w-stuck-stuck", member: "w-stuck", kind: "stuck", detail: "Working without activity for over 2m" },
+        {
+          id: "sys-w-quota-quota",
+          member: "w-quota",
+          kind: "quota",
+          detail: "Rate limited 429",
+          text: "Rate limited 429",
+          conversation_id: "sess-q",
+        },
+        {
+          id: "sys-w-err-error",
+          member: "w-err",
+          kind: "error",
+          detail: "Tool crash",
+          text: "Tool crash",
+          conversation_id: "sess-e",
+        },
+        {
+          id: "sys-w-stuck-stuck",
+          member: "w-stuck",
+          kind: "stuck",
+          detail: "Working without activity for over 2m",
+          text: "Working without activity for over 2m",
+          conversation_id: "sess-s",
+        },
       ]);
 
       const r2 = await fetch(`http://127.0.0.1:${handle.port}/api/colony?etag=${d1.etag}`, { headers });
