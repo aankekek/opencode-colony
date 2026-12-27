@@ -205,6 +205,7 @@ function createMockWindowContext(options: {
   const resizedSideWidths: number[] = [];
   const toasts: Array<unknown> = [];
   const embedCreateCalls: Array<unknown> = [];
+  const embedCloseCalls: unknown[] = [];
   const embedNavigateCalls: Array<unknown[]> = [];
   const embedReloadCalls: Array<unknown[]> = [];
   const browserPrepareCalls: number[] = [];
@@ -333,7 +334,9 @@ function createMockWindowContext(options: {
       Reload: (...args: unknown[]) => {
         embedReloadCalls.push(args);
       },
-      Close: () => {},
+      Close: (id: unknown) => {
+        embedCloseCalls.push(id);
+      },
       State: () => ({
         status: "ready",
         url: "http://127.0.0.1:43123/",
@@ -458,6 +461,7 @@ function createMockWindowContext(options: {
     resizedSideWidths,
     toasts,
     embedCreateCalls,
+    embedCloseCalls,
     embedNavigateCalls,
     embedReloadCalls,
     browserPrepareCalls,
@@ -508,6 +512,85 @@ function flushMicrotasks(ticks = 20) {
 }
 
 describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
+  test("panel ignores stale embed creation success and rejection after reset", async () => {
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const pending: Array<{ resolve: (id: string) => void; reject: (err: Error) => void }> = [];
+    const harness = createMockWindowContext({
+      session: { id: "ses_embed_gen", directory: "/tmp/test-repo" },
+      rpcHandler: async (_pluginId, method) => {
+        if (method === "getColonySnapshot") return { ok: true, json: { output: {
+          colony: { id: "sw_gen", title: "Generation", status: "running" }, members: [], board_posts: [], file_locks: [],
+        } } };
+        if (method === "getRoleConfig") return { ok: true, json: { output: { roleModels: {}, models: [] } } };
+        return { ok: true, json: { output: {} } };
+      },
+      embedCreateAsync: () => new Promise<string>((resolve, reject) => pending.push({ resolve, reject })),
+    });
+    const state = {
+      activeForThisSession: true, sidebarShow: true,
+      snapshot: { colonyId: "sw_gen", title: "Generation", status: "running", boardUrl: "http://127.0.0.1:43123/a", members: [], posts: [], locks: [] },
+      colonies: [{ id: "sw_gen", title: "Generation", status: "running" }], selectedColonyId: "sw_gen",
+      boardUrl: "http://127.0.0.1:43123/a", sessionId: "ses_embed_gen", serverId: "local",
+    };
+    const { panelContrib, resetEmbed } = registerColonyPanel({
+      ctx: harness.ctx, Embeds: harness.ctx.GetService("Embeds"), Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"), Tabs: harness.ctx.GetService("Tabs"), Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"), Dialog: harness.ctx.GetService("Dialog"), Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(), getState: () => state, onSelectColony: () => {}, onRefresh: () => {},
+      onCompleteColony: async () => {}, onExitColonyMode: async () => {}, onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      panelContrib;
+      harness.panels[0]!.render(view);
+      expect(pending).toHaveLength(1);
+      // Session B starts after reset while A is still pending.
+      resetEmbed();
+      state.sessionId = "ses_embed_b";
+      state.boardUrl = "http://127.0.0.1:43123/b";
+      state.snapshot.boardUrl = state.boardUrl;
+      harness.panels[0]!.render(view);
+      expect(pending).toHaveLength(2);
+      pending[1]!.resolve("embed_b");
+      await flushMicrotasks();
+      pending[0]!.resolve("embed_a");
+      await flushMicrotasks();
+      expect(harness.embedCloseCalls).toContain("embed_a");
+      state.boardUrl = "http://127.0.0.1:43123/c";
+      state.snapshot.boardUrl = state.boardUrl;
+      harness.panels[0]!.render(view);
+      expect(harness.embedNavigateCalls.at(-1)?.[0]).toBe("embed_b");
+
+      // A stale rejection must not clear B's creating flag or launch a duplicate.
+      resetEmbed();
+      state.sessionId = "ses_embed_c";
+      state.boardUrl = "http://127.0.0.1:43123/d";
+      state.snapshot.boardUrl = state.boardUrl;
+      harness.panels[0]!.render(view);
+      expect(pending).toHaveLength(3);
+      resetEmbed();
+      state.sessionId = "ses_embed_d";
+      state.boardUrl = "http://127.0.0.1:43123/e";
+      state.snapshot.boardUrl = state.boardUrl;
+      harness.panels[0]!.render(view);
+      expect(pending).toHaveLength(4);
+      pending[2]!.reject(new Error("stale failure"));
+      await flushMicrotasks();
+      harness.panels[0]!.render(view);
+      expect(pending).toHaveLength(4);
+      pending[3]!.resolve("embed_d");
+      await flushMicrotasks();
+      expect(harness.embedCloseCalls).not.toContain("embed_d");
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
   test("COLONY_RPC_DEF exposes Standard Schema v1 validators for all methods and events", () => {
     expect(COLONY_RPC_DEF.id).toBe("local.opencode-colony");
 

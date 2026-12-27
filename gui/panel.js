@@ -175,6 +175,7 @@ function registerColonyPanel(deps) {
   /** @type {string | null} */
   let embedId = null;
   let creating = false;
+  let createGen = 0;
   let lastNavUrl = "";
   let reloadNonce = 0;
   let preferNative = false;
@@ -291,6 +292,7 @@ function registerColonyPanel(deps) {
    * Close and reset the active embed, incrementing the reload nonce.
    */
   function resetEmbed() {
+    createGen += 1;
     clearColdStartTimer();
     coldStartRetried = false;
     if (embedId && Embeds) {
@@ -343,6 +345,7 @@ function registerColonyPanel(deps) {
       creating = true;
       embedError = null;
       lastNavUrl = targetUrl;
+      const gen = ++createGen;
       Embeds.CreateAsync({
         url: targetUrl,
         title: "Colony Board",
@@ -351,14 +354,13 @@ function registerColonyPanel(deps) {
         backgroundColor: "bg-base",
       }).then(
         (id) => {
-          creating = false;
           const resolvedId =
             typeof id === "string"
               ? id
               : id && typeof id === "object" && typeof /** @type {{ id?: unknown }} */ (id).id === "string"
                 ? /** @type {{ id: string }} */ (id).id
                 : "";
-          if (disposed || !resolvedId) {
+          if (disposed || gen !== createGen) {
             if (resolvedId && Embeds) {
               try {
                 Embeds.Close(resolvedId);
@@ -366,6 +368,11 @@ function registerColonyPanel(deps) {
                 // Ignore
               }
             }
+            return;
+          }
+          creating = false;
+          if (!resolvedId) {
+            notifyPanelChanged();
             return;
           }
           embedId = resolvedId;
@@ -387,6 +394,7 @@ function registerColonyPanel(deps) {
           notifyPanelChanged();
         },
         (err) => {
+          if (disposed || gen !== createGen) return;
           creating = false;
           embedError = err instanceof Error ? err.message : String(err || "Failed to create embed");
           notifyPanelChanged();
@@ -450,6 +458,7 @@ function registerColonyPanel(deps) {
 
   ctx.Disposing.Connect(() => {
     disposed = true;
+    createGen += 1;
     clearColdStartTimer();
     coldStartRetried = false;
     if (embedId && Embeds) {
