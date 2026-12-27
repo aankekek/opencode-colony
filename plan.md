@@ -120,7 +120,7 @@
     - **Details:** Unlike `autoAllowShell` and `autoSpawnMonitor` (persisted in `workspace-policy.json`), `setAutoSpawnVerifier` mutates only an in-memory boolean that resets on reload/restart.
     - **Fix:** Persist `autoSpawnVerifier` in `WorkspaceRuntimePolicy` (`workspace-policy.json`).
 
-21. **`POST /api/role-models` skips catalog validation and `emitColonyChanged`, while `/api/colony` calls `ctx.model.list()` on every 1.5s poll**
+21. [x] **`POST /api/role-models` skips catalog validation and `emitColonyChanged`, while `/api/colony` calls `ctx.model.list()` on every 1.5s poll**
     - **Location:** [src/board/server.ts](src/board/server.ts#L635), [src/board/server.ts](src/board/server.ts#L878-L902), [src/runtime/plugin.ts](src/runtime/plugin.ts#L1367-L1373).
     - **Details:** `POST /api/role-models` accepts any syntactically valid `provider/model` without checking catalog availability or notifying the Desktop GUI via `emitColonyChanged`. Meanwhile, `GET /api/colony` invokes `getAvailableModels()` (`ctx.model.list()`) and SHA-1 hashes the entire model catalog every 1.5s.
     - **Fix:** Validate against the live catalog and emit `emitColonyChanged` in `setRoleModelDefault`, and cache `getAvailableModels()` with a short TTL (or serve it from a separate `/api/models` endpoint).

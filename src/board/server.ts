@@ -36,6 +36,7 @@ export interface BoardServerDeps {
   setRoleModelDefault: (role: MemberRole, spec: string) => void;
   getRoleModelDefaults: () => Partial<Record<MemberRole, string>>;
   stallTimeoutMs?: number;
+  modelCacheTtlMs?: number;
   workspaceRoot?: string;
 }
 
@@ -52,6 +53,7 @@ const MAX_NARRATOR_FRAMES = 16;
 const NARRATOR_FRAME_TTL_MS = 30_000;
 const MAX_NARRATOR_FRAME_BYTES = 256 * 1024;
 const DEFAULT_STALL_TIMEOUT_MS = 180_000;
+const DEFAULT_MODEL_CACHE_TTL_MS = 15_000;
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ASSETS_DIR = join(__dirname, "..", "..", "assets", "colony_board");
 
@@ -413,6 +415,33 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
   let dead = false;
   const openSockets = new Set<Socket>();
   const narratorFrames = new Map<string, { html: string; expiresAt: number }>();
+  const modelCacheTtlMs = Math.max(0, deps.modelCacheTtlMs ?? DEFAULT_MODEL_CACHE_TTL_MS);
+  let cachedCatalog:
+    | { expiresAt: number; value: Awaited<ReturnType<BoardServerDeps["getAvailableModels"]>> }
+    | undefined;
+  let inflightCatalog: Promise<Awaited<ReturnType<BoardServerDeps["getAvailableModels"]>>> | undefined;
+
+  const getCatalog = async () => {
+    const now = Date.now();
+    if (modelCacheTtlMs > 0 && cachedCatalog && now < cachedCatalog.expiresAt) {
+      return cachedCatalog.value;
+    }
+    if (inflightCatalog) return inflightCatalog;
+    inflightCatalog = deps.getAvailableModels().then(
+      (value) => {
+        if (modelCacheTtlMs > 0) {
+          cachedCatalog = { expiresAt: Date.now() + modelCacheTtlMs, value };
+        }
+        inflightCatalog = undefined;
+        return value;
+      },
+      (err) => {
+        inflightCatalog = undefined;
+        throw err;
+      },
+    );
+    return inflightCatalog;
+  };
 
   const server: Server = createServer(async (req, res) => {
     try {
@@ -608,7 +637,7 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
           deps.workspaceRoot ?? members.find((m) => m.role === "coordinator")?.workspace_dir;
         const frames = effectiveWorkspaceRoot ? extractScreenshotFrames(posts, effectiveWorkspaceRoot) : [];
 
-        const catalog = await deps.getAvailableModels();
+        const catalog = await getCatalog();
         const colonyDir = deps.db.getColonyDir(colony.id);
         const files = omitRaw
           ? { view: readColonyViewSnapshot(colonyDir), raw: null }
@@ -890,9 +919,10 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
         if (!rawSpec.trim()) {
           return sendJson(res, 400, { ok: false, error: "Model must be specified" });
         }
+        let parsed: ReturnType<typeof parseModelSpec>;
         let spec: string;
         try {
-          const parsed = parseModelSpec(rawSpec);
+          parsed = parseModelSpec(rawSpec);
           if (!parsed?.providerID || !parsed.id) {
             return sendJson(res, 400, {
               ok: false,
@@ -903,6 +933,32 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
         } catch (err) {
           return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
         }
+
+        const catalog = await getCatalog();
+        if (catalog.models.length > 0) {
+          const match = catalog.models.find((m) => m.providerID === parsed!.providerID && m.id === parsed!.id);
+          if (!match) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: `Model "${parsed.providerID}/${parsed.id}" not found in available catalog.`,
+            });
+          }
+          if (parsed.variant) {
+            if (match.variants.length === 0) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: `Model "${match.spec}" does not support variants.`,
+              });
+            }
+            if (!match.variants.includes(parsed.variant)) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: `Variant "${parsed.variant}" is not supported by ${match.spec}. Available variants: ${match.variants.join(", ")}.`,
+              });
+            }
+          }
+        }
+
         deps.setRoleModelDefault(role, spec);
         return sendJson(res, 200, { ok: true, roleModels: deps.getRoleModelDefaults() });
       }

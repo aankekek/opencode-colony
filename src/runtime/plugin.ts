@@ -1414,6 +1414,12 @@ export const colonyRuntimePlugin = Plugin.define({
             setRoleModelDefault: (role, spec) => {
               roleModels[role] = spec;
               persistRoleModels();
+              emitColonyChanged({
+                colonyId: db.getActiveColonies()[0]?.id ?? "",
+                reason: "role_model_changed",
+                handle: role,
+                summary: spec,
+              });
             },
             getRoleModelDefaults: () => ({ ...roleModels }),
             stallTimeoutMs,

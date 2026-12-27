@@ -1594,4 +1594,128 @@ describe("board-server", () => {
     expect(stylesCss).toContain(".badge.stopped");
     expect(hiveCss).toContain(".o2-mavd.stopped");
   });
+
+  test("POST /api/role-models validates model and variant against live catalog (Bug #21)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-role-models-"));
+    const { sqlite, deps } = await createTestDeps(dir);
+    const saved: Record<string, string> = {};
+    deps.setRoleModelDefault = (role, spec) => {
+      saved[role] = spec;
+    };
+    deps.getRoleModelDefaults = () => ({ ...saved });
+    deps.getAvailableModels = async () => ({
+      defaultModel: { providerID: "openai", modelID: "gpt-5" },
+      models: [
+        {
+          spec: "openai/gpt-5",
+          providerID: "openai",
+          id: "gpt-5",
+          enabled: true,
+          status: "active",
+          variants: ["low", "high"],
+        },
+        {
+          spec: "anthropic/claude-sonnet-4",
+          providerID: "anthropic",
+          id: "claude-sonnet-4",
+          enabled: true,
+          status: "active",
+          variants: [],
+        },
+      ],
+    });
+    const handle = await startBoardServer(deps, 0);
+    const base = `http://127.0.0.1:${handle.port}`;
+    const post = (body: Record<string, unknown>) =>
+      fetch(`${base}/api/role-models`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${handle.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+
+    try {
+      // Out-of-catalog model -> 400
+      const unknownModel = await post({ role: "worker", spec: "bogus/nonexistent" });
+      expect(unknownModel.status).toBe(400);
+      expect(((await unknownModel.json()) as { error: string }).error).toContain("bogus/nonexistent");
+      expect(saved.worker).toBeUndefined();
+
+      // Valid model, invalid variant -> 400
+      const badVariant = await post({ role: "worker", spec: "openai/gpt-5#ultra" });
+      expect(badVariant.status).toBe(400);
+      expect(((await badVariant.json()) as { error: string }).error).toContain("ultra");
+      expect(saved.worker).toBeUndefined();
+
+      // Model that supports no variants, given a variant -> 400
+      const noVariants = await post({ role: "worker", spec: "anthropic/claude-sonnet-4#high" });
+      expect(noVariants.status).toBe(400);
+      expect(((await noVariants.json()) as { error: string }).error).toContain("does not support variants");
+      expect(saved.worker).toBeUndefined();
+
+      // Valid in-catalog model with valid variant -> 200
+      const valid = await post({ role: "worker", spec: "openai/gpt-5#high" });
+      expect(valid.status).toBe(200);
+      const validBody = (await valid.json()) as { ok: boolean; roleModels: Record<string, string> };
+      expect(validBody.ok).toBe(true);
+      expect(validBody.roleModels.worker).toBe("openai/gpt-5#high");
+      expect(saved.worker).toBe("openai/gpt-5#high");
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("GET /api/colony caches getAvailableModels within modelCacheTtlMs (Bug #21)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-model-cache-"));
+    const { db, sqlite, deps } = await createTestDeps(dir);
+    db.createColonyWithCoordinator({
+      title: "Cache Colony",
+      objective: "Verify catalog caching",
+      coordinatorSessionId: "sess-cache",
+      workspaceDir: dir,
+    });
+    let listCalls = 0;
+    deps.modelCacheTtlMs = 5_000;
+    deps.getAvailableModels = async () => {
+      listCalls += 1;
+      return {
+        defaultModel: { providerID: "openai", modelID: "gpt-5" },
+        models: [
+          {
+            spec: "openai/gpt-5",
+            providerID: "openai",
+            id: "gpt-5",
+            enabled: true,
+            status: "active",
+            variants: ["low", "high"],
+          },
+        ],
+      };
+    };
+    const handle = await startBoardServer(deps, 0);
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const r1 = await fetch(`${base}/api/colony`, {
+        headers: { Authorization: `Bearer ${handle.token}` },
+      });
+      const r2 = await fetch(`${base}/api/colony`, {
+        headers: { Authorization: `Bearer ${handle.token}` },
+      });
+      const r3 = await fetch(`${base}/api/colony`, {
+        headers: { Authorization: `Bearer ${handle.token}` },
+      });
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      expect(r3.status).toBe(200);
+      expect(listCalls).toBe(1);
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
