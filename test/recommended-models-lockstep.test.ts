@@ -31,6 +31,10 @@ function serializeTargets(targets: Record<string, any>): Record<string, any> {
         source: pattern.source,
         flags: pattern.flags,
       })),
+      tierPatterns: (target.tierPatterns as RegExp[]).map((pattern) => ({
+        source: pattern.source,
+        flags: pattern.flags,
+      })),
       preferredProviders: [...target.preferredProviders],
       preferredVariant: target.preferredVariant ?? null,
       fallbackSpec: target.fallbackSpec,
@@ -87,21 +91,83 @@ describe("recommended-models lockstep (src/core vs gui)", () => {
     });
   });
 
-  test("no catalog match falls back to fallbackSpec; explicit fallback wins per role", () => {
-    const catalog: GuiCatalogItem[] = [{ providerID: "zeta", id: "z-model", variants: ["low"] }];
+  test("non-empty catalog with no pattern match never emits out-of-catalog fallbackSpec", () => {
+    const catalog: GuiCatalogItem[] = [
+      { providerID: "zeta", id: "z-model", variants: ["low"] },
+      { providerID: "zeta", id: "alt-model", variants: ["high"] },
+    ];
 
     expect(expectSameResolverOutput(catalog)).toEqual({
-      coordinator: "opencode-go/deepseek-v4.1-flash#high",
-      worker: "opencode-go/muse-ember-1.1#max",
-      verifier: "opencode-go/deepseek-v4.1-flash#max",
-      monitor: "opencode-go/iceman-contributor-free",
+      coordinator: "zeta/z-model",
+      worker: "zeta/z-model",
+      verifier: "zeta/z-model",
+      monitor: "zeta/z-model",
     });
 
-    expect(expectSameResolverOutput(catalog, { worker: "custom/worker" })).toEqual({
-      coordinator: "opencode-go/deepseek-v4.1-flash#high",
-      worker: "custom/worker",
-      verifier: "opencode-go/deepseek-v4.1-flash#max",
-      monitor: "opencode-go/iceman-contributor-free",
+    // Valid in-catalog explicit fallback wins per role; out-of-catalog fallback is ignored.
+    expect(
+      expectSameResolverOutput(catalog, {
+        worker: "zeta/alt-model#high",
+        monitor: "opencode-go/iceman-contributor-free",
+      }),
+    ).toEqual({
+      coordinator: "zeta/z-model",
+      worker: "zeta/alt-model#high",
+      verifier: "zeta/z-model",
+      monitor: "zeta/z-model",
+    });
+  });
+
+  test("provider-agnostic tier patterns resolve role-appropriate models when opencode-go is absent", () => {
+    const anthropicCatalog: GuiCatalogItem[] = [
+      { providerID: "anthropic", id: "claude-haiku-4-5", name: "Claude Haiku 4.5", variants: [] },
+      { providerID: "anthropic", id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", variants: ["low", "high", "max"] },
+      { providerID: "anthropic", id: "claude-opus-4-6", name: "Claude Opus 4.6", variants: ["high", "max"] },
+    ];
+    expect(expectSameResolverOutput(anthropicCatalog)).toEqual({
+      coordinator: "anthropic/claude-opus-4-6#high",
+      worker: "anthropic/claude-sonnet-4-6#max",
+      verifier: "anthropic/claude-opus-4-6#max",
+      monitor: "anthropic/claude-haiku-4-5",
+    });
+
+    const openaiCatalog: GuiCatalogItem[] = [
+      { providerID: "openai", id: "gpt-5-mini", variants: ["low"] },
+      { providerID: "openai", id: "gpt-5.4", variants: ["high"] },
+    ];
+    expect(expectSameResolverOutput(openaiCatalog)).toEqual({
+      coordinator: "openai/gpt-5.4#high",
+      worker: "openai/gpt-5.4",
+      verifier: "openai/gpt-5.4",
+      monitor: "openai/gpt-5-mini",
+    });
+
+    // Tier matching and no-match fallback prefer opencode-go -> opencode -> other providers.
+    const mixedOpencodeCatalog: GuiCatalogItem[] = [
+      { providerID: "anthropic", id: "claude-opus-4-6", variants: ["high", "max"] },
+      { providerID: "opencode", id: "claude-opus-4-6", variants: ["high", "max"] },
+      { providerID: "opencode-go", id: "claude-sonnet-4-6", variants: ["max"] },
+      { providerID: "anthropic", id: "claude-haiku-4-5", variants: [] },
+      { providerID: "opencode", id: "gpt-5-nano", variants: [] },
+    ];
+    expect(expectSameResolverOutput(mixedOpencodeCatalog)).toEqual({
+      coordinator: "opencode-go/claude-sonnet-4-6",
+      worker: "opencode-go/claude-sonnet-4-6#max",
+      verifier: "opencode-go/claude-sonnet-4-6#max",
+      monitor: "opencode/gpt-5-nano",
+    });
+
+    // No-match fallback prefers free opencode/ over an earlier unrelated provider.
+    const freeOpencodeOnly: GuiCatalogItem[] = [
+      { providerID: "ollama", id: "llama3.3", variants: [] },
+      { providerID: "opencode", id: "big-pickle", variants: [] },
+      { providerID: "opencode", id: "gpt-5-nano", variants: [] },
+    ];
+    expect(expectSameResolverOutput(freeOpencodeOnly)).toEqual({
+      coordinator: "opencode/big-pickle",
+      worker: "opencode/big-pickle",
+      verifier: "opencode/big-pickle",
+      monitor: "opencode/gpt-5-nano",
     });
   });
 

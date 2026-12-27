@@ -538,10 +538,18 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           : "";
       const liveMembers = colony ? db.listMembers(colony.id, false) : [];
       // Per-role recommended specs (Setup Wizard targets), resolved from the
-      // same catalog the GUI sees. No fallback override is passed, so a role
-      // with no catalog match surfaces its target `fallbackSpec`, exactly as
-      // the wizard resolver does. Display only: nothing is persisted here.
-      const recommendedRoleModels = resolveRecommendedRoleModels(catalog.models);
+      // same catalog the GUI sees. When no pattern matches a non-empty catalog,
+      // fall back to `defaultSpec` (the host's default model) so every resolved
+      // recommendation is guaranteed to exist in the live catalog.
+      const defaultFallback = defaultSpec
+        ? {
+            coordinator: defaultSpec,
+            worker: defaultSpec,
+            verifier: defaultSpec,
+            monitor: defaultSpec,
+          }
+        : undefined;
+      const recommendedRoleModels = resolveRecommendedRoleModels(catalog.models, defaultFallback);
       const pickRoleModel = (role: "coordinator" | "worker" | "verifier" | "monitor" | "narrator") => {
         const member = liveMembers.find((m) => m.role === role);
         if (member?.model_provider && member?.model_id) {

@@ -2183,11 +2183,98 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
           variants: [],
         },
       ]);
-      // Name-based regex matching in resolveRecommendedRoleModels now works through listAvailableModels.
+      // Name-based regex matching in resolveRecommendedRoleModels now works through listAvailableModels
+      // (including monitor matching the "Flash" lightweight tier via m.name).
       expect(cfg.roleModels.coordinator).toBe("opencode-go/alias-ds-id#high");
       expect(cfg.roleModels.worker).toBe("opencode-go/alias-ember-id#max");
       expect(cfg.roleModels.verifier).toBe("opencode-go/alias-ds-id#max");
+      expect(cfg.roleModels.monitor).toBe("opencode-go/alias-ds-id");
       db.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("getRoleConfig and setRoleModel succeed for all 4 roles when opencode-go is absent (Anthropic & local catalogs)", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-role-non-opencode-go-"));
+    try {
+      const anthropicHarness = await createDirectRoleConfigHandlers(tempDir, {
+        catalog: [
+          {
+            providerID: "anthropic",
+            id: "claude-haiku-4-5",
+            name: "Claude Haiku 4.5",
+            enabled: true,
+            status: "active",
+            variants: [],
+          },
+          {
+            providerID: "anthropic",
+            id: "claude-sonnet-4-6",
+            name: "Claude Sonnet 4.6",
+            enabled: true,
+            status: "active",
+            variants: [{ id: "high" }, { id: "max" }],
+          },
+          {
+            providerID: "anthropic",
+            id: "claude-opus-4-6",
+            name: "Claude Opus 4.6",
+            enabled: true,
+            status: "active",
+            variants: [{ id: "high" }, { id: "max" }],
+          },
+        ] as any,
+        defaultModel: { providerID: "anthropic", modelID: "claude-sonnet-4-6" },
+        roleModels: {},
+      });
+
+      const cfg = (await anthropicHarness.handlers.getRoleConfig({})) as {
+        roleModels: Record<string, string>;
+      };
+      expect(cfg.roleModels).toEqual({
+        coordinator: "anthropic/claude-opus-4-6#high",
+        worker: "anthropic/claude-sonnet-4-6#max",
+        verifier: "anthropic/claude-opus-4-6#max",
+        monitor: "anthropic/claude-haiku-4-5",
+        narrator: "anthropic/claude-sonnet-4-6",
+      });
+      for (const role of ["coordinator", "worker", "verifier", "monitor"]) {
+        const res = (await anthropicHarness.handlers.setRoleModel({
+          role,
+          model: cfg.roleModels[role],
+        })) as { ok: boolean; error?: string };
+        expect(res.ok).toBe(true);
+      }
+      anthropicHarness.db.close();
+
+      // Custom/local catalog with no tier match falls back to host defaultModel (never opencode-go/*).
+      const localHarness = await createDirectRoleConfigHandlers(tempDir, {
+        catalog: [
+          { providerID: "ollama", id: "llama3.3", enabled: true, status: "active", variants: [] },
+          { providerID: "ollama", id: "qwen3-32b", enabled: true, status: "active", variants: [] },
+        ] as any,
+        defaultModel: { providerID: "ollama", modelID: "qwen3-32b" },
+        roleModels: {},
+      });
+      const localCfg = (await localHarness.handlers.getRoleConfig({})) as {
+        roleModels: Record<string, string>;
+      };
+      expect(localCfg.roleModels).toEqual({
+        coordinator: "ollama/qwen3-32b",
+        worker: "ollama/qwen3-32b",
+        verifier: "ollama/qwen3-32b",
+        monitor: "ollama/qwen3-32b",
+        narrator: "ollama/qwen3-32b",
+      });
+      for (const role of ["coordinator", "worker", "verifier", "monitor"]) {
+        const res = (await localHarness.handlers.setRoleModel({
+          role,
+          model: localCfg.roleModels[role],
+        })) as { ok: boolean; error?: string };
+        expect(res.ok).toBe(true);
+      }
+      localHarness.db.close();
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

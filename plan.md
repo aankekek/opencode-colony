@@ -28,7 +28,7 @@
 
 ### High (`P1`)
 
-3. **Setup Wizard "Use Recommended Models" fails 100% of the time when `opencode-go` is absent from a non-empty catalog**
+3. [x] **Setup Wizard "Use Recommended Models" fails 100% of the time when `opencode-go` is absent from a non-empty catalog**
    - **Location:** [gui/onboarding_dialog.js](gui/onboarding_dialog.js#L187), [gui/recommended_models.js](gui/recommended_models.js#L23), [src/core/recommended-models.ts](src/core/recommended-models.ts#L135).
    - **Details:** When `opencode-go` is not installed, `resolveRecommendedRoleModels` falls back to hardcoded `opencode-go/*` `fallbackSpec` strings (`kimi-k2.5`, `glm-5.1`, `minimax-m2.7`), which `onboarding_dialog.js` submits directly to `setRoleModel`, failing live catalog validation for all four roles.
    - **Fix:** Never emit out-of-catalog `fallbackSpec` values when a non-empty catalog is provided; add provider-agnostic tier patterns and fall back to the active session/default catalog model.

@@ -52,6 +52,36 @@ const {
  */
 
 /**
+ * Computes a truthful subtitle for the recommended model card: uses the
+ * curated target `displayLabel` when `recSpec` matched the primary target,
+ * otherwise uses the resolved catalog model's friendly name (if present).
+ *
+ * @param {ColonyModelCatalogItem[]} models
+ * @param {import("./recommended_models.js").RecommendedRoleTarget} target
+ * @param {string} recSpec
+ * @returns {string}
+ */
+function recommendedCardCaption(models, target, recSpec) {
+  const hashIdx = recSpec.indexOf("#");
+  const base = hashIdx >= 0 ? recSpec.slice(0, hashIdx) : recSpec;
+  const variant = hashIdx >= 0 ? recSpec.slice(hashIdx + 1) : "";
+  const slashIdx = base.indexOf("/");
+  const providerID = slashIdx >= 0 ? base.slice(0, slashIdx) : "";
+  const id = slashIdx >= 0 ? base.slice(slashIdx + 1) : base;
+  const matchedModel = models.find((m) => m.providerID === providerID && m.id === id);
+  const matchesPrimaryTarget = target.patterns.some(
+    (p) => p.test(id) || Boolean(matchedModel && matchedModel.name && p.test(matchedModel.name)),
+  );
+  if (matchesPrimaryTarget || models.length === 0) {
+    return target.displayLabel;
+  }
+  if (matchedModel && matchedModel.name) {
+    return variant ? `${matchedModel.name} · ${variant}` : matchedModel.name;
+  }
+  return variant ? `${base} · ${variant}` : "Matched from your available model catalog";
+}
+
+/**
  * @returns {Record<ColonyControlRole, string>}
  */
 function createDefaultSelections() {
@@ -409,7 +439,7 @@ function registerOnboardingDialog(opts) {
               ]),
               ui.badge({ text: "Recommended", variant: "accent" }),
             ]),
-            ui.text(target.displayLabel, { color: "text-weak" }),
+            ui.text(recommendedCardCaption(catalog, target, recSpec), { color: "text-weak" }),
           ],
         ),
         ui.frame(
