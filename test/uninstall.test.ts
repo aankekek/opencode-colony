@@ -197,6 +197,76 @@ describe("Colony Uninstall Checklist & Complete Removal", () => {
     }
   });
 
+  test("only removes colony worktrees inside runtime data, even when main and external worktrees use colony branches", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-worktree-safety-"));
+    const workspaceRoot = join(root, "repo");
+    const homeDir = join(root, "home");
+    const runtimeDataDir = join(homeDir, ".opencode-colony");
+    const externalWorktree = join(root, "user-worktree");
+    const homeFile = join(workspaceRoot, "keep.txt");
+    try {
+      mkdirSync(workspaceRoot, { recursive: true });
+      mkdirSync(runtimeDataDir, { recursive: true });
+      execFileSync("git", ["init", workspaceRoot], { stdio: "ignore" });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workspaceRoot, stdio: "ignore" });
+      execFileSync("git", ["config", "user.name", "Tester"], { cwd: workspaceRoot, stdio: "ignore" });
+      writeFileSync(homeFile, "preserve\n");
+      execFileSync("git", ["add", "."], { cwd: workspaceRoot, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: workspaceRoot, stdio: "ignore" });
+      execFileSync("git", ["checkout", "-b", "colony/main/member"], { cwd: workspaceRoot, stdio: "ignore" });
+
+      const colonyWorktree = join(runtimeDataDir, "session", "worktrees", "worker");
+      mkdirSync(dirname(colonyWorktree), { recursive: true });
+      execFileSync("git", ["worktree", "add", "-b", "colony/inside/worker", colonyWorktree], { cwd: workspaceRoot, stdio: "ignore" });
+      execFileSync("git", ["worktree", "add", "-b", "colony/outside/worker", externalWorktree], { cwd: workspaceRoot, stdio: "ignore" });
+
+      const plan = buildUninstallPlan({ workspaceRoot, homeDir, pluginRoot: workspaceRoot, tempDir: root, globalConfigDirs: [] });
+      const initialHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: workspaceRoot, encoding: "utf8" }).trim();
+      const gitItems = plan.categories.find((c) => c.id === "gitWorktreesAndBranches")!.items;
+      expect(gitItems.filter((i) => i.kind === "git-worktree").map((i) => i.path)).toEqual([colonyWorktree]);
+      const result = await executeUninstallPlan(plan, { gitWorktreesAndBranches: true });
+      expect(existsSync(colonyWorktree)).toBe(false);
+      expect(existsSync(workspaceRoot)).toBe(true);
+      expect(readFileSync(homeFile, "utf8")).toBe("preserve\n");
+      expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: workspaceRoot, encoding: "utf8" }).trim()).toBe(initialHead);
+      expect(existsSync(externalWorktree)).toBe(true);
+      expect(readFileSync(join(externalWorktree, "keep.txt"), "utf8")).toBe("preserve\n");
+      expect(result.removed).toContain(colonyWorktree);
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
+
+  test("executeUninstallPlan refuses forged worktree paths outside runtime data", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-forged-worktree-"));
+    const workspaceRoot = join(root, "repo");
+    const externalDir = join(root, "external");
+    try {
+      mkdirSync(workspaceRoot, { recursive: true });
+      mkdirSync(externalDir, { recursive: true });
+      const workspaceFile = join(workspaceRoot, "keep.txt");
+      const externalFile = join(externalDir, "keep.txt");
+      writeFileSync(workspaceFile, "repo\n");
+      writeFileSync(externalFile, "external\n");
+      const plan = buildUninstallPlan({ workspaceRoot, homeDir: root, pluginRoot: workspaceRoot, tempDir: root, globalConfigDirs: [] });
+      mkdirSync(plan.runtimeDataDir, { recursive: true });
+      const gitCategory = plan.categories.find((c) => c.id === "gitWorktreesAndBranches")!;
+      gitCategory.items = [
+        { path: workspaceRoot, kind: "git-worktree", detail: "forged main" },
+        { path: externalDir, kind: "git-worktree", detail: "forged external" },
+        { path: plan.runtimeDataDir, kind: "git-worktree", detail: "forged runtime root" },
+      ];
+      const result = await executeUninstallPlan(plan, { gitWorktreesAndBranches: true });
+      expect(result.errors).toHaveLength(3);
+      expect(result.errors.every((e) => e.includes("refused unsafe deletion"))).toBe(true);
+      expect(readFileSync(workspaceFile, "utf8")).toBe("repo\n");
+      expect(readFileSync(externalFile, "utf8")).toBe("external\n");
+      expect(existsSync(plan.runtimeDataDir)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
+
   test("CLI scripts/uninstall.ts --dry-run exits 0 and deletes nothing", () => {
     const out = execFileSync(process.execPath, ["run", "scripts/uninstall.ts", "--dry-run"], {
       cwd: join(dirname(fileURLToPath(import.meta.url)), ".."),

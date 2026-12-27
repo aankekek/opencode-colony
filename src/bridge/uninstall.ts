@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
   UninstallCategoryId,
@@ -117,9 +117,24 @@ export function stripJsonComments(raw: string): string {
 }
 
 function samePath(a: string, b: string): boolean {
-  const ra = resolve(a);
-  const rb = resolve(b);
+  const ra = canonicalPath(a);
+  const rb = canonicalPath(b);
   return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+function isStrictSubpath(parentDir: string, candidatePath: string): boolean {
+  const parent = canonicalPath(parentDir);
+  const candidate = canonicalPath(candidatePath);
+  const rel = relative(parent, candidate);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !rel.startsWith("../") && !isAbsolute(rel);
 }
 
 function isColonyPluginEntry(
@@ -241,17 +256,21 @@ function runGit(cwd: string, args: string[]): string | null {
   }
 }
 
-function listColonyWorktrees(workspaceRoot: string): Array<{ path: string; branch?: string }> {
+function listColonyWorktrees(workspaceRoot: string, runtimeDataDir: string): Array<{ path: string; branch?: string }> {
   const out = runGit(workspaceRoot, ["worktree", "list", "--porcelain"]);
   if (!out) return [];
   const results: Array<{ path: string; branch?: string }> = [];
   let curPath: string | null = null;
   let curBranch: string | undefined;
+  let stanzaIndex = 0;
 
   const flush = () => {
     if (!curPath) return;
+    const isMainWorktree = stanzaIndex === 0;
+    stanzaIndex++;
     const norm = curPath.replace(/\\/g, "/");
-    if (norm.includes(".opencode-colony") || (curBranch && curBranch.startsWith("refs/heads/colony/"))) {
+    if (!isMainWorktree && !samePath(curPath, workspaceRoot) && isStrictSubpath(runtimeDataDir, curPath) &&
+        (norm.includes(".opencode-colony") || (curBranch && curBranch.startsWith("refs/heads/colony/")))) {
       results.push({ path: curPath, branch: curBranch });
     }
     curPath = null;
@@ -430,7 +449,7 @@ export function buildUninstallPlan(env?: UninstallEnvOptions): UninstallPlan {
 
   // 2. Git worktrees & colony/* branches
   const gitItems: UninstallPlanItem[] = [];
-  for (const wt of listColonyWorktrees(workspaceRoot)) {
+  for (const wt of listColonyWorktrees(workspaceRoot, runtimeDataDir)) {
     gitItems.push({
       path: wt.path,
       kind: "git-worktree",
@@ -616,7 +635,7 @@ export async function verifyUninstall(
     const hasGit = existsSync(join(workspaceRoot, ".git"));
     const wtProbe = hasGit ? runGit(workspaceRoot, ["worktree", "list", "--porcelain"]) : "";
     const brProbe = hasGit ? runGit(workspaceRoot, ["branch", "--list", "colony/*"]) : "";
-    const worktrees = wtProbe === null ? [] : listColonyWorktrees(workspaceRoot);
+    const worktrees = wtProbe === null ? [] : listColonyWorktrees(workspaceRoot, plan.runtimeDataDir);
     const branches = brProbe === null ? [] : listColonyBranches(workspaceRoot);
     checks.push({
       id: "git_worktrees_clean",
@@ -714,6 +733,10 @@ export async function executeUninstallPlan(
     } else {
       for (const item of gitCat.items) {
         if (item.kind === "git-worktree") {
+          if (samePath(item.path, plan.workspaceRoot) || !isStrictSubpath(plan.runtimeDataDir, item.path)) {
+            errors.push(`Worktree ${item.path}: refused unsafe deletion outside runtime data directory`);
+            continue;
+          }
           try {
             execFileSync("git", ["worktree", "remove", "--force", item.path], {
               cwd: plan.workspaceRoot,
