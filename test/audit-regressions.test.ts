@@ -104,6 +104,9 @@ function createHarness(repoDir: string, dbPath: string) {
     permission: { async hook() {} },
     session: {
       async create(input: any) {
+        if ((ctx as any)._slowVerifierCreate && String(input.title).includes("@verifier")) {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+        }
         const id = `sess_${seq++}`;
         sessions.set(id, { id, ...input });
         return { id };
@@ -639,6 +642,46 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       );
       expect(verifierPosts.length).toBeLessThanOrEqual(1);
       void prompts;
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("Bug 10: overlapping worker [done] posts share one in-flight verifier spawn", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-auto-v-race-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, prompts, pushEvent } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const handlers = (ctx as any)._rpcHandlers;
+      const addW = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w1", brief: "Build feature" }, { sessionID: "sess_coord" })).content,
+      );
+      const w1Sess = addW.spawned[0].session_id as string;
+
+      // Make the coordinator eligible for a handoff while the auto-spawn is pending.
+      pushEvent({ type: "session.idle", data: { sessionID: "sess_coord" } });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      (ctx as any)._slowVerifierCreate = true;
+
+      await Promise.all([
+        postTool.execute({ text: "[done] finished feature" }, { sessionID: w1Sess }),
+        postTool.execute({ text: "[done] finished feature again" }, { sessionID: w1Sess }),
+      ]);
+
+      const snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap.members.filter((m: any) => m.role === "verifier").length).toBe(1);
+      expect(
+        prompts.filter((p) => p.sessionID === "sess_coord" && p.text.includes("Verification is NOT done: no verifier PASS yet")),
+      ).toHaveLength(0);
     } finally {
       await cleanup();
       try {

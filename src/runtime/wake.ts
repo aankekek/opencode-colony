@@ -201,6 +201,9 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     latestPost: BoardPostRow,
     opts?: VerifyRequestOptions,
   ): Promise<"spawned" | "requested" | "in_progress" | "unavailable"> {
+    if (verificationRequestsInFlight.has(colonyId)) return "in_progress";
+    verificationRequestsInFlight.add(colonyId);
+    try {
     const incremental = Boolean(opts?.incremental);
     const doneNames =
       (opts?.doneWorkers ?? []).map((w) => w.name).join(", ") || latestPost.author_name;
@@ -262,21 +265,18 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     if (prevReq && prevReq.seq === latestPost.colony_seq && (incremental || !prevReq.incremental)) {
       return "in_progress";
     }
-    if (verificationRequestsInFlight.has(colonyId)) return "in_progress";
-    verificationRequestsInFlight.add(colonyId);
-    try {
-      const verifyMsg = incremental
+    const verifyMsg = incremental
         ? `@${fresh.name} [verify] Incremental verification ready: ${latestPost.author_name} finished (#${latestPost.colony_seq}; completed: ${doneNames}; still open: ${openNames}). Verify the completed track(s) now with read_board, compare against your [baseline] (if captured) and worker handoff #${latestPost.colony_seq} plus git diff/timestamps, and run concrete checks — do not wait for remaining workers. Include a concise \`| Check | Result |\` table; start with FAIL to the owning @worker if issues are found, or VERIFIED/OK to @${coord.name} (reserve final PASS until all tracks are complete).`
         : `@${fresh.name} [verify] All worker tracks are complete (latest #${latestPost.colony_seq}). Independently verify completed worker output against the colony objective: read board with read_board, compare against your [baseline] (if captured) and worker handoff #${latestPost.colony_seq} plus git diff/timestamps, and run concrete checks. Include a concise \`| Check | Result |\` table with leading PASS to @${coord.name} or FAIL with exact file:line issues naming the responsible @worker.`;
-      await postToBoard(
-        colonyId,
-        coord.name,
-        "main",
-        verifyMsg,
-        new Set([coord.id]),
-      );
-      lastVerificationRequest.set(colonyId, { seq: latestPost.colony_seq, incremental });
-      return "requested";
+    await postToBoard(
+      colonyId,
+      coord.name,
+      "main",
+      verifyMsg,
+      new Set([coord.id]),
+    );
+    lastVerificationRequest.set(colonyId, { seq: latestPost.colony_seq, incremental });
+    return "requested";
     } catch (err) {
       console.warn("[opencode-colony] verification request failed:", err instanceof Error ? err.message : String(err));
       return "unavailable";
