@@ -210,6 +210,7 @@ describe("Colony Uninstall Checklist & Complete Removal", () => {
       execFileSync("git", ["init", workspaceRoot], { stdio: "ignore" });
       execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workspaceRoot, stdio: "ignore" });
       execFileSync("git", ["config", "user.name", "Tester"], { cwd: workspaceRoot, stdio: "ignore" });
+      execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: workspaceRoot, stdio: "ignore" });
       writeFileSync(homeFile, "preserve\n");
       execFileSync("git", ["add", "."], { cwd: workspaceRoot, stdio: "ignore" });
       execFileSync("git", ["commit", "-m", "init"], { cwd: workspaceRoot, stdio: "ignore" });
