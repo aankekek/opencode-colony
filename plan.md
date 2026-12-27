@@ -95,7 +95,7 @@
     - **Details:** Prompts require `@verifier` to output `| Check | Result |` Markdown tables, which `md()` renders as unformatted `<p>` pipe strings. Additionally, `inline()` runs `*italic*`, `@mention`, and `#seq` substitutions across `<code>...</code>` spans, mangling code snippets like `` `src/*.ts @types/node #1` `` into HTML tags.
     - **Fix:** Add GFM table parsing to `md()` and placeholder-tokenize inline backtick spans before `*italic*` / `@mention` / `#seq` passes while preserving the intentional standalone `` `#5` `` `<code class="seq-ref-only">` citation pill.
 
-16. **Clicking `#seq` citation pills (`goToPost`) silently fails for posts older than the 500-message `/api/colony` window**
+16. [x] **Clicking `#seq` citation pills (`goToPost`) silently fails for posts older than the 500-message `/api/colony` window**
     - **Location:** [assets/colony_board/app.js](assets/colony_board/app.js#L2577-L2595).
     - **Details:** `/api/colony` caps `messages` at the latest 500 posts (`hasMore: true`). Clicking a citation like `#1` in a 500+ post colony exits immediately at `if (!s.messages?.some((m) => m.seq === seq)) return;` without paging `/api/colony/messages?beforeSeq=...` or notifying the user.
     - **Fix:** Automatically page older messages (or fetch around `seq`) when `seq` precedes the loaded window and `s.hasMore` is true, showing a toast if unreachable.

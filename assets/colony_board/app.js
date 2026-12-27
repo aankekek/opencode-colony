@@ -557,9 +557,9 @@
   }
 
   async function loadOlderMessages() {
-    if (state.loadingOlder || !state.snap || !state.snap.hasMore) return;
+    if (state.loadingOlder || !state.snap || !state.snap.hasMore) return false;
     const msgs = state.snap.messages || [];
-    if (!msgs.length) return;
+    if (!msgs.length) return false;
     let oldest = msgs[0].seq;
     for (const m of msgs) {
       if (m.seq < oldest) oldest = m.seq;
@@ -575,7 +575,7 @@
       const urlColonyId = params.get('colonyId');
       if (urlColonyId) q.set('colonyId', urlColonyId);
       const r = await getJson(`/api/colony/messages?${q}`);
-      if (reqSeq !== state.olderRequestSeq || state.colony !== targetColony || !state.snap) return;
+      if (reqSeq !== state.olderRequestSeq || state.colony !== targetColony || !state.snap) return false;
       const older = Array.isArray(r.messages) ? r.messages : [];
       const fresh = [];
       for (const m of older) {
@@ -599,11 +599,13 @@
       const delta = document.documentElement.scrollHeight - prevHeight;
       if (delta > 0) window.scrollTo({ top: prevScroll + delta, behavior: 'auto' });
       state.stick = wasStick && nearBottom();
+      return true;
     } catch (e) {
-      if (reqSeq !== state.olderRequestSeq || state.colony !== targetColony || !state.snap) return;
+      if (reqSeq !== state.olderRequestSeq || state.colony !== targetColony || !state.snap) return false;
       console.warn(e);
       state.loadingOlder = false;
       renderFeed();
+      return false;
     } finally {
       if (reqSeq === state.olderRequestSeq) {
         state.loadingOlder = false;
@@ -2620,7 +2622,7 @@
       if (m.local === false || canOpenConversation()) openConversation(m.conversation_id);
       else toast(`Opening ${a.target}'s conversation needs the app.`);
     } else if (a.type === 'board_post') {
-      goToPost(a.target);
+      void goToPost(a.target);
     } else if (a.type === 'url') {
       window.open(a.target, '_blank', 'noopener,noreferrer');
     } else if (a.type === 'file') {
@@ -2647,10 +2649,44 @@
     if (state.tab === 'graph' && state.snap) renderGraph();
   }
 
-  function goToPost(seq) {
-    const s = state.snap;
+  const MAX_GOTO_PAGES = 20;
+
+  async function goToPost(seq) {
+    let s = state.snap;
     if (!s || !posInt(seq)) return;
-    if (!s.messages?.some((m) => m.seq === seq)) return;
+    const targetColony = state.colony;
+    let found = s.messages?.some((m) => m.seq === seq);
+    if (!found && s.hasMore && s.messages?.length) {
+      const oldestSeq = (msgs) => {
+        let min = Infinity;
+        for (const m of msgs) {
+          if (m.seq < min) min = m.seq;
+        }
+        return min;
+      };
+      let prevOldest = oldestSeq(s.messages);
+      if (seq < prevOldest) {
+        for (let page = 0; page < MAX_GOTO_PAGES; page++) {
+          if (state.colony !== targetColony || !state.snap || !state.snap.hasMore) break;
+          if (state.loadingOlder) break;
+          const ok = await loadOlderMessages();
+          if (!ok || state.colony !== targetColony || !state.snap) break;
+          s = state.snap;
+          if (s.messages?.some((m) => m.seq === seq)) {
+            found = true;
+            break;
+          }
+          const nextOldest = oldestSeq(s.messages || []);
+          if (!Number.isFinite(nextOldest) || nextOldest >= prevOldest || seq >= nextOldest) break;
+          prevOldest = nextOldest;
+        }
+      }
+    }
+    if (state.colony !== targetColony || !state.snap) return;
+    if (!found) {
+      toast(`Post #${seq} isn't available.`);
+      return;
+    }
     state.stick = false;
     selectTab('feed', false, true);
     let el = $('feed').querySelector(`[data-seq="${seq}"]`);
@@ -2658,7 +2694,10 @@
       clearFilters();
       el = $('feed').querySelector(`[data-seq="${seq}"]`);
     }
-    if (!el) return;
+    if (!el) {
+      toast(`Post #${seq} isn't visible in the feed.`);
+      return;
+    }
     state.stick = false;
     el.scrollIntoView({ block: 'center' });
     el.classList.remove('target');
@@ -3009,7 +3048,7 @@
     if (open) return openConversation(open.dataset.open);
     const seq = e.target.closest('[data-ov-seq]');
     if (seq) {
-      if (seq.dataset.ovSeq) goToPost(Number(seq.dataset.ovSeq));
+      if (seq.dataset.ovSeq) void goToPost(Number(seq.dataset.ovSeq));
       return;
     }
   });
@@ -3107,7 +3146,7 @@
     const seqRef = e.target.closest('[data-seq-ref], [data-ov-seq]');
     if (seqRef) {
       const targetSeq = Number(seqRef.dataset.seqRef || seqRef.dataset.ovSeq);
-      if (targetSeq) goToPost(targetSeq);
+      if (targetSeq) void goToPost(targetSeq);
       return;
     }
     let more = e.target.closest('.msg-more');
@@ -3160,7 +3199,7 @@
     const seqRef = e.target.closest('[data-seq-ref], [data-ov-seq]');
     if (seqRef) {
       const targetSeq = Number(seqRef.dataset.seqRef || seqRef.dataset.ovSeq);
-      if (targetSeq) goToPost(targetSeq);
+      if (targetSeq) void goToPost(targetSeq);
     }
   });
   document.querySelectorAll('.raw-btn').forEach((b) => b.addEventListener('click', () => {

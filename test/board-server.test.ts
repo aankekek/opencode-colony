@@ -1177,4 +1177,128 @@ describe("board-server", () => {
     const plain = md("a | b\nnot a separator");
     expect(plain).toBe("<p>a | b</p><p>not a separator</p>");
   });
+
+  test("board goToPost pages older messages when seq precedes the window and toasts when unreachable", async () => {
+    const src = readFileSync(new URL("../assets/colony_board/app.js", import.meta.url), "utf8");
+    const loadStart = src.indexOf("async function loadOlderMessages()");
+    const loadEnd = src.indexOf("function ingest(snap)", loadStart);
+    const goStart = src.indexOf("const MAX_GOTO_PAGES =");
+    const goEnd = src.indexOf("// Feedback starts in the coordinator's chat", goStart);
+    expect(loadStart).toBeGreaterThan(-1);
+    expect(loadEnd).toBeGreaterThan(loadStart);
+    expect(goStart).toBeGreaterThan(-1);
+    expect(goEnd).toBeGreaterThan(goStart);
+
+    const harness = (opts: {
+      initialMessages: Array<{ seq: number }>;
+      hasMore: boolean;
+      pages: Record<number, { messages: Array<{ seq: number }>; hasMore: boolean }>;
+      onGetJson?: (path: string) => void;
+    }) => {
+      const state = {
+        colony: "c1",
+        loadingOlder: false,
+        olderRequestSeq: 0,
+        olderMessages: [] as Array<{ seq: number }>,
+        olderHasMore: null as boolean | null,
+        seenSeqs: new Set(opts.initialMessages.map((m) => m.seq)),
+        stick: true,
+        snap: {
+          hasMore: opts.hasMore,
+          messages: [...opts.initialMessages],
+        },
+      };
+      const toasts: string[] = [];
+      const scrolled: number[] = [];
+      const requests: string[] = [];
+      const feedEl = {
+        querySelector: (sel: string) => {
+          const match = sel.match(/\[data-seq="(\d+)"\]/);
+          if (!match) return null;
+          const seq = Number(match[1]);
+          if (!state.snap.messages.some((m) => m.seq === seq)) return null;
+          return {
+            offsetWidth: 1,
+            classList: { remove: () => {}, add: () => {} },
+            scrollIntoView: () => scrolled.push(seq),
+          };
+        },
+      };
+      const fn = new Function(
+        "deps",
+        `
+        const { state, params, currentConv, getJson, renderFeed, nearBottom, document, window, $, posInt, selectTab, filtersActive, clearFilters, updateJump, toast, console, setTimeout } = deps;
+        ${src.slice(loadStart, loadEnd)}
+        ${src.slice(goStart, goEnd)}
+        return { goToPost, loadOlderMessages };
+        `,
+      );
+      const api = fn({
+        state,
+        params: new URLSearchParams(),
+        currentConv: () => "",
+        getJson: async (path: string) => {
+          requests.push(path);
+          opts.onGetJson?.(path);
+          const u = new URL(path, "http://127.0.0.1");
+          const beforeSeq = Number(u.searchParams.get("beforeSeq"));
+          return opts.pages[beforeSeq] ?? { messages: [], hasMore: false };
+        },
+        renderFeed: () => {},
+        nearBottom: () => false,
+        document: { documentElement: { scrollHeight: 1000 } },
+        window: { scrollY: 0, scrollTo: () => {} },
+        $: (id: string) => (id === "feed" ? feedEl : null),
+        posInt: (n: unknown) => typeof n === "number" && Number.isInteger(n) && n > 0,
+        selectTab: () => {},
+        filtersActive: () => false,
+        clearFilters: () => {},
+        updateJump: () => {},
+        toast: (msg: string) => toasts.push(msg),
+        console: { warn: () => {} },
+        setTimeout: (cb: () => void) => { cb(); return 0; },
+      }) as { goToPost: (seq: number) => Promise<void> };
+      return { api, state, toasts, scrolled, requests };
+    };
+
+    // 1. Pages multiple older batches until #1 is found and scrolls to it.
+    const foundCase = harness({
+      initialMessages: [{ seq: 201 }, { seq: 300 }],
+      hasMore: true,
+      pages: {
+        201: { messages: [{ seq: 101 }, { seq: 200 }], hasMore: true },
+        101: { messages: [{ seq: 1 }, { seq: 100 }], hasMore: false },
+      },
+    });
+    await foundCase.api.goToPost(1);
+    expect(foundCase.requests.length).toBe(2);
+    expect(foundCase.scrolled).toEqual([1]);
+    expect(foundCase.toasts).toEqual([]);
+
+    // 2. Stops immediately without looping if beforeSeq does not advance and toasts.
+    const stuckCase = harness({
+      initialMessages: [{ seq: 201 }, { seq: 300 }],
+      hasMore: true,
+      pages: {
+        201: { messages: [], hasMore: true },
+      },
+    });
+    await stuckCase.api.goToPost(1);
+    expect(stuckCase.requests.length).toBe(1);
+    expect(stuckCase.scrolled).toEqual([]);
+    expect(stuckCase.toasts).toEqual(["Post #1 isn't available."]);
+
+    // 3. Toasts when seq is missing within the paged range (e.g. deleted / unseen).
+    const missingCase = harness({
+      initialMessages: [{ seq: 201 }, { seq: 300 }],
+      hasMore: true,
+      pages: {
+        201: { messages: [{ seq: 101 }, { seq: 200 }], hasMore: true },
+      },
+    });
+    await missingCase.api.goToPost(150);
+    expect(missingCase.requests.length).toBe(1);
+    expect(missingCase.scrolled).toEqual([]);
+    expect(missingCase.toasts).toEqual(["Post #150 isn't available."]);
+  });
 });
