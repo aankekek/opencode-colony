@@ -21,7 +21,7 @@ import {
 import { hasFreshVerifierPass } from "../runtime/monitor.js";
 import type { ColonyBoardDB } from "../storage/db.js";
 import { formatModelSpec, parseModelSpec, type AvailableModelEntry } from "../core/models.js";
-import type { BoardPostRow, MemberRole } from "../types.js";
+import type { BoardPostRow, MemberRole, MemberRow } from "../types.js";
 
 export {
   synthesizeColonyPlan,
@@ -115,13 +115,29 @@ function isGlobalReaderRole(role: MemberRole): boolean {
 function resolveColonyAndMember(db: ColonyBoardDB, searchParams: URLSearchParams) {
   const colonyIdParam = searchParams.get("colonyId");
   const conversationIdParam = searchParams.get("conversationId");
-  const convMember = conversationIdParam ? db.getLatestMemberBySession(conversationIdParam) : undefined;
-  const activeColonies = db.getActiveColonies();
-  const colony = colonyIdParam
-    ? db.getColony(colonyIdParam)
-    : convMember
-      ? db.getColony(convMember.colony_id)
-      : activeColonies[0];
+  if (colonyIdParam) {
+    const colony = db.getColony(colonyIdParam);
+    let convMember: MemberRow | undefined;
+    if (colony && conversationIdParam) {
+      // Scope strictly to this colony: a session that is only a member of
+      // another colony must not restrict channels or identity here.
+      // listMembers is rowid-ASC, so searching in reverse makes the
+      // latest row win if a session was re-added to this colony.
+      const members = db.listMembers(colony.id, true);
+      for (let i = members.length - 1; i >= 0; i--) {
+        if (members[i].session_id === conversationIdParam) {
+          convMember = members[i];
+          break;
+        }
+      }
+    }
+    return { colony, convMember, conversationIdParam };
+  }
+  let convMember = conversationIdParam ? db.getLatestMemberBySession(conversationIdParam) : undefined;
+  const colony = convMember ? db.getColony(convMember.colony_id) : db.getActiveColonies()[0];
+  if (colony && convMember && convMember.colony_id !== colony.id) {
+    convMember = undefined;
+  }
   return { colony, convMember, conversationIdParam };
 }
 

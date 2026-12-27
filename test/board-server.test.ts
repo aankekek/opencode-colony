@@ -814,4 +814,199 @@ describe("board-server", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("does not apply an unrelated colony's member when colonyId and conversationId belong to different colonies (Bug #26)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-cross-colony-"));
+    const { db, sqlite, deps } = await createTestDeps(dir);
+    const { colony: colonyA } = db.createColonyWithCoordinator({
+      title: "Colony A",
+      objective: "Bug #26 colony A",
+      coordinatorSessionId: "sess-coord-a",
+      workspaceDir: dir,
+    });
+    db.createChannel(colonyA.id, "ops", "Operations", "coordinator");
+    db.addPost({
+      colonyId: colonyA.id,
+      channel: "main",
+      authorName: "coordinator",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "a-main-post",
+    });
+    const opsPost = db.addPost({
+      colonyId: colonyA.id,
+      channel: "ops",
+      authorName: "coordinator",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "a-ops-post",
+    });
+    // Complete A so a second active colony can be created; explicit
+    // colonyId lookups still resolve a completed colony.
+    db.setColonyStatus(colonyA.id, "completed");
+    const { colony: colonyB } = db.createColonyWithCoordinator({
+      title: "Colony B",
+      objective: "Bug #26 colony B",
+      coordinatorSessionId: "sess-coord-b",
+      workspaceDir: dir,
+    });
+    db.insertMember({
+      colonyId: colonyB.id,
+      name: "w-b",
+      sessionId: "sess-worker-b",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "worker in colony B only",
+      channels: ["main"],
+      lastReadSeq: 999,
+    });
+
+    const handle = await startBoardServer(deps, 0);
+    const base = `http://127.0.0.1:${handle.port}`;
+    const headers = { Authorization: `Bearer ${handle.token}` };
+    try {
+      const qs = new URLSearchParams({ colonyId: colonyA.id, conversationId: "sess-worker-b" });
+      const res = await fetch(`${base}/api/colony?${qs.toString()}`, { headers });
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as {
+        colony: string;
+        member: string | null;
+        unseen: number[];
+        head: number;
+        messages: Array<{ seq: number; channel: string; text: string }>;
+      };
+      expect(data.colony).toBe(colonyA.id);
+      expect(data.member).toBeNull();
+      // No convMember in colony A => no channel filtering and unseen is not
+      // computed from w-b's last_read_seq (999) in colony B.
+      expect(data.unseen).toEqual([]);
+      expect(data.messages.some((m) => m.seq === opsPost.colony_seq && m.channel === "ops" && m.text === "a-ops-post")).toBe(true);
+      expect(data.messages.some((m) => m.channel === "main" && m.text === "a-main-post")).toBe(true);
+
+      const msgQs = new URLSearchParams({
+        colonyId: colonyA.id,
+        conversationId: "sess-worker-b",
+        beforeSeq: String(data.head + 1),
+      });
+      const msgRes = await fetch(`${base}/api/colony/messages?${msgQs.toString()}`, { headers });
+      expect(msgRes.status).toBe(200);
+      const msgData = (await msgRes.json()) as {
+        colony: string;
+        messages: Array<{ seq: number; channel: string; text: string }>;
+      };
+      expect(msgData.colony).toBe(colonyA.id);
+      expect(msgData.messages.some((m) => m.seq === opsPost.colony_seq && m.channel === "ops")).toBe(true);
+      expect(msgData.messages.some((m) => m.channel === "main")).toBe(true);
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("resolves a shared session to the requested colony's member row (Bug #26)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-shared-session-"));
+    const { db, sqlite, deps } = await createTestDeps(dir);
+    const { colony: colonyA } = db.createColonyWithCoordinator({
+      title: "Shared Colony A",
+      objective: "Bug #26 shared session A",
+      coordinatorSessionId: "sess-coord-shared-a",
+      workspaceDir: dir,
+    });
+    db.createChannel(colonyA.id, "ops", "Operations", "coordinator");
+    const sharedA = db.insertMember({
+      colonyId: colonyA.id,
+      name: "w-a-shared",
+      sessionId: "sess-shared",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "shared session in colony A",
+      channels: ["main"],
+    });
+    db.addPost({
+      colonyId: colonyA.id,
+      channel: "main",
+      authorName: "coordinator",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "shared-a-main-post",
+    });
+    const opsPost = db.addPost({
+      colonyId: colonyA.id,
+      channel: "ops",
+      authorName: "coordinator",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "shared-a-ops-post",
+    });
+    db.setColonyStatus(colonyA.id, "completed");
+    // Partial unique index idx_active_member_session (WHERE state != 'killed')
+    // allows a reused session to be live in only one colony at a time, so
+    // colony A's row must be killed before colony B's row can be inserted.
+    // The resolver's listMembers(..., true) still finds the killed A row.
+    db.setMemberState(sharedA.id, "killed");
+    const { colony: colonyB } = db.createColonyWithCoordinator({
+      title: "Shared Colony B",
+      objective: "Bug #26 shared session B",
+      coordinatorSessionId: "sess-coord-shared-b",
+      workspaceDir: dir,
+    });
+    db.insertMember({
+      colonyId: colonyB.id,
+      name: "w-b-shared",
+      sessionId: "sess-shared",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "shared session in colony B (latest row globally)",
+      channels: ["main"],
+    });
+    // Precondition: a global latest-by-session lookup would pick colony B's
+    // row, which is exactly the cross-colony leak being regressed against.
+    expect(db.getLatestMemberBySession("sess-shared")?.name).toBe("w-b-shared");
+    expect(db.getLatestMemberBySession("sess-shared")?.colony_id).toBe(colonyB.id);
+
+    const handle = await startBoardServer(deps, 0);
+    const base = `http://127.0.0.1:${handle.port}`;
+    const headers = { Authorization: `Bearer ${handle.token}` };
+    try {
+      const qsA = new URLSearchParams({ colonyId: colonyA.id, conversationId: "sess-shared" });
+      const resA = await fetch(`${base}/api/colony?${qsA.toString()}`, { headers });
+      expect(resA.status).toBe(200);
+      const dataA = (await resA.json()) as {
+        colony: string;
+        member: string | null;
+        unseen: number[];
+        messages: Array<{ seq: number; channel: string; text: string }>;
+      };
+      expect(dataA.colony).toBe(colonyA.id);
+      expect(dataA.member).toBe("w-a-shared");
+      // Colony A's row only subscribes to main, so the ops post is unseen
+      // and filtered out for this member.
+      expect(dataA.unseen).toEqual([opsPost.colony_seq]);
+      expect(dataA.messages.some((m) => m.channel === "ops")).toBe(false);
+      expect(dataA.messages.some((m) => m.channel === "main")).toBe(true);
+
+      // Positive control: asking for colony B resolves colony B's row.
+      const qsB = new URLSearchParams({ colonyId: colonyB.id, conversationId: "sess-shared" });
+      const resB = await fetch(`${base}/api/colony?${qsB.toString()}`, { headers });
+      expect(resB.status).toBe(200);
+      const dataB = (await resB.json()) as { colony: string; member: string | null };
+      expect(dataB.colony).toBe(colonyB.id);
+      expect(dataB.member).toBe("w-b-shared");
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
