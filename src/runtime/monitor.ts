@@ -24,9 +24,17 @@ export function isPassAcknowledgementPost(body: string): boolean {
 }
 
 export function hasFreshVerifierPass(db: ColonyBoardDB, colonyId: string, members?: MemberRow[]): boolean {
-  const memberList = members ?? db.listMembers(colonyId, false);
   const byName = new Map<string, MemberRow>();
-  for (const m of memberList) byName.set(m.name, m);
+  // Resolve roles across ALL members including killed ones (rowid ASC, so the
+  // latest row for a name wins): a killed custom-named verifier's PASS must
+  // still count even though callers pass only live members.
+  if (typeof db.listMembers === "function") {
+    for (const m of db.listMembers(colonyId, true)) byName.set(m.name, m);
+  }
+  // Explicitly passed members (live list or test stubs) take precedence.
+  if (members) {
+    for (const m of members) byName.set(m.name, m);
+  }
 
   // Walk the board newest-first in pages until one post decides the question.
   // A single bounded window used to make an older PASS invisible behind a
@@ -45,7 +53,8 @@ export function hasFreshVerifierPass(db: ColonyBoardDB, colonyId: string, member
         if (verdict === "PASS") return true;
         continue;
       }
-      if (post.author_name === "monitor" || post.author_name === "narrator") continue;
+      if (post.author_name === "system" || post.author_name === "monitor" || post.author_name === "narrator") continue;
+      if (member?.role === "monitor" || member?.role === "narrator") continue;
       if (member?.role === "coordinator" || post.author_name === "coordinator") continue;
       if (isPassAcknowledgementPost(post.body)) continue;
       return false;

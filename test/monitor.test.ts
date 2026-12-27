@@ -479,6 +479,99 @@ describe("hasFreshVerifierPass", () => {
       board.close();
     }
   });
+
+  test("a killed custom-named verifier's PASS still counts when only live members are passed in (Bug #38)", async () => {
+    const board = await makeBoard();
+    try {
+      const qa = board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "qa-check",
+        sessionId: "sess_fresh_qa_check",
+        role: "verifier",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "verify",
+        channels: ["main"],
+      });
+      board.post("qa-check", "PASS — verified the finished work");
+      board.db.setMemberState(qa.id, "killed");
+
+      // Sanity: the live-only list really omits the killed verifier.
+      expect(board.db.listMembers(board.colony.id, false).some((m) => m.name === "qa-check")).toBe(false);
+      expect(hasFreshVerifierPass(board.db, board.colony.id, board.db.listMembers(board.colony.id, false))).toBe(true);
+      expect(hasFreshVerifierPass(board.db, board.colony.id)).toBe(true);
+    } finally {
+      board.close();
+    }
+  });
+
+  test("a system post after PASS does not invalidate it (Bug #38)", async () => {
+    const board = await makeBoard();
+    try {
+      board.post("verifier", "PASS");
+      board.post("system", "[quota] @w1 is paused: quota exhausted, auto-resume scheduled.");
+
+      expect(hasFreshVerifierPass(board.db, board.colony.id, board.db.listMembers(board.colony.id, false))).toBe(true);
+      expect(hasFreshVerifierPass(board.db, board.colony.id)).toBe(true);
+    } finally {
+      board.close();
+    }
+  });
+
+  test("custom-named monitor/narrator posts after PASS do not invalidate it, even when killed (Bug #38)", async () => {
+    const board = await makeBoard();
+    try {
+      const watchdog = board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "watchdog",
+        sessionId: "sess_fresh_watchdog",
+        role: "monitor",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "watch",
+        channels: ["main"],
+      });
+      const scribe = board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "scribe",
+        sessionId: "sess_fresh_scribe",
+        role: "narrator",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "narrate",
+        channels: ["main"],
+      });
+
+      board.post("verifier", "PASS");
+      board.post("watchdog", "[stall] colony looks idle");
+      expect(hasFreshVerifierPass(board.db, board.colony.id, board.db.listMembers(board.colony.id, false))).toBe(true);
+
+      board.post("scribe", "Overview: all tracks done, verdict PASS recorded.");
+      expect(hasFreshVerifierPass(board.db, board.colony.id, board.db.listMembers(board.colony.id, false))).toBe(true);
+
+      board.db.setMemberState(watchdog.id, "killed");
+      board.db.setMemberState(scribe.id, "killed");
+      expect(hasFreshVerifierPass(board.db, board.colony.id, board.db.listMembers(board.colony.id, false))).toBe(true);
+      expect(hasFreshVerifierPass(board.db, board.colony.id)).toBe(true);
+    } finally {
+      board.close();
+    }
+  });
+
+  test("a worker post after PASS still invalidates it when live members are passed in (Bug #38 control)", async () => {
+    const board = await makeBoard();
+    try {
+      board.post("verifier", "PASS");
+      board.post("w1", "[done] fresh work after the verdict");
+
+      expect(hasFreshVerifierPass(board.db, board.colony.id, board.db.listMembers(board.colony.id, false))).toBe(false);
+    } finally {
+      board.close();
+    }
+  });
 });
 
 describe("parseVerifierVerdict", () => {

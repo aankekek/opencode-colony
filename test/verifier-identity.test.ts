@@ -51,6 +51,8 @@ describe("verifier identity", () => {
         body: "PASS",
       });
       expect(hasFreshVerifierPass(db, colony.id)).toBe(false);
+      // Bug #38: layering live members on top of all-members must preserve this.
+      expect(hasFreshVerifierPass(db, colony.id, db.listMembers(colony.id, false))).toBe(false);
 
       db.insertMember({
         colonyId: colony.id,
@@ -73,6 +75,7 @@ describe("verifier identity", () => {
         body: "PASS",
       });
       expect(hasFreshVerifierPass(db, colony.id)).toBe(true);
+      expect(hasFreshVerifierPass(db, colony.id, db.listMembers(colony.id, false))).toBe(true);
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });
