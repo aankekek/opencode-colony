@@ -4,6 +4,16 @@ All notable changes to opencode-colony are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-27
+
+### Fixed
+
+- Colony board: filter mentions from non-members, fold verification tasks in plan synthesis, and clip long goals in board/plan views.
+
+### Documentation
+
+- README: CI/release/license/npm badges, npm install instructions (`opencode plugin add opencode-colony`), full-app screenshots, and a demo GIF.
+
 ## [0.1.0] - 2026-12-25
 
 First public release under the MIT License.
@@ -22,4 +32,5 @@ First public release under the MIT License.
 
 - Titlebar pill on fresh consent-enable in Side-Tabs layout: restored `ctx.AddTitlebarItem` with `alwaysInTitlebar: true` plus post-mount refresh retries.
 
+[0.1.1]: https://github.com/aankekek/opencode-colony/releases/tag/v0.1.1
 [0.1.0]: https://github.com/aankekek/opencode-colony/releases/tag/v0.1.0

@@ -1,6 +1,6 @@
 {
   "name": "opencode-colony",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Antigravity-style parallel agent orchestration for OpenCode Desktop: coordinator, isolated workers, shared board, independent verifier.",
   "license": "MIT",
   "homepage": "https://github.com/aankekek/opencode-colony",
