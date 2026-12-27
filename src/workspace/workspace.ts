@@ -25,6 +25,21 @@ export function isGitRepo(dir: string): boolean {
   }
 }
 
+/**
+ * Resolve the Git top-level directory for `dir` (which may be any
+ * subdirectory inside a repository), or `null` when `dir` is not inside a
+ * work tree. `git rev-parse --show-toplevel` returns forward-slash paths on
+ * Windows (e.g. `C:/Users/...`); `resolve()` normalizes them cleanly.
+ */
+export function getGitTopLevel(dir: string): string | null {
+  try {
+    const out = runGit(["rev-parse", "--show-toplevel"], dir);
+    return out ? resolve(out) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Mirrors ColonyBoardDB's pid-liveness check without exposing it as public API. */
 function isPidAlive(pid: number | null | undefined): boolean {
   if (!pid || pid <= 0) return false;
@@ -166,7 +181,41 @@ export function provisionMemberWorkspace(args: {
     if (existsSync(dir)) {
       throw new Error(`Worktree directory "${dir}" already exists for @${args.memberName}.`);
     }
-    runGit(["worktree", "add", "-b", branch!, dir, "HEAD"], args.repoRoot);
+    // Record whether the branch already exists so rollback never deletes a
+    // pre-existing branch (e.g. when failure was caused by it existing).
+    let branchPreExisted = false;
+    try {
+      runGit(["show-ref", "--verify", "--quiet", `refs/heads/${branch!}`], args.repoRoot);
+      branchPreExisted = true;
+    } catch {
+      branchPreExisted = false;
+    }
+    try {
+      runGit(["worktree", "add", "-b", branch!, dir, "HEAD"], args.repoRoot);
+    } catch (err) {
+      // Roll back partial creation: `dir` did not exist before this call (we
+      // checked above), so anything there now is ours to remove.
+      try {
+        if (existsSync(dir)) {
+          rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+        }
+      } catch {
+        // Best-effort cleanup
+      }
+      try {
+        runGit(["worktree", "prune", "--expire", "now"], args.repoRoot);
+      } catch {
+        // Best-effort cleanup
+      }
+      if (!branchPreExisted) {
+        try {
+          runGit(["branch", "-D", branch!], args.repoRoot);
+        } catch {
+          // Branch may never have been created.
+        }
+      }
+      throw err;
+    }
     return { mode: "share", dir, branch };
   }
 
@@ -183,8 +232,26 @@ export function provisionMemberWorkspace(args: {
     copyNonGitWorkspace(args.repoRoot, dir, args.dataDir, maxEntries, maxBytes);
     return { mode: "branch", dir, branch: null };
   }
-  runGit(["clone", "--dissociate", "--no-checkout", args.repoRoot, dir], args.repoRoot);
-  runGit(["checkout", "-b", branch!], dir);
+  // `repoRoot` may be a subdirectory inside a Git repo; `git clone` cannot
+  // clone a subdirectory that does not contain `.git`, so clone from the
+  // resolved top-level instead.
+  const gitRoot = getGitTopLevel(args.repoRoot) ?? args.repoRoot;
+  try {
+    runGit(["clone", "--dissociate", "--no-checkout", gitRoot, dir], args.repoRoot);
+    runGit(["checkout", "-b", branch!], dir);
+  } catch (err) {
+    // Roll back a partial clone (e.g. `checkout -b` failing on an
+    // unborn-HEAD/empty repo) so a retry is not blocked by a leftover dir.
+    // `dir` did not exist before this call (checked above).
+    try {
+      if (existsSync(dir)) {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      }
+    } catch {
+      // Best-effort cleanup
+    }
+    throw err;
+  }
   return { mode: "branch", dir, branch };
 }
 
