@@ -92,6 +92,7 @@ function createMockContext(
   const syntheticCalls: any[] = [];
   const interruptCalls: any[] = [];
   const subscribeCalls: any[] = [];
+  let registeredRpcHandlers: Record<string, (args?: Record<string, unknown>) => Promise<unknown>> | undefined;
   let seqCounter = 1;
 
   sessions.set("sess_coord", {
@@ -194,6 +195,12 @@ function createMockContext(
         };
       },
     },
+    rpc: {
+      async register(_definition: unknown, handlers: Record<string, (args?: Record<string, unknown>) => Promise<unknown>>) {
+        registeredRpcHandlers = handlers;
+        return { dispose() {} };
+      },
+    },
   };
 
   return {
@@ -207,10 +214,70 @@ function createMockContext(
     syntheticCalls,
     interruptCalls,
     subscribeCalls,
+    get registeredRpcHandlers() {
+      return registeredRpcHandlers;
+    },
   };
 }
 
 describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
+  test("static worker shell allow does not widen verifier or coordinator until runtime Turbo is enabled", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-static-shell-policy-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.email", "test@local"], { stdio: "ignore" });
+    writeFileSync(join(repoDir, "README.md"), "# Test\n");
+    execFileSync("git", ["-C", repoDir, "add", "."], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+
+    const harness = createMockContext(repoDir, dbPath, {
+      overrideShellAllow: true,
+      workerShellPolicy: "allow",
+      verifierShellPolicy: "ask",
+      coordinatorShellPolicy: "ask",
+    });
+    const cleanup = (await colonyRuntimePlugin.setup(harness.ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = harness.tools.get("colony");
+      const workerResult = JSON.parse((await colonyTool.execute(
+        { action: "add", name: "worker-shell", role: "worker", brief: "work", workspace: "inherit" },
+        { sessionID: "sess_coord" },
+      )).content);
+      const verifierResult = JSON.parse((await colonyTool.execute(
+        { action: "add", name: "verifier-shell", role: "verifier", brief: "verify", workspace: "inherit" },
+        { sessionID: "sess_coord" },
+      )).content);
+      expect(workerResult.ok).toBe(true);
+      expect(verifierResult.ok).toBe(true);
+      const workerSession = workerResult.spawned[0].session_id;
+      const verifierSession = verifierResult.spawned[0].session_id;
+
+      const shellEffect = async (sessionID: string) => {
+        const event: any = { sessionID, action: "shell", resources: ["echo test"], effect: "ask" };
+        await harness.hooks["permission.evaluate"](event);
+        return event.effect;
+      };
+      expect(await shellEffect(workerSession)).toBe("allow");
+      expect(await shellEffect(verifierSession)).toBe("ask");
+      expect(await shellEffect("sess_coord")).toBe("ask");
+
+      const workerSessionRecord = harness.sessions.get(workerSession);
+      expect(workerSessionRecord?.permissions?.find((p: any) => p.action === "shell")?.effect).toBe("allow");
+
+      expect(harness.registeredRpcHandlers).toBeDefined();
+      await harness.registeredRpcHandlers!.setAutoAllowShell({ enabled: true });
+      expect(await shellEffect(verifierSession)).toBe("allow");
+      expect(await shellEffect("sess_coord")).toBe("allow");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
   test("full lifecycle: models, add, worktree share, live model+variant switch, Review 3 gate, Board UI", async () => {
     const root = mkdtempSync(join(tmpdir(), "colony-e2e-"));
     const repoDir = join(root, "repo");

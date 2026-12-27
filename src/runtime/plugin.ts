@@ -228,7 +228,9 @@ export const colonyRuntimePlugin = Plugin.define({
     }
 
     function getEffectiveOptions(): PluginOptions {
-      return resolveEffectivePluginOptions(options, workspacePolicy);
+      return workspacePolicy.autoAllowShellOverride
+        ? resolveEffectivePluginOptions(options, workspacePolicy)
+        : options;
     }
 
     const eventDebugLogPath = join(dataDir, "events.debug.jsonl");
