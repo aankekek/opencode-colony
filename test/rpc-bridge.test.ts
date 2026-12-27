@@ -1454,6 +1454,146 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
     });
   });
 
+  test("setRoleModel coordinator fallback never switches a focused worker session", async () => {
+    const catalog = [
+      {
+        providerID: "openai",
+        id: "gpt-5.4",
+        enabled: true,
+        status: "active",
+        variants: [{ id: "high" }],
+      },
+    ];
+    const switchModelCalls: Array<Record<string, any>> = [];
+    let failCoordinatorSwitch = false;
+    const makeHandlers = (db: ColonyBoardDB, rootDir: string) =>
+      createRpcHandlers({
+        db,
+        isDbClosed: () => false,
+        ctx: {
+          model: {
+            list: async () => catalog,
+            default: async () => ({ providerID: "openai", modelID: "gpt-5.4" }),
+          },
+          session: {
+            switchModel: async (input: any) => {
+              switchModelCalls.push(input);
+            },
+          },
+        } as any,
+        getBoardUrl: () => "http://127.0.0.1:0",
+        getBoardToken: () => "tok",
+        canonicalWorkspaceRoot: rootDir,
+        roleModels: {},
+        persistRoleModels: () => {},
+        getAutoSpawnVerifier: () => true,
+        setAutoSpawnVerifier: () => {},
+        emitColonyChanged: () => {},
+        resolveWaiterAborted: () => {},
+        waitForQuiesce: async () => true,
+        pendingKillCleanup: new Map(),
+        switchMemberModelInPlace: async (_colonyId, name) => {
+          if (failCoordinatorSwitch) throw new Error("coordinator switch failed");
+          return { name, model: "openai/gpt-5.4", preserved_history: true, rerun: false };
+        },
+        beforeUninstallRuntimeDataDelete: async () => {},
+      });
+
+    // Colony with a live coordinator already on the requested spec, plus a worker.
+    const tempDirForBug25 = mkdtempSync(join(tmpdir(), "colony-bug25-"));
+    try {
+      const db = new ColonyBoardDB(await openSqliteDatabase(":memory:"), tempDirForBug25);
+      const handlers = makeHandlers(db, tempDirForBug25);
+      const { colony, coordinator } = db.createColonyWithCoordinator({
+        title: "Bug 25 colony",
+        objective: "Coordinator fallback must not leak onto worker sessions",
+        coordinatorSessionId: "sess-coord",
+        workspaceDir: tempDirForBug25,
+        model: { providerID: "openai", id: "gpt-5.4" },
+      });
+      const worker = db.insertMember({
+        colonyId: colony.id,
+        name: "w1",
+        sessionId: "sess-worker",
+        role: "worker",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: tempDirForBug25,
+        brief: "work",
+      });
+
+      // Coordinator already uses the spec: the switch loop skips it, so the
+      // pre-colony fallback must not fire on the focused worker session.
+      const alreadyOnSpec = (await handlers.setRoleModel({
+        role: "coordinator",
+        model: "openai/gpt-5.4",
+        sessionId: "sess-worker",
+      })) as { ok: boolean; switchedMembers: string[] };
+      expect(alreadyOnSpec.ok).toBe(true);
+      expect(alreadyOnSpec.switchedMembers).toEqual([]);
+      expect(switchModelCalls).toEqual([]);
+
+      // Coordinator switch fails: the fallback must still not fire on the
+      // focused worker session.
+      db.setMemberModel(coordinator.id, { providerID: "openai", id: "gpt-5.4", variant: "high" });
+      failCoordinatorSwitch = true;
+      const failedSwitch = (await handlers.setRoleModel({
+        role: "coordinator",
+        model: "openai/gpt-5.4",
+        sessionId: "sess-worker",
+      })) as { ok: boolean; switchedMembers: string[]; error?: string };
+      expect(failedSwitch.ok).toBe(false);
+      expect(failedSwitch.error).toContain("@coordinator: coordinator switch failed");
+      expect(failedSwitch.switchedMembers).toEqual([]);
+      expect(switchModelCalls).toEqual([]);
+      failCoordinatorSwitch = false;
+
+      // Completed colony: no live coordinator remains, so only the
+      // session-member gate can protect the (former) worker session.
+      db.setMemberState(worker.id, "killed");
+      db.setMemberState(coordinator.id, "killed");
+      db.setColonyStatus(colony.id, "completed");
+      const completedColony = (await handlers.setRoleModel({
+        role: "coordinator",
+        model: "openai/gpt-5.4",
+        colonyId: colony.id,
+        sessionId: "sess-worker",
+      })) as { ok: boolean; switchedMembers: string[] };
+      expect(completedColony.ok).toBe(true);
+      expect(completedColony.switchedMembers).toEqual([]);
+      expect(switchModelCalls).toEqual([]);
+      db.close();
+    } finally {
+      try {
+        rmSync(tempDirForBug25, { recursive: true, force: true });
+      } catch {}
+    }
+
+    // No colony exists and the focused session is fresh (never a member):
+    // the pre-colony fallback still switches that session to the spec.
+    switchModelCalls.length = 0;
+    const freshTempDir = mkdtempSync(join(tmpdir(), "colony-bug25-fresh-"));
+    try {
+      const freshDb = new ColonyBoardDB(await openSqliteDatabase(":memory:"), freshTempDir);
+      const freshHandlers = makeHandlers(freshDb, freshTempDir);
+      const fresh = (await freshHandlers.setRoleModel({
+        role: "coordinator",
+        model: "openai/gpt-5.4",
+        sessionId: "fresh-session",
+      })) as { ok: boolean; switchedMembers: string[] };
+      expect(fresh.ok).toBe(true);
+      expect(fresh.switchedMembers).toEqual([]);
+      expect(switchModelCalls).toEqual([
+        { sessionID: "fresh-session", model: { providerID: "openai", id: "gpt-5.4" } },
+      ]);
+      freshDb.close();
+    } finally {
+      try {
+        rmSync(freshTempDir, { recursive: true, force: true });
+      } catch {}
+    }
+  });
+
   test("completeColony syncs members.json status to completed on disk", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "colony-rpc-members-sync-"));
     const prevUserProfile = process.env.USERPROFILE;

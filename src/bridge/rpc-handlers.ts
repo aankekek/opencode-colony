@@ -621,10 +621,12 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
       const switchedMembers: string[] = [];
       const rerunMembers: string[] = [];
       const switchErrors: string[] = [];
+      let liveRoleMemberCount = 0;
       if (colony) {
         const liveRoleMembers = db
           .listMembers(colony.id, false)
           .filter((m) => m.role === roleArg);
+        liveRoleMemberCount = liveRoleMembers.length;
         for (const m of liveRoleMembers) {
           const memberSpec =
             m.model_provider && m.model_id
@@ -651,7 +653,23 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         }
       }
 
-      if (roleArg === "coordinator" && switchedMembers.length === 0 && sessionIdArg) {
+      // Pre-colony fallback: switch the focused session itself only when no
+      // live coordinator exists (so an already-on-spec or failed coordinator
+      // switch above cannot leak onto the focused session) and the focused
+      // session is not a non-coordinator member session. Checking the latest
+      // member row in addition to the active one also covers killed members
+      // and members of a completed colony, while a fresh (never-a-member)
+      // session — and a coordinator session — still switch as before.
+      const sessionMember = sessionIdArg
+        ? (db.getActiveMemberBySession(sessionIdArg) ?? db.getLatestMemberBySession(sessionIdArg))
+        : undefined;
+      const shouldSwitchFocusedSession =
+        roleArg === "coordinator" &&
+        liveRoleMemberCount === 0 &&
+        switchedMembers.length === 0 &&
+        Boolean(sessionIdArg) &&
+        (!sessionMember || sessionMember.role === "coordinator");
+      if (shouldSwitchFocusedSession && sessionIdArg) {
         await ctx.session
           .switchModel({
             sessionID: sessionIdArg,
