@@ -341,6 +341,7 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       expect(JSON.parse(readFileSync(policyPath, "utf8"))).toEqual({
         autoAllowShell: false,
         autoSpawnMonitor: false,
+        autoSpawnVerifier: true,
       });
       expect(await autoAllowShellFor(harness1)).toBe(false);
       expect(await shellEffectFor(harness1, workerSession)).toBe("ask");

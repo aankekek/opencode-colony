@@ -116,7 +116,6 @@ export const colonyRuntimePlugin = Plugin.define({
         : 10;
     const debugEvents = options.debugEvents ?? false;
     const debugHooks = options.debugHooks ?? false;
-    let autoSpawnVerifier = options.autoSpawnVerifier !== false;
 
     const repoHash = createHash("sha256")
       .update(IS_WINDOWS ? canonicalWorkspaceRoot.toLowerCase() : canonicalWorkspaceRoot)
@@ -191,6 +190,7 @@ export const colonyRuntimePlugin = Plugin.define({
       // opts out, and a persisted workspace-policy.json value always wins.
       autoAllowShell: options.overrideShellAllow !== false,
       autoSpawnMonitor: options.autoSpawnMonitor === true,
+      autoSpawnVerifier: options.autoSpawnVerifier !== false,
     };
     try {
       if (existsSync(workspacePolicyPath)) {
@@ -204,6 +204,9 @@ export const colonyRuntimePlugin = Plugin.define({
           if (typeof rec.autoSpawnMonitor === "boolean") {
             workspacePolicy.autoSpawnMonitor = rec.autoSpawnMonitor;
           }
+          if (typeof rec.autoSpawnVerifier === "boolean") {
+            workspacePolicy.autoSpawnVerifier = rec.autoSpawnVerifier;
+          }
         }
       }
     } catch {
@@ -215,6 +218,7 @@ export const colonyRuntimePlugin = Plugin.define({
       const persisted = {
         autoAllowShell: workspacePolicy.autoAllowShell,
         autoSpawnMonitor: workspacePolicy.autoSpawnMonitor,
+        autoSpawnVerifier: workspacePolicy.autoSpawnVerifier !== false,
       };
       try {
         writeFileSync(tmpPath, JSON.stringify(persisted, null, 2), "utf8");
@@ -737,7 +741,7 @@ export const colonyRuntimePlugin = Plugin.define({
 
     const wake = createWakeController({
       db,
-      getAutoSpawnVerifier: () => autoSpawnVerifier,
+      getAutoSpawnVerifier: () => workspacePolicy.autoSpawnVerifier !== false,
       waiters,
       promptSession: (args) => ctx.session.prompt(args),
       emitColonyChanged,
@@ -1267,9 +1271,10 @@ export const colonyRuntimePlugin = Plugin.define({
         canonicalWorkspaceRoot,
         roleModels,
         persistRoleModels,
-        getAutoSpawnVerifier: () => autoSpawnVerifier,
+        getAutoSpawnVerifier: () => workspacePolicy.autoSpawnVerifier !== false,
         setAutoSpawnVerifier: (enabled) => {
-          autoSpawnVerifier = enabled;
+          workspacePolicy.autoSpawnVerifier = enabled;
+          persistWorkspacePolicy();
         },
         getAutoAllowShell: () => workspacePolicy.autoAllowShell,
         setAutoAllowShell,

@@ -2337,6 +2337,7 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
         expect(JSON.parse(readFileSync(policyPath, "utf8"))).toEqual({
           autoAllowShell: false,
           autoSpawnMonitor: false,
+          autoSpawnVerifier: true,
         });
 
         const downgraded = sessionUpdates.find((u) => u.sessionID === "coord-sess-override") as {

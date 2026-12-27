@@ -29,6 +29,7 @@ export interface ModelSelection {
 export interface WorkspaceRuntimePolicy {
   autoAllowShell: boolean;
   autoSpawnMonitor: boolean;
+  autoSpawnVerifier?: boolean;
   /** True when autoAllowShell was explicitly persisted in workspace-policy.json or toggled via RPC. */
   autoAllowShellOverride?: boolean;
 }

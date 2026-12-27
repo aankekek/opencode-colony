@@ -2951,6 +2951,56 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
     }
   });
 
+  test("autoSpawnVerifier persists to workspace-policy.json across plugin restarts", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-auto-verifier-"));
+    const repoDir = join(root, "repo");
+    const dataDir = join(root, "data");
+    const dbPath = join(dataDir, "board.db");
+    const policyPath = join(dataDir, "workspace-policy.json");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    // Phase 1: default true -> toggle false -> persisted to workspace-policy.json
+    const h1 = createHarness(repoDir, dbPath);
+    const cleanup1 = (await colonyRuntimePlugin.setup(h1.ctx)) as () => Promise<void>;
+    try {
+      const handlers = (h1.ctx as any)._rpcHandlers;
+      expect((await handlers.getRoleConfig({})).autoSpawnVerifier).toBe(true);
+
+      const setOff = await handlers.setAutoSpawnVerifier({ enabled: false });
+      expect(setOff).toEqual({ ok: true, autoSpawnVerifier: false });
+
+      expect(existsSync(policyPath)).toBe(true);
+      const savedPolicy = JSON.parse(readFileSync(policyPath, "utf8")) as {
+        autoAllowShell: boolean;
+        autoSpawnMonitor: boolean;
+        autoSpawnVerifier: boolean;
+      };
+      expect(savedPolicy.autoSpawnVerifier).toBe(false);
+    } finally {
+      await cleanup1();
+    }
+
+    // Phase 2: fresh plugin instance loads persisted false value
+    const h2 = createHarness(repoDir, dbPath);
+    const cleanup2 = (await colonyRuntimePlugin.setup(h2.ctx)) as () => Promise<void>;
+    try {
+      const handlers = (h2.ctx as any)._rpcHandlers;
+      expect((await handlers.getRoleConfig({})).autoSpawnVerifier).toBe(false);
+
+      const setOn = await handlers.setAutoSpawnVerifier({ enabled: true });
+      expect(setOn).toEqual({ ok: true, autoSpawnVerifier: true });
+      const savedPolicy = JSON.parse(readFileSync(policyPath, "utf8")) as {
+        autoSpawnVerifier: boolean;
+      };
+      expect(savedPolicy.autoSpawnVerifier).toBe(true);
+    } finally {
+      await cleanup2();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
   test("autoSpawnMonitor defaults to false and auto-spawns @monitor on first worker add when enabled via setAutoSpawnMonitor", async () => {
     const root = mkdtempSync(join(tmpdir(), "colony-auto-monitor-"));
     const repoDir = join(root, "repo");

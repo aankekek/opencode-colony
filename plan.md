@@ -115,7 +115,7 @@
     - **Details:** `plugin.ts` defaults `stallTimeoutMs` to `180_000` (3 min), but passes `options.stallTimeoutMs ?? 120_000` (2 min) to `startBoardServer`, causing the Web Overview `systemAttention` banner to flag workers as stalled 60 seconds before the stall monitor acts.
     - **Fix:** Pass the resolved `stallTimeoutMs` variable directly to `startBoardServer`.
 
-20. **`autoSpawnVerifier` Desktop GUI toggle is not persisted across restarts**
+20. [x] **`autoSpawnVerifier` Desktop GUI toggle is not persisted across restarts**
     - **Location:** [src/runtime/plugin.ts](src/runtime/plugin.ts#L119), [src/runtime/plugin.ts](src/runtime/plugin.ts#L1271), [src/types.ts](src/types.ts#L24).
     - **Details:** Unlike `autoAllowShell` and `autoSpawnMonitor` (persisted in `workspace-policy.json`), `setAutoSpawnVerifier` mutates only an in-memory boolean that resets on reload/restart.
     - **Fix:** Persist `autoSpawnVerifier` in `WorkspaceRuntimePolicy` (`workspace-policy.json`).
