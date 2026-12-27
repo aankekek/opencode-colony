@@ -51,7 +51,7 @@ const MAX_BODY_BYTES = 65_536;
 const MAX_NARRATOR_FRAMES = 16;
 const NARRATOR_FRAME_TTL_MS = 30_000;
 const MAX_NARRATOR_FRAME_BYTES = 256 * 1024;
-const DEFAULT_STALL_TIMEOUT_MS = 120_000;
+const DEFAULT_STALL_TIMEOUT_MS = 180_000;
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ASSETS_DIR = join(__dirname, "..", "..", "assets", "colony_board");
 

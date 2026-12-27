@@ -110,7 +110,7 @@
     - **Details:** `unread: Math.max(0, head - m.last_read_seq)` counts posts on channels the member is not subscribed to as well as the member's own posts. Meanwhile, `state === "stopped"` (set on `session.execution.interrupted`) lacks an entry in `STATUS_LABEL` and falls through as `"waiting"` in `hive.js`.
     - **Fix:** Compute `unread` over subscribed channels excluding self-authored posts, and add explicit `"stopped"` labels/badges in `app.js`, `hive.js`, and `styles.css`.
 
-19. **`stallTimeoutMs` default mismatch (`180_000` in runtime/monitor vs. `120_000` in Board server) triggers premature "stuck" alerts in Overview**
+19. [x] **`stallTimeoutMs` default mismatch (`180_000` in runtime/monitor vs. `120_000` in Board server) triggers premature "stuck" alerts in Overview**
     - **Location:** [src/runtime/plugin.ts](src/runtime/plugin.ts#L104), [src/runtime/plugin.ts](src/runtime/plugin.ts#L1374).
     - **Details:** `plugin.ts` defaults `stallTimeoutMs` to `180_000` (3 min), but passes `options.stallTimeoutMs ?? 120_000` (2 min) to `startBoardServer`, causing the Web Overview `systemAttention` banner to flag workers as stalled 60 seconds before the stall monitor acts.
     - **Fix:** Pass the resolved `stallTimeoutMs` variable directly to `startBoardServer`.

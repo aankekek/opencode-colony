@@ -699,6 +699,80 @@ describe("board-server", () => {
     }
   });
 
+  test("default stallTimeoutMs is 180_000: 150s idle worker is not flagged, >180s idle worker is flagged", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-stall-default-"));
+    const { db, sqlite, deps } = await createTestDeps(dir);
+    delete deps.stallTimeoutMs;
+
+    const { colony } = db.createColonyWithCoordinator({
+      title: "Default Stall Timeout Colony",
+      objective: "Verify 180s default stallTimeoutMs in Overview",
+      coordinatorSessionId: "sess-coord",
+      workspaceDir: dir,
+    });
+    const wIdle150 = db.insertMember({
+      colonyId: colony.id,
+      name: "w-150s",
+      sessionId: "sess-150",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "150s idle worker",
+      channels: ["main"],
+    });
+    const wIdle185 = db.insertMember({
+      colonyId: colony.id,
+      name: "w-185s",
+      sessionId: "sess-185",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "185s idle worker",
+      channels: ["main"],
+    });
+
+    const now = Date.now();
+    sqlite
+      .prepare(`UPDATE members SET state = 'working', last_active_at = ? WHERE id = ?`)
+      .run(now - 150_000, wIdle150.id);
+    sqlite
+      .prepare(`UPDATE members SET state = 'working', last_active_at = ? WHERE id = ?`)
+      .run(now - 185_000, wIdle185.id);
+
+    const handle = await startBoardServer(deps, 0);
+    const headers = { Authorization: `Bearer ${handle.token}` };
+    try {
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/colony`, { headers });
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as {
+        systemAttention: Array<{
+          id: string;
+          member: string;
+          kind: string;
+          detail: string;
+          text: string;
+          conversation_id: string;
+        }>;
+      };
+      expect(data.systemAttention).toEqual([
+        {
+          id: "sys-w-185s-stuck",
+          member: "w-185s",
+          kind: "stuck",
+          detail: "Working without activity for over 3m",
+          text: "Working without activity for over 3m",
+          conversation_id: "sess-185",
+        },
+      ]);
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("supports omitRaw=1 on /api/colony and authenticated lazy /api/colony/raw", async () => {
     const dir = mkdtempSync(join(tmpdir(), "colony-board-raw-"));
     const { db, sqlite, deps } = await createTestDeps(dir);

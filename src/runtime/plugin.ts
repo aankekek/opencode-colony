@@ -1411,7 +1411,7 @@ export const colonyRuntimePlugin = Plugin.define({
               persistRoleModels();
             },
             getRoleModelDefaults: () => ({ ...roleModels }),
-            stallTimeoutMs: options.stallTimeoutMs ?? 120_000,
+            stallTimeoutMs,
             workspaceRoot: canonicalWorkspaceRoot,
           },
           options.boardPort ?? 0,
