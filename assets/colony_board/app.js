@@ -2620,6 +2620,7 @@
     timer: 0,        // watchdog for `awaiting`
     failed: null,    // {htmlKey, reason}: plain view until view.html changes
     spent: false,    // a gated action already used the current user activation
+    seq: 0,          // invalidates narrator-frame uploads after teardown or replacement
   };
 
   function themeTokens() {
@@ -2665,14 +2666,17 @@
   }
 
   // Builds the frame when view.html changed; otherwise sends changed data.
-  function frameSync() {
+  async function frameSync() {
     const view = state.snap.view;
-    if (frame.el && frame.htmlKey === view.htmlKey) {
-      postData();
+    if (frame.htmlKey === view.htmlKey) {
+      if (frame.el) postData();
       return;
     }
     frameTeardown();
+    const seq = ++frame.seq;
+    const targetHtmlKey = view.htmlKey;
     const payload = framePayload();
+    const html = buildSrcdoc(view.html, payload);
     const f = document.createElement('iframe');
     f.setAttribute('sandbox', 'allow-scripts');
     f.setAttribute('referrerpolicy', 'no-referrer');
@@ -2690,16 +2694,33 @@
         frameFail('it navigated away');
       }
     });
-    f.srcdoc = buildSrcdoc(view.html, payload);
     frame.el = f;
-    frame.htmlKey = view.htmlKey;
+    // Mark the key before the request so polling cannot upload it twice.
+    frame.htmlKey = targetHtmlKey;
     frame.loads = 0;
     frame.ready = false;
     frame.sent = JSON.stringify(payload);
-    $('ov-frame').replaceChildren(f);
+    try {
+      const response = await fetch('/api/narrator-frame', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ html }),
+      });
+      if (!response.ok) throw new Error(`upload returned HTTP ${response.status}`);
+      const result = await response.json();
+      if (seq !== frame.seq || !state.snap || state.snap.view?.htmlKey !== targetHtmlKey) return;
+      if (!result?.ok || typeof result.id !== 'string') throw new Error('upload returned an invalid frame id');
+      f.src = '/api/narrator-frame/' + encodeURIComponent(result.id);
+      $('ov-frame').replaceChildren(f);
+    } catch (err) {
+      if (seq === frame.seq && state.snap?.view?.htmlKey === targetHtmlKey) {
+        frameFail(err instanceof Error ? err.message : 'upload failed');
+      }
+    }
   }
 
   function frameTeardown() {
+    frame.seq++;
     clearTimeout(frame.timer);
     frame.awaiting = '';
     if (frame.el) frame.el.remove();

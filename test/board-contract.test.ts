@@ -242,6 +242,68 @@ describe("board snapshot contract", () => {
     }
   });
 
+  test("serves narrator frames with a strict per-frame CSP and single-use ids", async () => {
+    const board = await makeBoard();
+    try {
+      const base = `http://127.0.0.1:${board.handle.port}`;
+      const unauthenticated = await fetch(`${base}/api/narrator-frame`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ html: "<p>narrator</p>" }),
+      });
+      expect(unauthenticated.status).toBe(401);
+
+      const auth = { Authorization: `Bearer ${board.handle.token}` };
+      const unsupported = await fetch(`${base}/api/narrator-frame`, {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "text/plain" },
+        body: JSON.stringify({ html: "<p>narrator</p>" }),
+      });
+      expect(unsupported.status).toBe(415);
+
+      const oversized = await fetch(`${base}/api/narrator-frame`, {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ html: "x".repeat(256 * 1024) }),
+      });
+      expect(oversized.status).toBe(413);
+
+      const created = await fetch(`${base}/api/narrator-frame`, {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ html: "<script>ready()</script>" }),
+      });
+      expect(created.status).toBe(200);
+      const result = await created.json() as { ok: boolean; id: string };
+      expect(result.ok).toBe(true);
+      expect(result.id).toMatch(/^[a-f0-9]{32}$/);
+
+      const frame = await fetch(`${base}/api/narrator-frame/${result.id}`);
+      expect(frame.status).toBe(200);
+      expect(await frame.text()).toBe("<script>ready()</script>");
+      const csp = frame.headers.get("content-security-policy") ?? "";
+      expect(csp).toContain("default-src 'none'");
+      expect(csp).toContain("script-src 'unsafe-inline'");
+      expect(csp).not.toContain("script-src 'self'");
+      expect(frame.headers.get("cache-control")).toBe("no-store");
+      expect(frame.headers.get("referrer-policy")).toBe("no-referrer");
+      expect(frame.headers.get("x-content-type-options")).toBe("nosniff");
+
+      const repeated = await fetch(`${base}/api/narrator-frame/${result.id}`);
+      expect(repeated.status).toBe(404);
+
+      const root = await fetch(`${base}/`);
+      expect(root.status).toBe(200);
+      expect(root.headers.get("content-security-policy")).toContain("script-src 'self'");
+
+      const app = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "assets", "colony_board", "app.js"), "utf8");
+      expect(app).toContain("f.src = '/api/narrator-frame/'");
+      expect(app).not.toContain("f.srcdoc =");
+    } finally {
+      await board.close();
+    }
+  });
+
   test("returns SQLite plan tasks with exact count, labels, status, and assignee", async () => {
     const board = await makeBoard();
     try {

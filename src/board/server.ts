@@ -47,6 +47,9 @@ export interface BoardServerHandle {
 }
 
 const MAX_BODY_BYTES = 65_536;
+const MAX_NARRATOR_FRAMES = 16;
+const NARRATOR_FRAME_TTL_MS = 30_000;
+const MAX_NARRATOR_FRAME_BYTES = 256 * 1024;
 const DEFAULT_STALL_TIMEOUT_MS = 120_000;
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ASSETS_DIR = join(__dirname, "..", "..", "assets", "colony_board");
@@ -71,6 +74,11 @@ const CSP_HEADER = [
   "connect-src 'self'",
   "frame-src 'self' blob: data:",
 ].join("; ");
+
+const NARRATOR_FRAME_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+  "img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; " +
+  "form-action 'none'; base-uri 'none'";
 
 // Applied to every response (JSON, preload.js, static assets, 404s, auth failures).
 // The bootstrap URL carries `?token=` once; it is exchanged for an HttpOnly
@@ -159,6 +167,21 @@ async function readBodyJson(req: IncomingMessage): Promise<Record<string, unknow
     total += buf.length;
     if (total > MAX_BODY_BYTES) {
       throw new HttpError(413, "Payload too large (max 64 KB)");
+    }
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+}
+
+async function readNarratorFrameJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > MAX_NARRATOR_FRAME_BYTES) {
+      throw new HttpError(413, "Payload too large (max 256 KB)");
     }
     chunks.push(buf);
   }
@@ -320,6 +343,7 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
   let actualPort = port;
   let dead = false;
   const openSockets = new Set<Socket>();
+  const narratorFrames = new Map<string, { html: string; expiresAt: number }>();
 
   const server: Server = createServer(async (req, res) => {
     try {
@@ -331,6 +355,52 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
       }
 
       const reqUrl = new URL(req.url ?? "/", `http://127.0.0.1:${actualPort}`);
+
+      if (req.method === "POST" && reqUrl.pathname === "/api/narrator-frame") {
+        if (!hasValidAuth(req, token)) {
+          return sendJson(res, 401, { ok: false, error: "Unauthorized" });
+        }
+        const contentType = req.headers["content-type"] ?? "";
+        if (!contentType.toLowerCase().startsWith("application/json")) {
+          return sendJson(res, 415, { ok: false, error: "Content-Type must be application/json" });
+        }
+        const body = await readNarratorFrameJson(req);
+        if (typeof body.html !== "string") {
+          return sendJson(res, 400, { ok: false, error: "html must be a string" });
+        }
+        const now = Date.now();
+        for (const [id, entry] of narratorFrames) {
+          if (entry.expiresAt <= now) narratorFrames.delete(id);
+        }
+        if (narratorFrames.size >= MAX_NARRATOR_FRAMES) {
+          const oldest = narratorFrames.keys().next().value;
+          if (oldest !== undefined) narratorFrames.delete(oldest);
+        }
+        const id = randomBytes(16).toString("hex");
+        narratorFrames.set(id, { html: body.html, expiresAt: now + NARRATOR_FRAME_TTL_MS });
+        return sendJson(res, 200, { ok: true, id });
+      }
+
+      const narratorFrameMatch = req.method === "GET" && reqUrl.pathname.match(/^\/api\/narrator-frame\/([a-f0-9]{32})$/);
+      if (narratorFrameMatch) {
+        const id = narratorFrameMatch[1];
+        const entry = narratorFrames.get(id);
+        narratorFrames.delete(id);
+        if (!entry || entry.expiresAt <= Date.now()) {
+          res.writeHead(404, BASE_RESPONSE_HEADERS);
+          res.end("Not found");
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": NARRATOR_FRAME_CSP,
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(entry.html);
+        return;
+      }
 
       // Token exchange: the URL the plugin hands out carries ?token=. For a
       // top-level navigation (a browser tab) swap it for an HttpOnly
@@ -780,6 +850,7 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
       });
       server.on("close", () => {
         dead = true;
+        narratorFrames.clear();
       });
       resolve();
     });
@@ -794,6 +865,7 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
     isAlive: () => !dead,
     close: () => {
       dead = true;
+      narratorFrames.clear();
       for (const socket of openSockets) {
         try {
           socket.destroy();
