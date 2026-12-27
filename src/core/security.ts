@@ -395,10 +395,10 @@ export function extractTargetPaths(toolName: string, input: unknown): string[] {
             ? obj.diff
             : "";
     if (patchText) {
-      const headerRe = /^(?:\*\*\* (?:Update|Add|Delete) File: |\+\+\+ b\/|--- a\/)(.+)$/gm;
+      const headerRe = /^(?:\*\*\* (?:(?:Update|Add|Delete) File|Move to): |\+\+\+ b\/|--- a\/|rename (?:from|to) )(.+)$/gm;
       let m: RegExpExecArray | null;
       while ((m = headerRe.exec(patchText)) !== null) {
-        const candidate = m[1]?.trim();
+        const candidate = m[1]?.split("\t")[0]?.trim();
         if (candidate && candidate !== "/dev/null") paths.add(candidate);
       }
     }

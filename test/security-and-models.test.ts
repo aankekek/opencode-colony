@@ -259,6 +259,27 @@ describe("security & path/glob validation", () => {
     expect(extractTargetPaths("batch", { files: ["1.ts", "2.ts"] })).toEqual(["1.ts", "2.ts"]);
   });
 
+  test("extractTargetPaths includes apply_patch move destinations and git rename paths (SEC-H3)", () => {
+    for (const destination of ["locked/b.ts", ".git/hooks/pre-commit", "../../outside.txt"]) {
+      expect(
+        extractTargetPaths("apply_patch", {
+          patch: `*** Update File: owned/a.ts\n*** Move to: ${destination}\n`,
+        }),
+      ).toEqual(["owned/a.ts", destination]);
+    }
+
+    expect(
+      extractTargetPaths("apply_patch", {
+        patch: "diff --git a/src/a.ts b/src/b.ts\nrename from src/a.ts\nrename to src/b.ts\n",
+      }),
+    ).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(
+      extractTargetPaths("apply_patch", {
+        patch: "--- a/src/file.ts\n+++ b/src/file.ts\t2026-01-01 00:00:00\n",
+      }),
+    ).toEqual(["src/file.ts"]);
+  });
+
   test("tightenEffect never weakens deny or ask", () => {
     expect(tightenEffect("deny", "allow")).toBe("deny");
     expect(tightenEffect("ask", "allow")).toBe("ask");
