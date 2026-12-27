@@ -44,6 +44,7 @@ export interface ColonyToolsDeps {
   pendingKillCleanup: Map<string, PendingKillCleanupEntry>;
   getBoardUrl: () => string;
   emitColonyChanged: (event: ColonyChangedEvent) => void;
+  colonyAddLocks: Map<string, Promise<unknown>>;
   ensureCoordinator: (sessionId: string, title?: string) => Promise<{ colonyId: string; coordinator: MemberRow }>;
   spawnSingleMember: (args: {
     colonyId: string;
@@ -432,113 +433,141 @@ export async function registerColonyTools(
               error: `task_ids has ${uniqueTaskIds.length} unique id(s) but ${requested} member(s) will be spawned; provide exactly one id per member (or spawn 1 worker to group multiple ids).`,
             });
           }
-          const activeWorkersBefore = db
-            .listMembers(colonyId, false)
-            .filter((m) => m.role === "worker" && m.track_status === "open");
-          if (role === "worker" && activeWorkersBefore.length + requested > cap) {
-            return toolJson({
-              ok: false,
-              error: `Worker cap ${cap} reached (${activeWorkersBefore.length} active + ${requested} requested). Group units or finish tracks first.`,
-              workers: activeWorkersBefore.length,
-              cap,
-            });
-          }
+          const prev = deps.colonyAddLocks.get(colonyId) ?? Promise.resolve();
+          const next = prev.catch(() => {}).then(async () => {
+            const activeWorkersBefore = db
+              .listMembers(colonyId, false)
+              .filter((m) => m.role === "worker" && m.track_status === "open");
+            if (role === "worker" && activeWorkersBefore.length + requested > cap) {
+              return toolJson({
+                ok: false,
+                error: `Worker cap ${cap} reached (${activeWorkersBefore.length} active + ${requested} requested). Group units or finish tracks first.`,
+                workers: activeWorkersBefore.length,
+                cap,
+              });
+            }
 
-          // Resolve which plan units this add owns before spawning anything.
-          const planTasks = db.listTasks(colonyId);
-          let unitByIndex: ColonyTaskRow[][] = [];
-          if (uniqueTaskIds) {
-            const byId = new Map(planTasks.map((t) => [t.id, t]));
-            const missing = uniqueTaskIds.filter((id) => !byId.has(id));
-            if (missing.length > 0) {
-              return toolJson({
-                ok: false,
-                error: `task_ids not found in this colony's plan: ${missing.join(", ")}.`,
-              });
-            }
-            const unavailable = uniqueTaskIds.filter((id) => byId.get(id)!.status !== "open");
-            if (unavailable.length > 0) {
-              return toolJson({
-                ok: false,
-                error: `task_ids already taken: ${unavailable
-                  .map((id) => `${id} (${byId.get(id)!.status})`)
-                  .join(", ")}.`,
-              });
-            }
-            if (requested === 1) {
-              unitByIndex = [uniqueTaskIds.map((id) => byId.get(id)!)];
-            } else {
-              unitByIndex = uniqueTaskIds.map((id) => [byId.get(id)!]);
-            }
-          } else if (planTasks.length > 0 && role === "worker" && caller.role === "coordinator") {
-            const openTasks = planTasks.filter((t) => t.status === "open");
-            if (openTasks.length < requested) {
-              return toolJson({
-                ok: false,
-                error: `Plan has ${openTasks.length} open unit(s); spawning ${requested} worker(s) would leave some without a unit. Reduce the batch, add units, or spawn without a plan.`,
-              });
-            }
-            unitByIndex = openTasks.slice(0, requested).map((t) => [t]);
-          }
-          const briefFor = (index: number): string => {
-            if (tasks && typeof tasks[index] === "string") {
-              return `${brief}\n\nAssigned slice: ${tasks[index]}`;
-            }
-            const units = unitByIndex[index] ?? [];
-            if (units.length === 1) return `${brief}\n\nAssigned unit: ${units[0].label}`;
-            if (units.length > 1) {
-              return `${brief}\n\nAssigned units:\n${units.map((u) => `- ${u.label}`).join("\n")}`;
-            }
-            return brief;
-          };
-
-          const spawned: Array<{ name: string; session_id: string; model: string; workspace: string }> = [];
-          const spawnedMembers: MemberRow[] = [];
-          try {
-            if (count && count > 1) {
-              const wsMode = effectiveWorkspace ?? "inherit";
-              const globs = (input.owned_globs as string[] | undefined) ?? [];
-              if (globs.length > 0 && wsMode === "inherit") {
+            // Resolve which plan units this add owns before spawning anything.
+            const planTasks = db.listTasks(colonyId);
+            let unitByIndex: ColonyTaskRow[][] = [];
+            if (uniqueTaskIds) {
+              const byId = new Map(planTasks.map((t) => [t.id, t]));
+              const missing = uniqueTaskIds.filter((id) => !byId.has(id));
+              if (missing.length > 0) {
                 return toolJson({
                   ok: false,
-                  error:
-                    "Cannot assign identical owned_globs to multiple inherit-mode shards; spawn individually with disjoint owned_globs or use workspace:'share'.",
+                  error: `task_ids not found in this colony's plan: ${missing.join(", ")}.`,
                 });
               }
-              for (let i = 0; i < count; i++) {
-                const sliceBriefBytes = Buffer.byteLength(briefFor(i), "utf8");
-                if (sliceBriefBytes > MAX_BRIEF_BYTES) {
-                  return toolJson({
-                    ok: false,
-                    error: `brief too large; post a summary and write details to a file (${sliceBriefBytes} bytes, limit ${MAX_BRIEF_BYTES})`,
-                  });
-                }
-                const shardName = validateMemberName(`${baseName}-${i + 1}`, role);
-                const existing = db.getMemberByName(colonyId, shardName);
-                if (existing) {
-                  return toolJson({
-                    ok: false,
-                    error: `Member @${shardName} already exists in colony ${colonyId} (state: ${existing.state}).`,
-                  });
-                }
+              const unavailable = uniqueTaskIds.filter((id) => byId.get(id)!.status !== "open");
+              if (unavailable.length > 0) {
+                return toolJson({
+                  ok: false,
+                  error: `task_ids already taken: ${unavailable
+                    .map((id) => `${id} (${byId.get(id)!.status})`)
+                    .join(", ")}.`,
+                });
               }
-              const normalizedPrefix = normalizeHandle(baseName);
-              for (let i = 0; i < count; i++) {
-                const sliceBrief = briefFor(i);
+              if (requested === 1) {
+                unitByIndex = [uniqueTaskIds.map((id) => byId.get(id)!)];
+              } else {
+                unitByIndex = uniqueTaskIds.map((id) => [byId.get(id)!]);
+              }
+            } else if (planTasks.length > 0 && role === "worker" && caller.role === "coordinator") {
+              const openTasks = planTasks.filter((t) => t.status === "open");
+              if (openTasks.length < requested) {
+                return toolJson({
+                  ok: false,
+                  error: `Plan has ${openTasks.length} open unit(s); spawning ${requested} worker(s) would leave some without a unit. Reduce the batch, add units, or spawn without a plan.`,
+                });
+              }
+              unitByIndex = openTasks.slice(0, requested).map((t) => [t]);
+            }
+            const briefFor = (index: number): string => {
+              if (tasks && typeof tasks[index] === "string") {
+                return `${brief}\n\nAssigned slice: ${tasks[index]}`;
+              }
+              const units = unitByIndex[index] ?? [];
+              if (units.length === 1) return `${brief}\n\nAssigned unit: ${units[0].label}`;
+              if (units.length > 1) {
+                return `${brief}\n\nAssigned units:\n${units.map((u) => `- ${u.label}`).join("\n")}`;
+              }
+              return brief;
+            };
+
+            const spawned: Array<{ name: string; session_id: string; model: string; workspace: string }> = [];
+            const spawnedMembers: MemberRow[] = [];
+            try {
+              if (count && count > 1) {
+                const wsMode = effectiveWorkspace ?? "inherit";
+                const globs = (input.owned_globs as string[] | undefined) ?? [];
+                if (globs.length > 0 && wsMode === "inherit") {
+                  return toolJson({
+                    ok: false,
+                    error:
+                      "Cannot assign identical owned_globs to multiple inherit-mode shards; spawn individually with disjoint owned_globs or use workspace:'share'.",
+                  });
+                }
+                for (let i = 0; i < count; i++) {
+                  const sliceBriefBytes = Buffer.byteLength(briefFor(i), "utf8");
+                  if (sliceBriefBytes > MAX_BRIEF_BYTES) {
+                    return toolJson({
+                      ok: false,
+                      error: `brief too large; post a summary and write details to a file (${sliceBriefBytes} bytes, limit ${MAX_BRIEF_BYTES})`,
+                    });
+                  }
+                  const shardName = validateMemberName(`${baseName}-${i + 1}`, role);
+                  const existing = db.getMemberByName(colonyId, shardName);
+                  if (existing) {
+                    return toolJson({
+                      ok: false,
+                      error: `Member @${shardName} already exists in colony ${colonyId} (state: ${existing.state}).`,
+                    });
+                  }
+                }
+                const normalizedPrefix = normalizeHandle(baseName);
+                for (let i = 0; i < count; i++) {
+                  const sliceBrief = briefFor(i);
+                  const m = await deps.spawnSingleMember({
+                    colonyId,
+                    caller,
+                    name: `${baseName}-${i + 1}`,
+                    role,
+                    brief: sliceBrief,
+                    model: input.model as string | undefined,
+                    variant: input.variant as string | undefined,
+                    workspace: effectiveWorkspace,
+                    fork: input.fork as string | undefined,
+                    channels: effectiveChannels,
+                    ownedGlobs: input.owned_globs as string[] | undefined,
+                    groupPrefix: normalizedPrefix,
+                    ...(!tasks ? { shard: { index: i + 1, total: count, groupPrefix: normalizedPrefix } } : {}),
+                  });
+                  spawnedMembers.push(m);
+                  spawned.push({
+                    name: m.name,
+                    session_id: m.session_id,
+                    model: formatModelSpec(
+                      m.model_provider && m.model_id
+                        ? { providerID: m.model_provider, id: m.model_id, variant: m.model_variant ?? undefined }
+                        : undefined,
+                    ),
+                    workspace: m.workspace_mode,
+                  });
+                }
+              } else {
                 const m = await deps.spawnSingleMember({
                   colonyId,
                   caller,
-                  name: `${baseName}-${i + 1}`,
+                  name: baseName,
                   role,
-                  brief: sliceBrief,
+                  brief: briefFor(0),
                   model: input.model as string | undefined,
                   variant: input.variant as string | undefined,
                   workspace: effectiveWorkspace,
                   fork: input.fork as string | undefined,
                   channels: effectiveChannels,
                   ownedGlobs: input.owned_globs as string[] | undefined,
-                  groupPrefix: normalizedPrefix,
-                  ...(!tasks ? { shard: { index: i + 1, total: count, groupPrefix: normalizedPrefix } } : {}),
                 });
                 spawnedMembers.push(m);
                 spawned.push({
@@ -552,77 +581,71 @@ export async function registerColonyTools(
                   workspace: m.workspace_mode,
                 });
               }
-            } else {
-              const m = await deps.spawnSingleMember({
-                colonyId,
-                caller,
-                name: baseName,
-                role,
-                brief: briefFor(0),
-                model: input.model as string | undefined,
-                variant: input.variant as string | undefined,
-                workspace: effectiveWorkspace,
-                fork: input.fork as string | undefined,
-                channels: effectiveChannels,
-                ownedGlobs: input.owned_globs as string[] | undefined,
-              });
-              spawnedMembers.push(m);
-              spawned.push({
-                name: m.name,
-                session_id: m.session_id,
-                model: formatModelSpec(
-                  m.model_provider && m.model_id
-                    ? { providerID: m.model_provider, id: m.model_id, variant: m.model_variant ?? undefined }
-                    : undefined,
-                ),
-                workspace: m.workspace_mode,
-              });
-            }
-            for (let i = 0; i < spawnedMembers.length; i++) {
-              const units = unitByIndex[i];
-              if (!units || units.length === 0) continue;
-              db.assignTasks(
-                colonyId,
-                spawnedMembers[i].id,
-                spawnedMembers[i].name,
-                units.map((u) => u.id),
-              );
-            }
-            const liveWorkersAfter = db.listMembers(colonyId, false).filter((m) => m.role === "worker");
-            const counts = db.getTaskCounts(colonyId);
-            return toolJson({
-              ok: true,
-              colony_id: colonyId,
-              spawned,
-              workers: liveWorkersAfter.length,
-              cap,
-              open_tracks: liveWorkersAfter.filter((m) => m.track_status === "open").length,
-              shard_cap: shardCap,
-              total_units: counts.total,
-              open_units: counts.open,
-              assigned_units: counts.assigned,
-              done_units: counts.done,
-              unassigned_units: counts.open,
-              open_board: deps.getBoardUrl(),
-            });
-          } catch (err) {
-            for (const m of spawnedMembers) {
-              await ctx.session.interrupt({ sessionID: m.session_id }).catch(() => {});
-              db.setMemberState(m.id, "killed");
-              db.releaseLocksForMember(m.id);
-              try {
-                db.releaseTasksForMember(m.id);
-              } catch (releaseErr) {
-                console.warn("[opencode-colony] Failed to release plan units for member:", releaseErr);
+              for (let i = 0; i < spawnedMembers.length; i++) {
+                const units = unitByIndex[i];
+                if (!units || units.length === 0) continue;
+                db.assignTasks(
+                  colonyId,
+                  spawnedMembers[i].id,
+                  spawnedMembers[i].name,
+                  units.map((u) => u.id),
+                );
               }
-              cleanupMemberWorkspace({
-                mode: m.workspace_mode,
-                dir: m.workspace_dir,
-                branch: m.workspace_branch,
-                repoRoot: deps.canonicalWorkspaceRoot,
+              const liveWorkersAfter = db.listMembers(colonyId, false).filter((m) => m.role === "worker");
+              const counts = db.getTaskCounts(colonyId);
+              return toolJson({
+                ok: true,
+                colony_id: colonyId,
+                spawned,
+                workers: liveWorkersAfter.length,
+                cap,
+                open_tracks: liveWorkersAfter.filter((m) => m.track_status === "open").length,
+                shard_cap: shardCap,
+                total_units: counts.total,
+                open_units: counts.open,
+                assigned_units: counts.assigned,
+                done_units: counts.done,
+                unassigned_units: counts.open,
+                open_board: deps.getBoardUrl(),
               });
+            } catch (err) {
+              for (const m of spawnedMembers) {
+                await ctx.session.interrupt({ sessionID: m.session_id }).catch(() => {});
+                db.setMemberState(m.id, "killed");
+                db.releaseLocksForMember(m.id);
+                try {
+                  db.releaseTasksForMember(m.id);
+                } catch (releaseErr) {
+                  console.warn("[opencode-colony] Failed to release plan units for member:", releaseErr);
+                }
+                try {
+                  cleanupMemberWorkspace({
+                    mode: m.workspace_mode,
+                    dir: m.workspace_dir,
+                    branch: m.workspace_branch,
+                    repoRoot: deps.canonicalWorkspaceRoot,
+                    deleteBranch: true,
+                  });
+                } catch {
+                  // Best-effort cleanup of a rolled-back member workspace.
+                }
+                try {
+                  if (typeof (ctx.session as any).remove === "function") {
+                    await (ctx.session as any).remove({ sessionID: m.session_id });
+                  }
+                } catch {
+                  // Best-effort removal of the orphaned session.
+                }
+                emitColonyChanged({ colonyId, reason: "member_killed", handle: m.name });
+              }
+              return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
             }
-            return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
+          });
+          deps.colonyAddLocks.set(colonyId, next);
+          try {
+            return await next;
+          } finally {
+            if (deps.colonyAddLocks.get(colonyId) === next) deps.colonyAddLocks.delete(colonyId);
           }
         }
 

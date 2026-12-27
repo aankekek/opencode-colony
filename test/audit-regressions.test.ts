@@ -104,6 +104,7 @@ function createHarness(repoDir: string, dbPath: string) {
     permission: { async hook() {} },
     session: {
       async create(input: any) {
+        if ((ctx as any)._slowCreate) await new Promise((resolve) => setTimeout(resolve, 25));
         if ((ctx as any)._slowVerifierCreate && String(input.title).includes("@verifier")) {
           await new Promise((resolve) => setTimeout(resolve, 40));
         }
@@ -160,6 +161,63 @@ function createHarness(repoDir: string, dbPath: string) {
 }
 
 describe("Concurrency, State & Contract Audit Regressions", () => {
+  test("parallel add calls serialize plan-unit assignment", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-parallel-add-plan-"));
+    const repoDir = join(root, "repo");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    const { ctx, tools, prompts } = createHarness(repoDir, join(root, "data", "board.db"));
+    (ctx as any)._slowCreate = true;
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      await colonyTool.execute({ action: "plan", tasks: ["Unit A", "Unit B"] }, { sessionID: "sess_coord" });
+      const results = await Promise.all([
+        colonyTool.execute({ action: "add", name: "w1", brief: "Work" }, { sessionID: "sess_coord" }),
+        colonyTool.execute({ action: "add", name: "w2", brief: "Work" }, { sessionID: "sess_coord" }),
+      ]);
+      const parsed = results.map((result: any) => JSON.parse(result.content));
+      expect(parsed.every((result: any) => result.ok)).toBe(true);
+      const snapshot = await (ctx as any)._rpcHandlers.getColonySnapshot({ sessionId: "sess_coord" });
+      const workerStates = snapshot.members.filter((member: any) => ["w1", "w2"].includes(member.name));
+      expect(workerStates.map((member: any) => member.state)).toEqual(["working", "working"]);
+      const assignmentTexts = parsed.flatMap((result: any) => result.spawned)
+        .map((worker: any) => worker.session_id)
+        .map((sessionId: string) => prompts.find((prompt) => prompt.sessionID === sessionId)?.text ?? "");
+      expect(assignmentTexts.some((text) => text.includes("Assigned unit: Unit A"))).toBe(true);
+      expect(assignmentTexts.some((text) => text.includes("Assigned unit: Unit B"))).toBe(true);
+    } finally {
+      await cleanup();
+      rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
+
+  test("parallel add calls enforce maxWorkers cap", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-parallel-add-cap-"));
+    const repoDir = join(root, "repo");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    const { ctx, tools } = createHarness(repoDir, join(root, "data", "board.db"));
+    ctx.options.maxWorkers = 1;
+    (ctx as any)._slowCreate = true;
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      await colonyTool.execute({ action: "title", title: "Parallel cap" }, { sessionID: "sess_coord" });
+      const results = await Promise.all([
+        colonyTool.execute({ action: "add", name: "w1", brief: "Work" }, { sessionID: "sess_coord" }),
+        colonyTool.execute({ action: "add", name: "w2", brief: "Work" }, { sessionID: "sess_coord" }),
+      ]);
+      const parsed = results.map((result: any) => JSON.parse(result.content));
+      expect(parsed.filter((result: any) => result.ok)).toHaveLength(1);
+      const rejected = parsed.find((result: any) => !result.ok);
+      expect(rejected.error).toContain("Worker cap 1 reached");
+      const snapshot = await (ctx as any)._rpcHandlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snapshot.members.filter((member: any) => member.role === "worker" && member.track_status === "open")).toHaveLength(1);
+    } finally {
+      await cleanup();
+      rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
+
   test("C1, C2/C3, C4, C5, K3, and coordinator wake-spam suppression", async () => {
     const root = mkdtempSync(join(tmpdir(), "colony-audit-reg-"));
     const repoDir = join(root, "repo");

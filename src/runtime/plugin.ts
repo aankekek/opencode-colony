@@ -292,6 +292,7 @@ export const colonyRuntimePlugin = Plugin.define({
     const waiters = new Map<string, WaiterEntry>();
     const spawningMembers = new Set<string>();
     const memberSwitchLocks = new Map<string, Promise<unknown>>();
+    const colonyAddLocks = new Map<string, Promise<unknown>>();
     const activeToolCalls = new Map<string, { ids: Set<string>; anonymous: number }>();
     const quiesceResolvers = new Map<string, Array<() => void>>();
     const pendingKillCleanup = new Map<string, PendingKillCleanupEntry>();
@@ -1343,6 +1344,7 @@ export const colonyRuntimePlugin = Plugin.define({
       pendingKillCleanup,
       getBoardUrl,
       emitColonyChanged,
+      colonyAddLocks,
       ensureCoordinator,
       spawnSingleMember,
       switchMemberModelInPlace,
