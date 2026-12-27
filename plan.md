@@ -33,7 +33,7 @@
    - **Details:** When `opencode-go` is not installed, `resolveRecommendedRoleModels` falls back to hardcoded `opencode-go/*` `fallbackSpec` strings (`kimi-k2.5`, `glm-5.1`, `minimax-m2.7`), which `onboarding_dialog.js` submits directly to `setRoleModel`, failing live catalog validation for all four roles.
    - **Fix:** Never emit out-of-catalog `fallbackSpec` values when a non-empty catalog is provided; add provider-agnostic tier patterns and fall back to the active session/default catalog model.
 
-4. **`spawnSingleMember` throws on `variant`-only spawns when saved `roleModels[role]` is unavailable instead of falling back to `callerModel`**
+4. [x] **`spawnSingleMember` throws on `variant`-only spawns when saved `roleModels[role]` is unavailable instead of falling back to `callerModel`**
    - **Location:** [src/runtime/plugin.ts](src/runtime/plugin.ts#L887-L896).
    - **Details:** `roleModels[args.role]` is only wrapped in `try / catch` validation when `!args.model && !args.variant`. Passing `variant: "high"` (without `model`) hits the `else if (roleDefault?.providerID && roleDefault?.id)` branch with an unvalidated `roleDefault` and aborts member spawn if that saved provider/model is offline or removed.
    - **Fix:** Validate `roleDefaultSpec` against the catalog whenever `!args.model`, falling back cleanly to `callerModel` before applying `args.variant`.

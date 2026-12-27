@@ -1029,6 +1029,61 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
     }
   });
 
+  test("variant-only spawn validates roleModels[role] and falls back to callerModel when unavailable", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-variant-fallback-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    // Case 1: unavailable roleModels.worker -> falls back to callerModel and applies variant
+    const unavailable = createMockContext(repoDir, dbPath, {
+      roleModels: { worker: "offline-provider/missing-model" },
+    });
+    const cleanupUnavailable = (await colonyRuntimePlugin.setup(unavailable.ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = unavailable.tools.get("colony");
+      const addRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "fallback-worker", brief: "work", variant: "high" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addRes.ok).toBe(true);
+      expect(addRes.spawned[0].model).toBe("anthropic/claude-sonnet-4-6#high");
+    } finally {
+      await cleanupUnavailable();
+    }
+
+    // Case 2: available roleModels.worker -> uses roleModels.worker and applies variant
+    const repoDir2 = join(root, "repo2");
+    const dbPath2 = join(root, "data2", "board.db");
+    execFileSync("git", ["init", repoDir2], { stdio: "ignore" });
+    const available = createMockContext(repoDir2, dbPath2, {
+      roleModels: { worker: "openai/gpt-5.4#medium" },
+    });
+    const cleanupAvailable = (await colonyRuntimePlugin.setup(available.ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = available.tools.get("colony");
+      const addRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "tuned-worker", brief: "work", variant: "high" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addRes.ok).toBe(true);
+      expect(addRes.spawned[0].model).toBe("openai/gpt-5.4#high");
+    } finally {
+      await cleanupAvailable();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
   test("/colony reclaims an orphaned idle colony whose coordinator row is still 'working'", async () => {
     const root = mkdtempSync(join(tmpdir(), "colony-reclaim-"));
     const repoDir = join(root, "repo");

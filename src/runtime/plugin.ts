@@ -900,7 +900,7 @@ export const colonyRuntimePlugin = Plugin.define({
             : await getSessionModel(args.caller.session_id);
 
         let fallbackModel: ModelSelection | undefined = callerModel;
-        if (!args.model && !args.variant && roleDefaultSpec && roleDefault?.providerID && roleDefault?.id) {
+        if (!args.model && roleDefaultSpec && roleDefault?.providerID && roleDefault?.id) {
           try {
             fallbackModel = await resolveAndValidateModel(ctx, roleDefaultSpec, undefined, callerModel);
           } catch (err) {
