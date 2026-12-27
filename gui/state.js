@@ -199,7 +199,7 @@ const SETTINGS_ENTRIES = [
   {
     id: "colony-board.autoAllowShell",
     title: "Auto-allow colony shell (Turbo)",
-    description: "Automatically approve shell commands from colony workers in this workspace",
+    description: "Automatically approve shell commands from colony workers in this workspace (Turbo; default on)",
     keywords: "colony shell turbo auto allow permissions bash",
   },
   {

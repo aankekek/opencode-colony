@@ -182,10 +182,10 @@ Nothing is auto-picked behind your back — workers inherit the coordinator's mo
 
 - **Fail-closed writes** — Unknown/MCP write tools and missing `sessionID` fail closed; verifiers and coordinators (by default) cannot edit files; `.git`, OpenCode config directories, and `node_modules` are protected against path/symlink traversal.
 - **Kill lock grace** — Killed workers retain file locks for up to 60s until in-flight tool calls quiesce.
-- **Opt-in shell widening** — Shell permissions are only ever tightened unless you explicitly enable `overrideShellAllow: true` or toggle **Auto-allow colony shell (Turbo)** for a trusted workspace.
+- **Turbo shell default** — Fresh workspaces default to **Turbo ON** (`autoAllowShell: true`), auto-approving colony shell commands for coordinator/worker/verifier roles unless a role is explicitly configured `"deny"`. File locks/owned globs, verifier/coordinator edit fences, external-directory isolation, and monitor/narrator shell denial remain enforced. Turn **Auto-allow colony shell (Turbo)** OFF per workspace (or set `overrideShellAllow: false`) to return to `ask`.
 - **Localhost-only board** — Binds `127.0.0.1` with `Host`/`Origin` validation, `HttpOnly; SameSite=Strict` cookie exchange for top-level loads, CSP headers, and allowlisted extensions only.
 
-> **Shell note:** Shell execution is **not** path-contained. Enabling `overrideShellAllow: true` or the **Turbo** toggle lets permitted shell commands run with your user's reach. Use a container or VM for hard containment.
+> **Shell note:** Shell execution is **not** path-contained. Fresh workspaces default to the **Turbo** shell policy, and enabling `overrideShellAllow: true` or the **Turbo** toggle lets permitted shell commands run with your user's reach. Use a container or VM for hard containment, or turn Turbo OFF per workspace for prompt-gated shell access.
 
 ---
 
@@ -200,10 +200,10 @@ Nothing is auto-picked behind your back — workers inherit the coordinator's mo
 | `monitorIntervalMs` | `30000` | How often the stall monitor checks active colonies. |
 | `allowCoordinatorEdits` | `false` | Allow `@coordinator` to edit files directly. |
 | `lockUnregisteredSessions` | `false` | Deny edit/shell/external_directory from non-member sessions while a colony is running. |
-| `overrideShellAllow` | `false` | Let resolved `"allow"` shell policies override the host's own shell prompt. |
-| `coordinatorShellPolicy` | `"ask"` | Shell policy for `@coordinator` (`"allow"` only with `overrideShellAllow`). |
-| `workerShellPolicy` | `"ask"` | Shell policy for workers (`"deny"` or `"ask"` recommended outside worktrees). |
-| `verifierShellPolicy` | `"ask"` | `"ask"` allows approving read-only checks; `"deny"` enforces strict no-shell read-only. |
+| `overrideShellAllow` | `false` | Base host shell-widening gate (`allow` still requires a role policy; fresh workspace Turbo turns this on unless explicitly `false`). |
+| `coordinatorShellPolicy` | `"ask"` | Shell policy for `@coordinator` (fresh workspace Turbo raises this to `"allow"` unless `"deny"`). |
+| `workerShellPolicy` | `"ask"` | Shell policy for workers (fresh workspace Turbo raises this to `"allow"` unless `"deny"`). |
+| `verifierShellPolicy` | `"ask"` | `"ask"` allows approving read-only checks; `"deny"` enforces strict no-shell read-only (fresh workspace Turbo raises non-deny to `"allow"`). |
 | `roleModels` | `{}` | Per-role `provider/model#variant` defaults. |
 | `boardServer` | `true` | Serve the local Colony Board HTTP UI on `127.0.0.1`. |
 | `boardPort` | `0` | HTTP board port (`0` = ephemeral). |
@@ -218,7 +218,9 @@ Nothing is auto-picked behind your back — workers inherit the coordinator's mo
 | `debugEvents` | `false` | Log raw event stream payloads to `events.debug.jsonl`. |
 | `debugHooks` | `false` | Log permission and tool hooks to `hooks.debug.jsonl`. |
 
-GUI **Settings → Colony Board** also persists `preferSplitPane`, pill/strip visibility, and event toasts in the global GUI store, plus workspace-scoped `autoAllowShell` (Turbo) and `autoSpawnMonitor` in `<dataDir>/workspace-policy.json`.
+Fresh workspaces default to **Turbo ON** through workspace policy, so effective shell policy is `allow` for coordinator/worker/verifier unless a role explicitly sets `deny`. Turning workspace Turbo OFF (persisted `autoAllowShell: false`) or setting `overrideShellAllow: false` restores `ask`.
+
+GUI **Settings → Colony Board** also persists `preferSplitPane`, pill/strip visibility, and event toasts in the global GUI store, plus workspace-scoped `autoAllowShell` (Turbo, default on for fresh workspaces) and `autoSpawnMonitor` in `<dataDir>/workspace-policy.json`.
 
 </details>
 

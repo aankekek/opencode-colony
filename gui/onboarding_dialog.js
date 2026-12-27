@@ -181,7 +181,7 @@ function registerOnboardingDialog(opts) {
    */
   function renderIntro(view) {
     const recommended = getRecommended();
-    const turboOn = typeof getAutoAllowShell === "function" ? Boolean(getAutoAllowShell()) : false;
+    const turboOn = typeof getAutoAllowShell === "function" ? Boolean(getAutoAllowShell()) : true;
     return ui.col({ gap: 14, w: "full" }, [
       ui.text(
         "Welcome to Colony! How would you like to configure models for your 4 Colony roles?",
@@ -310,7 +310,7 @@ function registerOnboardingDialog(opts) {
                   }),
                 ]),
                 ui.text(
-                  "Default off. Scoped to this trusted workspace; file locks and read-only verifier edit guards stay enforced.",
+                  "Default on; turn off per workspace if needed. Scoped to this trusted workspace; file locks and read-only verifier edit guards stay enforced.",
                   { size: 11, color: "text-weak", wrap: true },
                 ),
               ]),

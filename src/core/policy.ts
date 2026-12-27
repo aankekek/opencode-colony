@@ -90,10 +90,11 @@ export function resolveEffectivePluginOptions(
 
 /**
  * Resolve a role's shell policy without ever widening the host's own shell
- * permission unless the user opted in with `overrideShellAllow: true`.
+ * permission unless effective options carry `overrideShellAllow: true`
+ * (workspace policy default Turbo ON sets it, or users opt in explicitly).
  *
  * - `"deny"` is always honored (the plugin may always tighten).
- * - `"allow"` is downgraded to `"ask"` without the opt-in.
+ * - `"allow"` is downgraded to `"ask"` without the effective opt-in.
  * - Otherwise the explicit policy wins, falling back to `fallback`.
  *
  * Used by both the per-session permission list and the permission.evaluate

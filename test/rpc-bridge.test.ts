@@ -262,19 +262,19 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
 
   test("setAutoAllowShell and setAutoSpawnMonitor update runtime policy and surface in snapshot and role config", async () => {
     await withBridgeHarness(async ({ registeredHandlers, registeredTools, emittedEvents }) => {
-      // Defaults when no colony exists yet
+      // Defaults when no colony exists yet: fresh workspace Turbo ON
       const emptySnap = (await registeredHandlers.getColonySnapshot({})) as {
         autoAllowShell?: boolean;
         autoSpawnMonitor?: boolean;
       };
-      expect(emptySnap.autoAllowShell).toBe(false);
+      expect(emptySnap.autoAllowShell).toBe(true);
       expect(emptySnap.autoSpawnMonitor).toBe(false);
 
       const initialCfg = (await registeredHandlers.getRoleConfig({})) as {
         autoAllowShell?: boolean;
         autoSpawnMonitor?: boolean;
       };
-      expect(initialCfg.autoAllowShell).toBe(false);
+      expect(initialCfg.autoAllowShell).toBe(true);
       expect(initialCfg.autoSpawnMonitor).toBe(false);
 
       // Initialize a colony so snapshot with active colony is also verified

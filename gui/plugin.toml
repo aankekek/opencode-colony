@@ -92,7 +92,7 @@ keywords = "colony monitor auto spawn stall watchdog"
 id = "colony-board.autoAllowShell"
 page = "colony-board"
 title = "Auto-allow colony shell (Turbo)"
-description = "Automatically approve shell commands from colony workers in this workspace"
+description = "Automatically approve shell commands from colony workers in this workspace (Turbo; default on)"
 keywords = "colony shell turbo auto allow permissions bash"
 
 [[settings_search]]

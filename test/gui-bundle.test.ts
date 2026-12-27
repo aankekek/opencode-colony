@@ -1784,7 +1784,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
     }
   });
 
-  test("shell policy pill toggles Ask/Turbo via setAutoAllowShell with error rollback, and Turbo/split/monitor switches render across dialogs and settings", async () => {
+  test("shell policy pill defaults to Turbo, toggles Ask/Turbo via setAutoAllowShell with error rollback, and Turbo/split/monitor switches render across dialogs and settings", async () => {
     const uiMock = createUiMock();
     const pluginMock = {
       defineWindow(fn: (ctx: unknown) => void) {
@@ -1798,7 +1798,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
 
     let failShellRpc = false;
     const rpcCalls: Array<{ method: string; input: Record<string, unknown> }> = [];
-    let serverAutoAllowShell = false;
+    let serverAutoAllowShell = true;
     let serverAutoSpawnMonitor = false;
 
     const harness = createMockWindowContext({
@@ -1867,23 +1867,12 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       const shellPill = harness.composerPills.find((p) => p.id === "colony-shell-policy-pill")!;
       expect(shellPill).toBeDefined();
 
-      // Default state renders "Shell: Ask"
-      const askState = shellPill.show({ directory: "/tmp/test-repo" });
-      expect(askState).toBeDefined();
-      expect(askState.label).toBe("Shell: Ask");
-      expect(askState.tone).toBeUndefined();
-      expect(Array.isArray(askState.rows)).toBe(true);
-
-      // Selecting Turbo row invokes setAutoAllowShell(true) and updates label to "Shell: Turbo"
-      const turboRow = askState.rows.find((r: { id: string }) => r.id === "turbo");
-      expect(turboRow).toBeDefined();
-      turboRow.run();
-      await flushMicrotasks();
-
-      expect(rpcCalls).toContainEqual({ method: "setAutoAllowShell", input: { enabled: true } });
+      // Fresh workspace defaults to "Shell: Turbo"
       const turboState = shellPill.show({ directory: "/tmp/test-repo" });
+      expect(turboState).toBeDefined();
       expect(turboState.label).toBe("Shell: Turbo");
       expect(turboState.tone).toBe("accent");
+      expect(Array.isArray(turboState.rows)).toBe(true);
 
       // Selecting Ask row when RPC fails rolls back to Turbo and shows an error toast
       failShellRpc = true;
@@ -1893,14 +1882,25 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       askRow.run();
       await flushMicrotasks();
 
+      expect(rpcCalls).toContainEqual({ method: "setAutoAllowShell", input: { enabled: false } });
       expect(shellPill.show({ directory: "/tmp/test-repo" }).label).toBe("Shell: Turbo");
       expect(harness.toasts.length).toBeGreaterThan(toastsBefore);
 
-      // Selecting Ask row when RPC succeeds updates back to "Shell: Ask"
+      // Selecting Ask row when RPC succeeds updates to "Shell: Ask"
       failShellRpc = false;
       askRow.run();
       await flushMicrotasks();
-      expect(shellPill.show({ directory: "/tmp/test-repo" }).label).toBe("Shell: Ask");
+      const askState = shellPill.show({ directory: "/tmp/test-repo" });
+      expect(askState.label).toBe("Shell: Ask");
+      expect(askState.tone).toBeUndefined();
+
+      // Selecting Turbo row invokes setAutoAllowShell(true) and updates back to "Shell: Turbo"
+      const turboRow = askState.rows.find((r: { id: string }) => r.id === "turbo");
+      expect(turboRow).toBeDefined();
+      turboRow.run();
+      await flushMicrotasks();
+      expect(rpcCalls).toContainEqual({ method: "setAutoAllowShell", input: { enabled: true } });
+      expect(shellPill.show({ directory: "/tmp/test-repo" }).label).toBe("Shell: Turbo");
 
       const mockView = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
 
@@ -1914,7 +1914,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
         (node, props) => node.type === "switch" && props.key === "control-shell-policy-switch",
       );
       expect(controlSwitch).toBeDefined();
-      expect(getNodeProps(controlSwitch!).checked).toBe(false);
+      expect(getNodeProps(controlSwitch!).checked).toBe(true);
 
       // Turbo switch renders in colony-onboarding
       const setupCmd = harness.commands.find((c) => c.id === "setup-models")!;
@@ -1927,7 +1927,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
         (node, props) => node.type === "switch" && props.key === "colony-onboard-shell-policy-switch",
       );
       expect(onboardingSwitch).toBeDefined();
-      expect(getNodeProps(onboardingSwitch!).checked).toBe(false);
+      expect(getNodeProps(onboardingSwitch!).checked).toBe(true);
 
       // Turbo, preferSplitPane, and autoSpawnMonitor switches render in colony-board settings page
       const settingsTree = harness.settingsPages[0]!.render(mockView);
@@ -1944,6 +1944,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
         (node, props) => node.type === "switch" && props.key === "colony-board.autoSpawnMonitor.switch",
       );
       expect(settingsTurboSwitch).toBeDefined();
+      expect(getNodeProps(settingsTurboSwitch!).checked).toBe(true);
       expect(settingsSplitSwitch).toBeDefined();
       expect(settingsMonitorSwitch).toBeDefined();
 

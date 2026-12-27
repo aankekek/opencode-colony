@@ -272,12 +272,12 @@ function registerColonySettings(deps) {
               id: "colony-board.autoAllowShell",
               title: "Auto-allow colony shell (Turbo)",
               description:
-                "Automatically approve shell commands from colony workers in this trusted workspace (default off). File locks and external-directory isolation remain enforced.",
+                "Automatically approve shell commands from colony workers in this trusted workspace (default on; turn off per workspace). File locks and external-directory isolation remain enforced.",
             },
             ui.switch({
               key: "colony-board.autoAllowShell.switch",
               label: "Auto-allow colony shell (Turbo)",
-              checked: state.autoAllowShell ?? false,
+              checked: state.autoAllowShell ?? true,
               onChange: view.Handler((/** @type {any} */ ev) => {
                 if (typeof onToggleAutoAllowShell === "function") {
                   onToggleAutoAllowShell(Boolean(ev && ev.checked));

@@ -8,13 +8,13 @@ import {
 import type { MemberRole, MemberRow, PermissionEffect, PluginOptions, ColonyRow } from "../src/types.js";
 
 /**
- * Shell widening is opt-in.
+ * Low-level shell gate stays fail-closed.
  *
  * `buildRolePermissions` is what the permission hook evaluates against, so a
- * role's resolved effect here is the ceiling the plugin can grant. The defaults
- * must leave shell at "ask" and let the host's own permission config decide;
- * only an explicit `overrideShellAllow: true` plus a policy of "allow" may
- * widen it.
+ * role's resolved effect here is the ceiling the plugin can grant when called
+ * with raw options. Fresh workspace Turbo ON is applied upstream by workspace
+ * policy via `resolveEffectivePluginOptions()`, which sets
+ * `overrideShellAllow: true` and raises non-deny shell policies to `allow`.
  */
 
 function shellEffect(role: MemberRole, options: PluginOptions): PermissionEffect | undefined {

@@ -8,8 +8,9 @@ import { stripJsonComments } from "../src/bridge/uninstall.js";
 const COLONY_MATCH_RE = /(?:^|[\\/])opencode-colony(?:$|[\\/])|local\.opencode-colony/i;
 
 /**
- * Options a newly registered plugin entry gets. Shell widening is opt-in
- * (`overrideShellAllow` defaults to false), so do not pre-enable it here.
+ * Options a newly registered plugin entry gets. Fresh workspaces default to
+ * Turbo shell policy (`autoAllowShell: true`) in the runtime; keep this entry
+ * minimal and preserve existing user options on re-registration.
  */
 const DEFAULT_PLUGIN_OPTIONS = { boardServer: true } as const;
 

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import colonyRuntimePlugin from "../index.js";
@@ -283,8 +283,8 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
     }
   });
 
-  test("static worker shell allow does not widen verifier or coordinator until runtime Turbo is enabled", async () => {
-    const root = mkdtempSync(join(tmpdir(), "colony-static-shell-policy-"));
+  test("fresh workspace defaults to Turbo shell policy, persists OFF across restart, and honors explicit overrideShellAllow false", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-default-turbo-shell-"));
     const repoDir = join(root, "repo");
     const dbPath = join(root, "data", "board.db");
     execFileSync("git", ["init", repoDir], { stdio: "ignore" });
@@ -293,15 +293,27 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
     writeFileSync(join(repoDir, "README.md"), "# Test\n");
     execFileSync("git", ["-C", repoDir, "add", "."], { stdio: "ignore" });
     execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
-    const harness = createMockContext(repoDir, dbPath, {
-      overrideShellAllow: true,
-      workerShellPolicy: "allow",
-      verifierShellPolicy: "ask",
-      coordinatorShellPolicy: "ask",
-    });
-    const cleanup = (await colonyRuntimePlugin.setup(harness.ctx)) as () => Promise<void>;
+
+    const shellEffectFor = async (harness: ReturnType<typeof createMockContext>, sessionID: string) => {
+      const event: any = { sessionID, action: "shell", resources: ["echo test"], effect: "ask" };
+      await harness.hooks["permission.evaluate"](event);
+      return event.effect;
+    };
+    const autoAllowShellFor = async (harness: ReturnType<typeof createMockContext>) => {
+      const cfg = (await harness.registeredRpcHandlers!.getRoleConfig({})) as {
+        autoAllowShell?: boolean;
+      };
+      return cfg.autoAllowShell;
+    };
+
+    // Phase 1: fresh workspace defaults to Turbo ON for coordinator/worker/verifier.
+    const harness1 = createMockContext(repoDir, dbPath);
+    const cleanup1 = (await colonyRuntimePlugin.setup(harness1.ctx)) as () => Promise<void>;
     try {
-      const colonyTool = harness.tools.get("colony");
+      expect(harness1.registeredRpcHandlers).toBeDefined();
+      expect(await autoAllowShellFor(harness1)).toBe(true);
+
+      const colonyTool = harness1.tools.get("colony");
       const workerResult = JSON.parse((await colonyTool.execute(
         { action: "add", name: "worker-shell", role: "worker", brief: "work", workspace: "inherit" },
         { sessionID: "sess_coord" },
@@ -312,27 +324,64 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       )).content);
       expect(workerResult.ok).toBe(true);
       expect(verifierResult.ok).toBe(true);
-      const workerSession = workerResult.spawned[0].session_id;
-      const verifierSession = verifierResult.spawned[0].session_id;
+      const workerSession = workerResult.spawned[0].session_id as string;
+      const verifierSession = verifierResult.spawned[0].session_id as string;
 
-      const shellEffect = async (sessionID: string) => {
-        const event: any = { sessionID, action: "shell", resources: ["echo test"], effect: "ask" };
-        await harness.hooks["permission.evaluate"](event);
-        return event.effect;
-      };
-      expect(await shellEffect(workerSession)).toBe("allow");
-      expect(await shellEffect(verifierSession)).toBe("ask");
-      expect(await shellEffect("sess_coord")).toBe("ask");
-
-      const workerSessionRecord = harness.sessions.get(workerSession);
+      expect(await shellEffectFor(harness1, workerSession)).toBe("allow");
+      expect(await shellEffectFor(harness1, verifierSession)).toBe("allow");
+      expect(await shellEffectFor(harness1, "sess_coord")).toBe("allow");
+      const workerSessionRecord = harness1.sessions.get(workerSession);
       expect(workerSessionRecord?.permissions?.find((p: any) => p.action === "shell")?.effect).toBe("allow");
 
-      expect(harness.registeredRpcHandlers).toBeDefined();
-      await harness.registeredRpcHandlers!.setAutoAllowShell({ enabled: true });
-      expect(await shellEffect(verifierSession)).toBe("allow");
-      expect(await shellEffect("sess_coord")).toBe("allow");
+      // Turning Turbo OFF persists workspace-policy.json and downgrades live sessions to ask.
+      const off = await harness1.registeredRpcHandlers!.setAutoAllowShell({ enabled: false });
+      expect(off).toEqual({ ok: true, autoAllowShell: false });
+      const policyPath = join(root, "data", "workspace-policy.json");
+      expect(existsSync(policyPath)).toBe(true);
+      expect(JSON.parse(readFileSync(policyPath, "utf8"))).toEqual({
+        autoAllowShell: false,
+        autoSpawnMonitor: false,
+      });
+      expect(await autoAllowShellFor(harness1)).toBe(false);
+      expect(await shellEffectFor(harness1, workerSession)).toBe("ask");
+      expect(await shellEffectFor(harness1, verifierSession)).toBe("ask");
+      expect(await shellEffectFor(harness1, "sess_coord")).toBe("ask");
     } finally {
-      await cleanup();
+      await cleanup1();
+    }
+
+    // Phase 2: a fresh plugin instance over the same workspace respects persisted OFF.
+    const harness2 = createMockContext(repoDir, dbPath);
+    const cleanup2 = (await colonyRuntimePlugin.setup(harness2.ctx)) as () => Promise<void>;
+    try {
+      expect(harness2.registeredRpcHandlers).toBeDefined();
+      expect(await autoAllowShellFor(harness2)).toBe(false);
+      const workerResult = JSON.parse((await harness2.tools.get("colony").execute(
+        { action: "add", name: "worker-shell", role: "worker", brief: "work", workspace: "inherit" },
+        { sessionID: "sess_coord" },
+      )).content);
+      expect(workerResult.ok).toBe(true);
+      expect(await shellEffectFor(harness2, workerResult.spawned[0].session_id)).toBe("ask");
+    } finally {
+      await cleanup2();
+    }
+
+    // Phase 3: explicit overrideShellAllow: false opts a fresh workspace out of Turbo.
+    const harness3 = createMockContext(repoDir, join(root, "data-optout", "board.db"), {
+      overrideShellAllow: false,
+    });
+    const cleanup3 = (await colonyRuntimePlugin.setup(harness3.ctx)) as () => Promise<void>;
+    try {
+      expect(harness3.registeredRpcHandlers).toBeDefined();
+      expect(await autoAllowShellFor(harness3)).toBe(false);
+      const workerResult = JSON.parse((await harness3.tools.get("colony").execute(
+        { action: "add", name: "worker-shell", role: "worker", brief: "work", workspace: "inherit" },
+        { sessionID: "sess_coord" },
+      )).content);
+      expect(workerResult.ok).toBe(true);
+      expect(await shellEffectFor(harness3, workerResult.spawned[0].session_id)).toBe("ask");
+    } finally {
+      await cleanup3();
       try {
         rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       } catch {}
@@ -397,15 +446,15 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       expect(addVerifier.ok).toBe(true);
       const verifierSession = addVerifier.spawned[0].session_id;
 
-      // 3. Review 3 Test 0 & 1: @verifier shell canary -> tightened to 'ask', edit -> 'deny'
+      // 3. Review 3 Test 0 & 1: fresh-workspace Turbo default allows verifier shell; edit is still deny
       const shellPermEvent: any = {
         sessionID: verifierSession,
         action: "shell",
         resources: ["touch colony_canary.txt"],
-        effect: "allow",
+        effect: "ask",
       };
       await hooks["permission.evaluate"](shellPermEvent);
-      expect(shellPermEvent.effect).toBe("ask");
+      expect(shellPermEvent.effect).toBe("allow");
 
       const editPermEvent: any = {
         sessionID: verifierSession,
@@ -588,10 +637,10 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       );
       expect(read.posts.some((p: any) => p.author === "parser" && p.text.includes("[start] parsing"))).toBe(true);
 
-      // Its permission hook applies the worker's policy.
-      const shell: any = { sessionID: workerSession, action: "shell", resources: ["ls"], effect: "allow" };
+      // Its permission hook applies the worker's effective default Turbo policy.
+      const shell: any = { sessionID: workerSession, action: "shell", resources: ["ls"], effect: "ask" };
       await member.hooks["permission.evaluate"](shell);
-      expect(shell.effect).toBe("ask");
+      expect(shell.effect).toBe("allow");
 
       // The owner was not taken for a duplicate load and disposed, and outlives the member location.
       expect((await status()).ok).toBe(true);

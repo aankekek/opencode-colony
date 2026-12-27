@@ -26,7 +26,7 @@ End-to-end execution flows citing the exact modules and entry functions.
 
 5. **Tool & permission fencing**
    - `registerPolicyHooks()` ([src/runtime/hooks.ts](../../src/runtime/hooks.ts)) registers `tool.hook("execute.before")` (caches call input by `event.id`, runs `evaluateActionForMember` / `evaluateActionForUnregisteredSession`, increments active tool count only after passing) and `permission.hook("evaluate")` (mutates `event.effect`, allows shell widening only when `overrideShellAllow === true`).
-   - `workspace-policy.json` (`autoAllowShell` Turbo toggle) feeds `resolveEffectivePluginOptions()` ([src/core/policy.ts](../../src/core/policy.ts)).
+   - `workspace-policy.json` (`autoAllowShell` Turbo toggle, default ON for fresh workspaces) feeds `resolveEffectivePluginOptions()` ([src/core/policy.ts](../../src/core/policy.ts)).
 
 6. **Event stream & quota auto-resume**
    - `startEventStreamConsumer()` ([src/runtime/hooks.ts](../../src/runtime/hooks.ts)) subscribes with abortable exponential backoff on both EOF and errors, updates tool counts and member states, and triggers `scheduleQuotaAutoResume()` (up to 3 exponential retries honoring `retry-after`, posting `[quota]` notices).

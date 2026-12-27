@@ -871,7 +871,7 @@ function registerControlDialog(deps) {
       /** @type {UiNode[]} */
       const listChildren = [...roleCards];
       if (typeof onToggleAutoAllowShell === "function") {
-        const turboOn = Boolean(state.autoAllowShell);
+        const turboOn = state.autoAllowShell ?? true;
         listChildren.push(
           ui.row(
             {
@@ -907,7 +907,7 @@ function registerControlDialog(deps) {
                   color: "text-base",
                 }),
                 ui.text(
-                  "Scoped to this workspace (default off). File locks and read-only verifier edit guards stay enforced.",
+                  "Scoped to this workspace (default on; turn off per workspace). File locks and read-only verifier edit guards stay enforced.",
                   { size: 11, color: "text-weak", wrap: true },
                 ),
               ]),

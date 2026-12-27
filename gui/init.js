@@ -95,7 +95,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let rpcStatus = { state: "connected" };
   let autoSpawnVerifier = true;
   let autoSpawnMonitor = false;
-  let autoAllowShell = false;
+  let autoAllowShell = true;
   let refreshSeq = 0;
   let consecutiveRpcFailures = 0;
   let refreshInFlight = false;

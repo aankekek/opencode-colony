@@ -187,7 +187,9 @@ export const colonyRuntimePlugin = Plugin.define({
 
     const workspacePolicyPath = join(dataDir, "workspace-policy.json");
     const workspacePolicy: WorkspaceRuntimePolicy = {
-      autoAllowShell: Boolean(options.overrideShellAllow === true && options.workerShellPolicy === "allow"),
+      // Fresh workspaces default to Turbo ON; explicit overrideShellAllow: false
+      // opts out, and a persisted workspace-policy.json value always wins.
+      autoAllowShell: options.overrideShellAllow !== false,
       autoSpawnMonitor: options.autoSpawnMonitor === true,
     };
     try {
@@ -228,9 +230,7 @@ export const colonyRuntimePlugin = Plugin.define({
     }
 
     function getEffectiveOptions(): PluginOptions {
-      return workspacePolicy.autoAllowShellOverride
-        ? resolveEffectivePluginOptions(options, workspacePolicy)
-        : options;
+      return resolveEffectivePluginOptions(options, workspacePolicy);
     }
 
     const eventDebugLogPath = join(dataDir, "events.debug.jsonl");

@@ -44,9 +44,10 @@ export interface PluginOptions {
    */
   lockUnregisteredSessions?: boolean;
   /**
-   * Let a resolved shell policy of "allow" override the host's own permission
-   * (default: false). Without this, the plugin only ever tightens the host's
-   * shell decision and never widens it.
+   * Total shell policy override used after runtime workspace policy resolution.
+   * Fresh workspaces default to Turbo ON (`autoAllowShell: true` in workspace
+   * policy), which sets this to true unless a persisted workspace policy turns
+   * it off or the caller passes overrideShellAllow: false explicitly.
    */
   overrideShellAllow?: boolean;
   /** Coordinator shell policy ("allow" when overrideShellAllow: true, "ask" otherwise). */
