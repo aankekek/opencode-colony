@@ -485,6 +485,51 @@ describe("manual model & variant selection", () => {
     expect(all.models).toHaveLength(4);
   });
 
+  test("listAvailableModels preserves friendly model name and omits blank/non-string names", async () => {
+    const ctxWithNames = {
+      model: {
+        async list() {
+          return {
+            location: { directory: "/repo" },
+            data: [
+              {
+                providerID: "opencode-go",
+                modelID: "custom-ds-id",
+                name: "  DeepSeek V4.1 Flash  ",
+                enabled: true,
+                status: "active",
+                variants: [{ id: "high" }],
+              },
+              {
+                providerID: "openai",
+                modelID: "gpt-5.4",
+                name: "   ",
+                enabled: true,
+                status: "active",
+                variants: [],
+              },
+              {
+                providerID: "anthropic",
+                modelID: "claude-sonnet-4-6",
+                enabled: true,
+                status: "active",
+                variants: [],
+              },
+            ],
+          };
+        },
+        async default() {
+          return undefined;
+        },
+      },
+    } as any;
+
+    const catalog = await listAvailableModels(ctxWithNames, { all: false });
+    expect(catalog.models[0].name).toBe("DeepSeek V4.1 Flash");
+    expect("name" in catalog.models[1]).toBe(false);
+    expect("name" in catalog.models[2]).toBe(false);
+  });
+
   test("isModelSpecInCatalog validates base models, variants, malformed specs, and empty catalogs", () => {
     const catalog = [
       {

@@ -581,6 +581,7 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         models: catalog.models.map((m) => ({
           providerID: m.providerID,
           id: m.id,
+          ...(m.name ? { name: m.name } : {}),
           variants: m.variants,
         })),
       };

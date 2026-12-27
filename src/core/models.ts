@@ -7,6 +7,7 @@ export interface AvailableModelEntry {
   spec: string;
   providerID: string;
   id: string;
+  name?: string;
   enabled: boolean;
   status: string;
   variants: string[];
@@ -127,10 +128,12 @@ export async function listAvailableModels(
     : rawModels.filter((m: any) => m.enabled !== false && m.status !== "deprecated");
   const models: AvailableModelEntry[] = filtered.map((m: any) => {
     const id = m.modelID ?? m.id;
+    const name = typeof m.name === "string" && m.name.trim() ? m.name.trim() : undefined;
     return {
       spec: `${m.providerID}/${id}`,
       providerID: m.providerID,
       id,
+      ...(name ? { name } : {}),
       enabled: m.enabled,
       status: m.status,
       variants: (m.variants ?? []).map((v: any) => v.id),

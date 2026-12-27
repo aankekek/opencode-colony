@@ -2127,6 +2127,72 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
     }
   });
 
+  test("getRoleConfig preserves friendly model name and enables name-based recommended matching", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-role-model-names-"));
+    try {
+      const { db, handlers } = await createDirectRoleConfigHandlers(tempDir, {
+        catalog: [
+          {
+            providerID: "opencode-go",
+            id: "alias-ds-id",
+            name: "DeepSeek V4.1 Flash",
+            enabled: true,
+            status: "active",
+            variants: [{ id: "high" }, { id: "max" }],
+          },
+          {
+            providerID: "opencode-go",
+            id: "alias-ember-id",
+            name: "Muse Ember 1.1",
+            enabled: true,
+            status: "active",
+            variants: [{ id: "max" }],
+          },
+          {
+            providerID: "openai",
+            id: "gpt-5.4",
+            enabled: true,
+            status: "active",
+            variants: [],
+          },
+        ] as any,
+        defaultModel: { providerID: "openai", modelID: "gpt-5.4" },
+        roleModels: {},
+      });
+
+      const cfg = (await handlers.getRoleConfig({})) as {
+        roleModels: Record<string, string>;
+        models: Array<{ providerID: string; id: string; name?: string; variants: string[] }>;
+      };
+      expect(cfg.models).toEqual([
+        {
+          providerID: "opencode-go",
+          id: "alias-ds-id",
+          name: "DeepSeek V4.1 Flash",
+          variants: ["high", "max"],
+        },
+        {
+          providerID: "opencode-go",
+          id: "alias-ember-id",
+          name: "Muse Ember 1.1",
+          variants: ["max"],
+        },
+        {
+          providerID: "openai",
+          id: "gpt-5.4",
+          variants: [],
+        },
+      ]);
+      // Name-based regex matching in resolveRecommendedRoleModels now works through listAvailableModels.
+      expect(cfg.roleModels.coordinator).toBe("opencode-go/alias-ds-id#high");
+      expect(cfg.roleModels.worker).toBe("opencode-go/alias-ember-id#max");
+      expect(cfg.roleModels.verifier).toBe("opencode-go/alias-ds-id#max");
+      db.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   test("setAutoAllowShell(false) overrides static overrideShellAllow and downgrades live session shell permissions to ask", async () => {
     await withBridgeHarness(
       async ({ registeredHandlers, registeredTools, sessionUpdates }, tempDir) => {

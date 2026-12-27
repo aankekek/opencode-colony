@@ -21,7 +21,7 @@
    - **Details:** `provisionMemberWorkspace` runs `git clone --dissociate --no-checkout <gitRoot> <dir>` followed by `git checkout -b colony/<id>/<name>`. Because `--no-checkout` sets `HEAD` to the source commit while leaving the index and working tree empty, `git checkout -b` (without `-f`) transitions from `HEAD` to the same commit without materializing files on disk — leaving only `.git` in `dir` and staging every repo file as deleted (`D`). `test/workspace.test.ts` masked this by asserting `git show HEAD:README.md` instead of checking files on disk.
    - **Fix:** Remove `--no-checkout` (or run `git checkout -f -B <branch> HEAD`) and assert real file materialization plus a clean `git status --porcelain` in `test/workspace.test.ts`.
 
-2. **Friendly model `name` is stripped in `listAvailableModels` and `getRoleConfig`, breaking `model_picker.js` labels and `m.name` matching in `recommended-models.ts`**
+2. [x] **Friendly model `name` is stripped in `listAvailableModels` and `getRoleConfig`, breaking `model_picker.js` labels and `m.name` matching in `recommended-models.ts`**
    - **Location:** [src/core/models.ts](src/core/models.ts#L126), [src/bridge/rpc-handlers.ts](src/bridge/rpc-handlers.ts#L610), [gui/model_picker.js](gui/model_picker.js#L121), [src/core/recommended-models.ts](src/core/recommended-models.ts#L107).
    - **Details:** Both model serializers drop `m.name`, making the two-line friendly model label rendering in `gui/model_picker.js` and `m.name` regex matching in `resolveRecommendedRoleModels` dead in production.
    - **Fix:** Preserve `name: typeof m.name === "string" ? m.name : undefined` in `CatalogModel`, `listAvailableModels`, `COLONY_RPC_DEF.getRoleConfig`, and `/api/colony`.
