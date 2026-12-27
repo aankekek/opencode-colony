@@ -1321,3 +1321,400 @@ describe("board token exchange", () => {
     }
   });
 });
+
+describe("board pane async races (Bug #33)", () => {
+  const appPath33 = join(dirname(fileURLToPath(import.meta.url)), "..", "assets", "colony_board", "app.js");
+  const appSource33 = readFileSync(appPath33, "utf8");
+
+  function sliceBetween33(startMarker: string, endMarker: string): string {
+    const start = appSource33.indexOf(startMarker);
+    const end = appSource33.indexOf(endMarker, start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    return appSource33.slice(start, end);
+  }
+
+  function deferred33<T = any>() {
+    let resolve!: (value: T) => void;
+    let reject!: (error: any) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  async function flush33() {
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+  }
+
+  const msg33 = (seq: number) => ({ seq, agent: "w1", text: `post ${seq}`, mentions: [] as string[] });
+  const seqs33 = (messages: any[]) => messages.map((m) => m.seq);
+
+  function makeHarness33() {
+    const holder: any = {
+      getJson: async () => {
+        throw new Error("getJson not stubbed");
+      },
+      renderFeedCalls: 0,
+      renderRawCalls: 0,
+      warnings: [] as any[],
+    };
+    const elements = new Map<string, any>();
+    const makeEl = (): any => ({
+      value: "",
+      classList: {
+        add() {},
+        remove() {},
+        toggle() {},
+      },
+    });
+    const ctx: any = {
+      $: (id: string) => {
+        if (!elements.has(id)) elements.set(id, makeEl());
+        return elements.get(id);
+      },
+      getJson: (...args: any[]) => holder.getJson(...args),
+      renderFeed: () => {
+        holder.renderFeedCalls++;
+      },
+      renderRaw: () => {
+        holder.renderRawCalls++;
+      },
+      renderMeta: () => {},
+      renderAgents: () => {},
+      renderFilters: () => {},
+      renderChannels: () => {},
+      renderMembers: () => {},
+      renderGraph: () => {},
+      renderOverview: () => {},
+      autoSelectTab: () => {},
+      setLive: () => {},
+      targetsOf: () => ({ direct: new Set(), viaAll: new Set() }),
+      replayStop: () => {},
+      closeGifModal: () => {},
+      frameTeardown: () => {},
+      currentConv: () => "conv-1",
+      params: new URLSearchParams(""),
+      urlTabChosen: false,
+      document: { documentElement: { scrollHeight: 1000 }, body: { scrollHeight: 1000 } },
+      window: { scrollY: 0, innerHeight: 800, scrollTo: () => {} },
+      console: {
+        warn: (...args: any[]) => {
+          holder.warnings.push(args);
+        },
+        log: () => {},
+        error: () => {},
+      },
+      setTimeout,
+      clearTimeout,
+      URLSearchParams,
+    };
+
+    const resetSlice = sliceBetween33("  function resetColony(id) {", "\n  function showView(view) {");
+    const loadRawSlice = sliceBetween33("  async function loadRawIfNeeded() {", "\n  async function loadOlderMessages() {");
+    const loadOlderSlice = sliceBetween33("  async function loadOlderMessages() {", "\n  function ingest(snap) {");
+    const ingestSlice = sliceBetween33("  function ingest(snap) {", "\n  // ---------- rendering ----------");
+
+    const code = `
+      let feedMarkup = '';
+      const frame = { failed: null };
+      const nearBottom = () => true;
+      const state = {
+        conv: null, colony: null, view: 'board', etag: '', rawEtag: '',
+        rawLoading: false, rawRequestSeq: 0, rawCache: null,
+        loadingOlder: false, olderRequestSeq: 0, olderMessages: [], olderHasMore: null,
+        snap: null, me: null, seenSeqs: new Set(), firstLoad: true,
+        hiddenAgents: new Set(), memberFilter: null, channel: '', tab: 'feed', tabChosen: false,
+        newEdgeKeys: new Set(), lastOk: 0, expanded: new Set(), rawKind: 'members',
+        stick: true, unseen: null,
+      };
+      ${resetSlice}
+      ${loadRawSlice}
+      ${loadOlderSlice}
+      ${ingestSlice}
+      ({ state, resetColony, loadRawIfNeeded, loadOlderMessages, ingest });
+    `;
+    const api = vm.runInNewContext(code, ctx, { filename: "app.js race harness" }) as any;
+    return { api, holder };
+  }
+
+  test("state carries monotonic request sequences and resetColony increments both", () => {
+    expect(appSource33).toContain("rawRequestSeq: 0");
+    expect(appSource33).toContain("olderRequestSeq: 0");
+    expect(appSource33).toContain("state.rawRequestSeq++");
+    expect(appSource33).toContain("state.olderRequestSeq++");
+
+    const { api } = makeHarness33();
+    expect(api.state.rawRequestSeq).toBe(0);
+    expect(api.state.olderRequestSeq).toBe(0);
+    api.resetColony("colony-A");
+    expect(api.state.rawRequestSeq).toBe(1);
+    expect(api.state.olderRequestSeq).toBe(1);
+    api.resetColony("colony-B");
+    expect(api.state.rawRequestSeq).toBe(2);
+    expect(api.state.olderRequestSeq).toBe(2);
+    expect(api.state.colony).toBe("colony-B");
+    expect(api.state.snap).toBeNull();
+  });
+
+  test("resetColony invalidates an in-flight raw request without clobbering the new colony's request", async () => {
+    const { api, holder } = makeHarness33();
+    const deferreds: any[] = [];
+    holder.getJson = () => {
+      const d = deferred33();
+      deferreds.push(d);
+      return d.promise;
+    };
+    const state = api.state;
+    Object.assign(state, {
+      colony: "colony-A",
+      etag: "e1",
+      rawEtag: "",
+      tab: "raw",
+      snap: { messages: [msg33(1)], raw: null, hasMore: false },
+    });
+    const pOld = api.loadRawIfNeeded();
+    expect(state.rawLoading).toBe(true);
+    expect(state.rawRequestSeq).toBe(1);
+
+    api.resetColony("colony-B");
+    expect(state.rawRequestSeq).toBe(2);
+    expect(state.rawLoading).toBe(false);
+
+    Object.assign(state, { etag: "eB", snap: { messages: [msg33(2)], raw: null, hasMore: false } });
+    const pNew = api.loadRawIfNeeded();
+    expect(state.rawRequestSeq).toBe(3);
+    expect(state.rawLoading).toBe(true);
+    expect(deferreds).toHaveLength(2);
+
+    const renderRawBefore = holder.renderRawCalls;
+    deferreds[0].resolve({ raw: { board: "old" } });
+    await pOld;
+    await flush33();
+    // The stale request must not clear the active flag, cache its raw, render, or follow up.
+    expect(state.rawLoading).toBe(true);
+    expect(state.rawCache).toBeNull();
+    expect(state.rawEtag).toBe("");
+    expect(holder.renderRawCalls).toBe(renderRawBefore);
+    expect(deferreds).toHaveLength(2);
+
+    deferreds[1].resolve({ raw: { board: "new" } });
+    await pNew;
+    await flush33();
+    expect(state.rawLoading).toBe(false);
+    expect(state.rawCache).toEqual({ board: "new" });
+    expect(state.rawEtag).toBe("eB");
+    expect(state.snap.raw).toEqual({ board: "new" });
+  });
+
+  test("loadRawIfNeeded catches up when etag advances in flight, and does not retry-loop on failure", async () => {
+    // Catch-up: a poll advances etag while the raw fetch is in flight; the
+    // discarded response must trigger exactly one follow-up fetch.
+    {
+      const { api, holder } = makeHarness33();
+      const deferreds: any[] = [];
+      holder.getJson = () => {
+        const d = deferred33();
+        deferreds.push(d);
+        return d.promise;
+      };
+      const state = api.state;
+      Object.assign(state, {
+        colony: "colony-A",
+        etag: "e1",
+        rawEtag: "",
+        tab: "raw",
+        snap: { messages: [msg33(1)], raw: null, hasMore: false },
+      });
+      const p1 = api.loadRawIfNeeded();
+      state.etag = "e2";
+      state.snap = { messages: [msg33(1), msg33(2)], raw: null, hasMore: false };
+      deferreds[0].resolve({ raw: "old-raw" });
+      await p1;
+      await flush33();
+      expect(deferreds).toHaveLength(2);
+      expect(state.rawLoading).toBe(true);
+      expect(state.rawCache).toBeNull();
+      expect(holder.renderRawCalls).toBe(0);
+
+      deferreds[1].resolve({ raw: "new-raw" });
+      await flush33();
+      expect(state.rawCache).toBe("new-raw");
+      expect(state.rawEtag).toBe("e2");
+      expect(state.snap.raw).toBe("new-raw");
+      expect(state.rawLoading).toBe(false);
+      expect(holder.renderRawCalls).toBe(1);
+      expect(deferreds).toHaveLength(2);
+    }
+
+    // Failure: no follow-up fetch, so a failing endpoint cannot tight-loop.
+    {
+      const { api, holder } = makeHarness33();
+      const deferreds: any[] = [];
+      holder.getJson = () => {
+        const d = deferred33();
+        deferreds.push(d);
+        return d.promise;
+      };
+      const state = api.state;
+      Object.assign(state, {
+        colony: "colony-A",
+        etag: "e1",
+        rawEtag: "",
+        tab: "raw",
+        snap: { messages: [msg33(1)], raw: null, hasMore: false },
+      });
+      const p1 = api.loadRawIfNeeded();
+      state.etag = "e2";
+      deferreds[0].reject(new Error("boom"));
+      await p1;
+      await flush33();
+      expect(deferreds).toHaveLength(1);
+      expect(state.rawLoading).toBe(false);
+      expect(state.rawCache).toBeNull();
+      expect(holder.warnings).toHaveLength(1);
+    }
+  });
+
+  test("stale loadOlderMessages error does not mutate the new colony's state or render the feed", async () => {
+    const { api, holder } = makeHarness33();
+    const deferreds: any[] = [];
+    holder.getJson = () => {
+      const d = deferred33();
+      deferreds.push(d);
+      return d.promise;
+    };
+    const state = api.state;
+    Object.assign(state, {
+      colony: "colony-A",
+      tab: "feed",
+      snap: { messages: [msg33(10), msg33(11)], hasMore: true },
+    });
+    const pOld = api.loadOlderMessages();
+    expect(state.loadingOlder).toBe(true);
+    expect(state.olderRequestSeq).toBe(1);
+
+    api.resetColony("colony-B");
+    expect(state.olderRequestSeq).toBe(2);
+    expect(state.loadingOlder).toBe(false);
+    Object.assign(state, { snap: { messages: [msg33(200)], hasMore: true } });
+
+    const pNew = api.loadOlderMessages();
+    expect(state.olderRequestSeq).toBe(3);
+    expect(state.loadingOlder).toBe(true);
+    expect(deferreds).toHaveLength(2);
+
+    const renderBeforeOldSettles = holder.renderFeedCalls;
+    deferreds[0].reject(new Error("old fail"));
+    await pOld;
+    await flush33();
+    expect(state.loadingOlder).toBe(true);
+    expect(holder.renderFeedCalls).toBe(renderBeforeOldSettles);
+    expect(seqs33(state.snap.messages)).toEqual([200]);
+    expect(state.snap.hasMore).toBe(true);
+    expect(state.olderMessages).toEqual([]);
+
+    deferreds[1].resolve({ messages: [msg33(199)], hasMore: false });
+    await pNew;
+    expect(state.loadingOlder).toBe(false);
+    expect(seqs33(state.olderMessages)).toEqual([199]);
+    expect(seqs33(state.snap.messages)).toEqual([199, 200]);
+    expect(state.snap.hasMore).toBe(false);
+  });
+
+  test("stale loadOlderMessages success does not leak old messages into the new colony", async () => {
+    const { api, holder } = makeHarness33();
+    const deferreds: any[] = [];
+    holder.getJson = () => {
+      const d = deferred33();
+      deferreds.push(d);
+      return d.promise;
+    };
+    const state = api.state;
+    Object.assign(state, {
+      colony: "colony-A",
+      tab: "feed",
+      snap: { messages: [msg33(10), msg33(11)], hasMore: true },
+    });
+    const pOld = api.loadOlderMessages();
+    api.resetColony("colony-B");
+    Object.assign(state, { snap: { messages: [msg33(200)], hasMore: true } });
+    const pNew = api.loadOlderMessages();
+
+    const renderBeforeOldSettles = holder.renderFeedCalls;
+    deferreds[0].resolve({ messages: [msg33(9)], hasMore: false });
+    await pOld;
+    await flush33();
+    expect(state.loadingOlder).toBe(true);
+    expect(holder.renderFeedCalls).toBe(renderBeforeOldSettles);
+    expect(seqs33(state.snap.messages)).toEqual([200]);
+    expect(state.olderMessages).toEqual([]);
+    expect(state.snap.hasMore).toBe(true);
+
+    deferreds[1].resolve({ messages: [msg33(199)], hasMore: false });
+    await pNew;
+    expect(seqs33(state.snap.messages)).toEqual([199, 200]);
+    expect(state.loadingOlder).toBe(false);
+  });
+
+  test("ingest preserves rawCache across same-colony etag changes, but not across resetColony", () => {
+    const { api } = makeHarness33();
+    const state = api.state;
+    const cached = { board: "cached-board", members: "", view: "" };
+    Object.assign(state, { colony: "colony-A", rawCache: cached, rawEtag: "e1", olderMessages: [], firstLoad: false });
+    state.seenSeqs.add(1);
+
+    const snap1: any = { etag: "e2", raw: null, messages: [msg33(2)], members: [], hasMore: false };
+    api.ingest(snap1);
+    expect(snap1.raw).toBe(cached);
+    expect(state.snap.raw).toBe(cached);
+    expect(state.rawCache).toBe(cached);
+    expect(state.rawEtag).toBe("e1");
+
+    const snap2: any = { etag: "e3", raw: null, messages: [msg33(3)], members: [], hasMore: false };
+    api.ingest(snap2);
+    expect(snap2.raw).toBe(cached);
+
+    api.resetColony("colony-B");
+    expect(state.rawCache).toBeNull();
+    const snapB: any = { etag: "eB1", raw: null, messages: [msg33(1)], members: [], hasMore: false };
+    api.ingest(snapB);
+    expect(snapB.raw).toBeNull();
+  });
+
+  test("ingest preserves sliding-window boundary messages so no seq gap appears", () => {
+    const { api } = makeHarness33();
+    const state = api.state;
+    Object.assign(state, {
+      colony: "colony-A",
+      olderMessages: [msg33(1), msg33(2), msg33(3)],
+      olderHasMore: true,
+      firstLoad: false,
+      snap: {
+        etag: "e1",
+        raw: null,
+        messages: [1, 2, 3, 4, 5, 6].map(msg33),
+        members: [],
+        hasMore: false,
+      },
+    });
+    for (const seq of [1, 2, 3, 4, 5, 6]) state.seenSeqs.add(seq);
+
+    // The live window shifts 4..6 -> 5..7: seq 4 is evicted from the window
+    // but must be merged into olderMessages instead of leaving a 3|5 gap.
+    const incoming: any = { etag: "e2", raw: null, messages: [msg33(5), msg33(6), msg33(7)], members: [], hasMore: false };
+    api.ingest(incoming);
+    expect(seqs33(state.olderMessages)).toEqual([1, 2, 3, 4]);
+    expect(seqs33(state.snap.messages)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(state.snap.hasMore).toBe(true);
+
+    // A further shift to 7..8 evicts 5 and 6 the same way, without duplicates.
+    const incoming2: any = { etag: "e3", raw: null, messages: [msg33(7), msg33(8)], members: [], hasMore: false };
+    api.ingest(incoming2);
+    expect(seqs33(state.olderMessages)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(seqs33(state.snap.messages)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+  });
+});

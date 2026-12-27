@@ -33,8 +33,10 @@
     etag: '',
     rawEtag: '',
     rawLoading: false,
+    rawRequestSeq: 0,
     rawCache: null,
     loadingOlder: false,
+    olderRequestSeq: 0,
     olderMessages: [],
     olderHasMore: null,
     snap: null,
@@ -336,6 +338,8 @@
   // Forget everything about the shown colony (the colony or "you" changed).
   function resetColony(id) {
     state.colony = id;
+    state.rawRequestSeq++;
+    state.olderRequestSeq++;
     state.etag = '';
     state.rawEtag = '';
     state.rawLoading = false;
@@ -450,6 +454,8 @@
     if (state.tab !== 'raw' || !state.snap || state.rawLoading || state.rawEtag === state.etag) return;
     const targetColony = state.colony;
     const targetEtag = state.etag;
+    const reqSeq = ++state.rawRequestSeq;
+    let failed = false;
     state.rawLoading = true;
     try {
       const q = new URLSearchParams();
@@ -458,15 +464,22 @@
       const urlColonyId = params.get('colonyId');
       if (urlColonyId) q.set('colonyId', urlColonyId);
       const r = await getJson(`/api/colony/raw?${q}`);
-      if (state.colony !== targetColony || state.etag !== targetEtag || !state.snap) return;
+      if (reqSeq !== state.rawRequestSeq || state.colony !== targetColony || !state.snap) return;
+      if (state.etag !== targetEtag) return;
       state.rawCache = r.raw ?? null;
       state.rawEtag = targetEtag;
       state.snap.raw = state.rawCache;
       renderRaw();
     } catch (e) {
+      failed = true;
       console.warn(e);
     } finally {
-      state.rawLoading = false;
+      if (reqSeq === state.rawRequestSeq) {
+        state.rawLoading = false;
+        if (!failed && state.tab === 'raw' && state.snap && state.colony === targetColony && state.rawEtag !== state.etag) {
+          void loadRawIfNeeded();
+        }
+      }
     }
   }
 
@@ -479,6 +492,7 @@
       if (m.seq < oldest) oldest = m.seq;
     }
     const targetColony = state.colony;
+    const reqSeq = ++state.olderRequestSeq;
     state.loadingOlder = true;
     renderFeed();
     try {
@@ -488,7 +502,7 @@
       const urlColonyId = params.get('colonyId');
       if (urlColonyId) q.set('colonyId', urlColonyId);
       const r = await getJson(`/api/colony/messages?${q}`);
-      if (state.colony !== targetColony || !state.snap) return;
+      if (reqSeq !== state.olderRequestSeq || state.colony !== targetColony || !state.snap) return;
       const older = Array.isArray(r.messages) ? r.messages : [];
       const fresh = [];
       for (const m of older) {
@@ -513,17 +527,39 @@
       if (delta > 0) window.scrollTo({ top: prevScroll + delta, behavior: 'auto' });
       state.stick = wasStick && nearBottom();
     } catch (e) {
+      if (reqSeq !== state.olderRequestSeq || state.colony !== targetColony || !state.snap) return;
       console.warn(e);
       state.loadingOlder = false;
       renderFeed();
     } finally {
-      state.loadingOlder = false;
+      if (reqSeq === state.olderRequestSeq) {
+        state.loadingOlder = false;
+      }
     }
   }
 
   function ingest(snap) {
     if (state.olderMessages.length && Array.isArray(snap.messages)) {
       const incomingSeqs = new Set(snap.messages.map((m) => m.seq));
+      if (snap.messages.length && state.snap && Array.isArray(state.snap.messages)) {
+        let minIncomingSeq = Infinity;
+        for (const m of snap.messages) {
+          if (m.seq < minIncomingSeq) minIncomingSeq = m.seq;
+        }
+        if (Number.isFinite(minIncomingSeq)) {
+          const olderSeqs = new Set(state.olderMessages.map((m) => m.seq));
+          const evicted = state.snap.messages.filter(
+            (m) => m.seq < minIncomingSeq && !olderSeqs.has(m.seq) && !incomingSeqs.has(m.seq),
+          );
+          if (evicted.length) {
+            const bySeq = new Map();
+            for (const m of [...state.olderMessages, ...evicted]) {
+              if (!bySeq.has(m.seq)) bySeq.set(m.seq, m);
+            }
+            state.olderMessages = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+          }
+        }
+      }
       const keptOlder = state.olderMessages.filter((m) => !incomingSeqs.has(m.seq));
       if (keptOlder.length) {
         snap.messages = [...keptOlder, ...snap.messages];
@@ -539,7 +575,7 @@
         state.seenSeqs.add(m.seq);
       }
     }
-    if (snap.raw == null && state.rawCache && state.rawEtag === snap.etag) {
+    if (snap.raw == null && state.rawCache != null) {
       snap.raw = state.rawCache;
     }
     state.snap = snap;
