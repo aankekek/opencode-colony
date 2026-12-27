@@ -118,9 +118,9 @@
   // ---------- helpers ----------
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   // "working" means mid-turn (thinking, running a tool, or waiting on the model), so show it as "active".
-  const STATUS_LABEL = { working: 'Active', waiting: 'Waiting', killed: 'Killed' };
+  const STATUS_LABEL = { working: 'Active', waiting: 'Waiting', stopped: 'Stopped', killed: 'Killed' };
   const statusLabel = (st) => STATUS_LABEL[st] || st || '';
-  const STATUS_TIP = { working: 'Active: mid-turn (thinking, running a tool, or waiting on the model)', waiting: 'Waiting: turn ended, asleep on the board until a post wakes it', killed: 'Killed: removed from the colony' };
+  const STATUS_TIP = { working: 'Active: mid-turn (thinking, running a tool, or waiting on the model)', waiting: 'Waiting: turn ended, asleep on the board until a post wakes it', stopped: 'Stopped: execution interrupted before completion', killed: 'Killed: removed from the colony' };
   const members = () => state.snap?.members || [];
   const memberOf = (name) => members().find((m) => m.name === name);
   const memberByLower = (lower) => members().find((m) => m.name.toLowerCase() === lower);
@@ -247,28 +247,82 @@
   // pills that jump to and highlight message #<seq> in the Board tab. Runs on
   // already-escaped HTML; excludes "&#39;" entities and URL/word fragments.
   const CITATION_RE = /(^|[^\p{L}\p{N}_&#/-])#([1-9]\d{0,8})(?![\p{L}\p{N}_-])/gu;
+  function citationButtonHtml(seq) {
+    const target = state.snap?.messages?.find((m) => m.seq === seq);
+    const tip = target ? `Go to #${seq} (${target.agent})` : `Go to #${seq}`;
+    return `<button type="button" class="ref seq-ref" data-seq-ref="${seq}" data-ov-seq="${seq}" data-testid="colony-seq-ref" title="${esc(tip)}">#${seq}</button>`;
+  }
   function highlightCitations(html) {
-    return html
-      .replace(CITATION_RE, (all, pre, digits) => {
-        const seq = Number(digits);
-        if (!Number.isInteger(seq) || seq <= 0) return all;
-        const target = state.snap?.messages?.find((m) => m.seq === seq);
-        const tip = target ? `Go to #${seq} (${target.agent})` : `Go to #${seq}`;
-        return `${pre}<button type="button" class="ref seq-ref" data-seq-ref="${seq}" data-ov-seq="${seq}" data-testid="colony-seq-ref" title="${esc(tip)}">#${seq}</button>`;
-      })
-      .replace(/<code>(<button\b[^>]*\bseq-ref\b[^>]*>#[0-9]+<\/button>)<\/code>/g, '<code class="seq-ref-only">$1</code>');
+    return html.replace(CITATION_RE, (all, pre, digits) => {
+      const seq = Number(digits);
+      if (!Number.isInteger(seq) || seq <= 0) return all;
+      return `${pre}${citationButtonHtml(seq)}`;
+    });
   }
 
-  // Minimal, escape-first markdown renderer (headings, lists, code, bold, italics) + mentions + #seq citations.
+  function splitTableRow(line) {
+    let s = line.trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+    const cells = [];
+    let cur = '';
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '\\' && s[i + 1] === '|') {
+        cur += '|';
+        i++;
+      } else if (s[i] === '|') {
+        cells.push(cur.trim());
+        cur = '';
+      } else {
+        cur += s[i];
+      }
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
+
+  function parseTableAlignments(line) {
+    if (!line || !line.includes('|')) return null;
+    const cells = splitTableRow(line);
+    if (!cells.length) return null;
+    const aligns = [];
+    for (const c of cells) {
+      if (!/^:?-+:?$/.test(c)) return null;
+      const left = c.startsWith(':');
+      const right = c.endsWith(':');
+      aligns.push(left && right ? 'center' : right ? 'right' : left ? 'left' : '');
+    }
+    return aligns;
+  }
+
+  // Minimal, escape-first markdown renderer (headings, lists, tables, code, bold, italics) + mentions + #seq citations.
   function md(src) {
     const lines = String(src || '').split('\n');
     let out = '', inCode = false, code = [], inList = false;
-    const inline = (t) => highlightCitations(highlightMentions(esc(t)
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
-      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/(^|\W)\*([^*]+)\*(?=\W|$)/g, '$1<em>$2</em>')));
+    const inline = (t) => {
+      const codeTokens = [];
+      let html = esc(t).replace(/`([^`]+)`/g, (_, content) => {
+        const idx = codeTokens.length;
+        const seqMatch = content.match(/^#([1-9][0-9]*)$/);
+        if (seqMatch) {
+          const seq = Number(seqMatch[1]);
+          if (Number.isSafeInteger(seq) && seq > 0) {
+            codeTokens.push(`<code class="seq-ref-only">${citationButtonHtml(seq)}</code>`);
+            return `\u0000CODE_${idx}\u0000`;
+          }
+        }
+        codeTokens.push(`<code>${content}</code>`);
+        return `\u0000CODE_${idx}\u0000`;
+      });
+      html = html
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/(^|\W)\*([^*]+)\*(?=\W|$)/g, '$1<em>$2</em>');
+      html = highlightCitations(highlightMentions(html));
+      return html.replace(/\u0000CODE_(\d+)\u0000/g, (_, idx) => codeTokens[Number(idx)]);
+    };
     const closeList = () => { if (inList) { out += '</ul>'; inList = false; } };
-    for (const line of lines) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       if (line.trim().startsWith('```')) {
         if (inCode) {
           out += `<pre>${esc(code.join('\n'))}</pre>`;
@@ -283,6 +337,25 @@
       if (inCode) {
         code.push(line);
         continue;
+      }
+      if (line.includes('|') && i + 1 < lines.length) {
+        const aligns = parseTableAlignments(lines[i + 1]);
+        const headers = aligns ? splitTableRow(line) : null;
+        if (aligns && headers && headers.length === aligns.length) {
+          closeList();
+          const alignAttr = (idx) => (aligns[idx] ? ` style="text-align:${aligns[idx]}"` : '');
+          const thead = `<thead><tr>${headers.map((h, idx) => `<th${alignAttr(idx)}>${inline(h)}</th>`).join('')}</tr></thead>`;
+          const rows = [];
+          let j = i + 2;
+          while (j < lines.length && lines[j].trim() && lines[j].includes('|') && !lines[j].trim().startsWith('```')) {
+            const cells = splitTableRow(lines[j]);
+            rows.push(`<tr>${headers.map((_, idx) => `<td${alignAttr(idx)}>${inline(cells[idx] ?? '')}</td>`).join('')}</tr>`);
+            j++;
+          }
+          out += `<div class="md-table-wrap"><table>${thead}<tbody>${rows.join('')}</tbody></table></div>`;
+          i = j - 1;
+          continue;
+        }
       }
       const h = line.match(/^(#{1,4})\s+(.*)$/);
       if (h) {
@@ -484,9 +557,9 @@
   }
 
   async function loadOlderMessages() {
-    if (state.loadingOlder || !state.snap || !state.snap.hasMore) return;
+    if (state.loadingOlder || !state.snap || !state.snap.hasMore) return false;
     const msgs = state.snap.messages || [];
-    if (!msgs.length) return;
+    if (!msgs.length) return false;
     let oldest = msgs[0].seq;
     for (const m of msgs) {
       if (m.seq < oldest) oldest = m.seq;
@@ -502,7 +575,7 @@
       const urlColonyId = params.get('colonyId');
       if (urlColonyId) q.set('colonyId', urlColonyId);
       const r = await getJson(`/api/colony/messages?${q}`);
-      if (reqSeq !== state.olderRequestSeq || state.colony !== targetColony || !state.snap) return;
+      if (reqSeq !== state.olderRequestSeq || state.colony !== targetColony || !state.snap) return false;
       const older = Array.isArray(r.messages) ? r.messages : [];
       const fresh = [];
       for (const m of older) {
@@ -526,11 +599,13 @@
       const delta = document.documentElement.scrollHeight - prevHeight;
       if (delta > 0) window.scrollTo({ top: prevScroll + delta, behavior: 'auto' });
       state.stick = wasStick && nearBottom();
+      return true;
     } catch (e) {
-      if (reqSeq !== state.olderRequestSeq || state.colony !== targetColony || !state.snap) return;
+      if (reqSeq !== state.olderRequestSeq || state.colony !== targetColony || !state.snap) return false;
       console.warn(e);
       state.loadingOlder = false;
       renderFeed();
+      return false;
     } finally {
       if (reqSeq === state.olderRequestSeq) {
         state.loadingOlder = false;
@@ -579,6 +654,8 @@
       snap.raw = state.rawCache;
     }
     state.snap = snap;
+    // The feed can render before Overview or Members has resolved a custom coordinator name.
+    if (window.ColonyHive) window.ColonyHive.leadName = (snap.members || []).find(m => m.role === 'coordinator')?.name || 'coordinator';
     setLive(true);
     // Seqs this conversation's member does not see (channels only).
     state.unseen = Array.isArray(snap.unseen) ? new Set(snap.unseen) : null;
@@ -1468,6 +1545,7 @@
       line: read('var(--sw-line, rgba(29,31,33,0.08))', 'rgba(29,31,33,0.08)'),
       track: read('color-mix(in srgb, var(--sw-fg, #1d1f21) 12%, transparent)', 'rgba(29,31,33,0.12)'),
       success: read('var(--sw-success, #63984f)', '#63984f'),
+      warning: read('var(--sw-warning, #d99a0b)', '#d99a0b'),
       nodeBorder: read('color-mix(in srgb, var(--sw-fg, #1d1f21) 22%, transparent)', 'rgba(29,31,33,0.22)'),
       ringStroke: read('color-mix(in srgb, var(--sw-fg, #1d1f21) 30%, transparent)', 'rgba(29,31,33,0.30)'),
       bcastBorder: read('color-mix(in srgb, var(--sw-fg, #1d1f21) 18%, transparent)', 'rgba(29,31,33,0.18)'),
@@ -1658,6 +1736,9 @@
           ctx.strokeStyle = theme.faint;
           ctx.lineWidth = 1.5;
           ctx.stroke();
+        } else if (status === 'stopped') {
+          ctx.fillStyle = theme.warning;
+          ctx.fill();
         } else if (status === 'killed') {
           ctx.fillStyle = theme.faint;
           ctx.fill();
@@ -2547,7 +2628,7 @@
       if (m.local === false || canOpenConversation()) openConversation(m.conversation_id);
       else toast(`Opening ${a.target}'s conversation needs the app.`);
     } else if (a.type === 'board_post') {
-      goToPost(a.target);
+      void goToPost(a.target);
     } else if (a.type === 'url') {
       window.open(a.target, '_blank', 'noopener,noreferrer');
     } else if (a.type === 'file') {
@@ -2574,10 +2655,44 @@
     if (state.tab === 'graph' && state.snap) renderGraph();
   }
 
-  function goToPost(seq) {
-    const s = state.snap;
+  const MAX_GOTO_PAGES = 20;
+
+  async function goToPost(seq) {
+    let s = state.snap;
     if (!s || !posInt(seq)) return;
-    if (!s.messages?.some((m) => m.seq === seq)) return;
+    const targetColony = state.colony;
+    let found = s.messages?.some((m) => m.seq === seq);
+    if (!found && s.hasMore && s.messages?.length) {
+      const oldestSeq = (msgs) => {
+        let min = Infinity;
+        for (const m of msgs) {
+          if (m.seq < min) min = m.seq;
+        }
+        return min;
+      };
+      let prevOldest = oldestSeq(s.messages);
+      if (seq < prevOldest) {
+        for (let page = 0; page < MAX_GOTO_PAGES; page++) {
+          if (state.colony !== targetColony || !state.snap || !state.snap.hasMore) break;
+          if (state.loadingOlder) break;
+          const ok = await loadOlderMessages();
+          if (!ok || state.colony !== targetColony || !state.snap) break;
+          s = state.snap;
+          if (s.messages?.some((m) => m.seq === seq)) {
+            found = true;
+            break;
+          }
+          const nextOldest = oldestSeq(s.messages || []);
+          if (!Number.isFinite(nextOldest) || nextOldest >= prevOldest || seq >= nextOldest) break;
+          prevOldest = nextOldest;
+        }
+      }
+    }
+    if (state.colony !== targetColony || !state.snap) return;
+    if (!found) {
+      toast(`Post #${seq} isn't available.`);
+      return;
+    }
     state.stick = false;
     selectTab('feed', false, true);
     let el = $('feed').querySelector(`[data-seq="${seq}"]`);
@@ -2585,7 +2700,10 @@
       clearFilters();
       el = $('feed').querySelector(`[data-seq="${seq}"]`);
     }
-    if (!el) return;
+    if (!el) {
+      toast(`Post #${seq} isn't visible in the feed.`);
+      return;
+    }
     state.stick = false;
     el.scrollIntoView({ block: 'center' });
     el.classList.remove('target');
@@ -2936,7 +3054,7 @@
     if (open) return openConversation(open.dataset.open);
     const seq = e.target.closest('[data-ov-seq]');
     if (seq) {
-      if (seq.dataset.ovSeq) goToPost(Number(seq.dataset.ovSeq));
+      if (seq.dataset.ovSeq) void goToPost(Number(seq.dataset.ovSeq));
       return;
     }
   });
@@ -3034,7 +3152,7 @@
     const seqRef = e.target.closest('[data-seq-ref], [data-ov-seq]');
     if (seqRef) {
       const targetSeq = Number(seqRef.dataset.seqRef || seqRef.dataset.ovSeq);
-      if (targetSeq) goToPost(targetSeq);
+      if (targetSeq) void goToPost(targetSeq);
       return;
     }
     let more = e.target.closest('.msg-more');
@@ -3087,7 +3205,7 @@
     const seqRef = e.target.closest('[data-seq-ref], [data-ov-seq]');
     if (seqRef) {
       const targetSeq = Number(seqRef.dataset.seqRef || seqRef.dataset.ovSeq);
-      if (targetSeq) goToPost(targetSeq);
+      if (targetSeq) void goToPost(targetSeq);
     }
   });
   document.querySelectorAll('.raw-btn').forEach((b) => b.addEventListener('click', () => {

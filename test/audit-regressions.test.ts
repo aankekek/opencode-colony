@@ -12,7 +12,8 @@ import { buildMemberOpeningPrompt, COORDINATOR_PROTOCOL } from "../src/core/prom
 import { validateChannelName, validateMemberName } from "../src/core/security.js";
 import { parseVerifierVerdict } from "../src/core/verdict.js";
 import { cleanupMemberWorkspace, DIRCOPY_MARKER_FILE, provisionMemberWorkspace } from "../src/workspace/workspace.js";
-import { openSqliteDatabase } from "../src/storage/db.js";
+import { openSqliteDatabase, ColonyBoardDB } from "../src/storage/db.js";
+import { registerColonyCommands } from "../src/runtime/commands.js";
 
 function createHarness(repoDir: string, dbPath: string) {
   const tools = new Map<string, any>();
@@ -2950,6 +2951,56 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
     }
   });
 
+  test("autoSpawnVerifier persists to workspace-policy.json across plugin restarts", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-auto-verifier-"));
+    const repoDir = join(root, "repo");
+    const dataDir = join(root, "data");
+    const dbPath = join(dataDir, "board.db");
+    const policyPath = join(dataDir, "workspace-policy.json");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    // Phase 1: default true -> toggle false -> persisted to workspace-policy.json
+    const h1 = createHarness(repoDir, dbPath);
+    const cleanup1 = (await colonyRuntimePlugin.setup(h1.ctx)) as () => Promise<void>;
+    try {
+      const handlers = (h1.ctx as any)._rpcHandlers;
+      expect((await handlers.getRoleConfig({})).autoSpawnVerifier).toBe(true);
+
+      const setOff = await handlers.setAutoSpawnVerifier({ enabled: false });
+      expect(setOff).toEqual({ ok: true, autoSpawnVerifier: false });
+
+      expect(existsSync(policyPath)).toBe(true);
+      const savedPolicy = JSON.parse(readFileSync(policyPath, "utf8")) as {
+        autoAllowShell: boolean;
+        autoSpawnMonitor: boolean;
+        autoSpawnVerifier: boolean;
+      };
+      expect(savedPolicy.autoSpawnVerifier).toBe(false);
+    } finally {
+      await cleanup1();
+    }
+
+    // Phase 2: fresh plugin instance loads persisted false value
+    const h2 = createHarness(repoDir, dbPath);
+    const cleanup2 = (await colonyRuntimePlugin.setup(h2.ctx)) as () => Promise<void>;
+    try {
+      const handlers = (h2.ctx as any)._rpcHandlers;
+      expect((await handlers.getRoleConfig({})).autoSpawnVerifier).toBe(false);
+
+      const setOn = await handlers.setAutoSpawnVerifier({ enabled: true });
+      expect(setOn).toEqual({ ok: true, autoSpawnVerifier: true });
+      const savedPolicy = JSON.parse(readFileSync(policyPath, "utf8")) as {
+        autoSpawnVerifier: boolean;
+      };
+      expect(savedPolicy.autoSpawnVerifier).toBe(true);
+    } finally {
+      await cleanup2();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
   test("autoSpawnMonitor defaults to false and auto-spawns @monitor on first worker add when enabled via setAutoSpawnMonitor", async () => {
     const root = mkdtempSync(join(tmpdir(), "colony-auto-monitor-"));
     const repoDir = join(root, "repo");
@@ -3907,5 +3958,453 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       "provider exploded",
       0,
     );
+  });
+
+  test("Bug 7: non-parked coordinator wakes for earlier unread [blocked] handoff once sibling finishes without @coordinator, without double-waking", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug7-unread-handoff-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, prompts, pushEvent } = createHarness(repoDir, dbPath);
+    (ctx as any).options.autoSpawnVerifier = false;
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const handlers = (ctx as any)._rpcHandlers;
+
+      const addW1 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "worker-1", brief: "Schema work" }, { sessionID: "sess_coord" })).content,
+      );
+      const addW2 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "worker-2", brief: "UI work" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(addW1.ok).toBe(true);
+      expect(addW2.ok).toBe(true);
+      const w1Sess = addW1.spawned[0].session_id as string;
+      const w2Sess = addW2.spawned[0].session_id as string;
+
+      // Put @coordinator in waiting (non-parked idle) state.
+      pushEvent({ type: "session.status", data: { sessionID: "sess_coord", status: { type: "idle" } } });
+      await new Promise((r) => setTimeout(r, 25));
+
+      // @worker-1 posts @coordinator [blocked] while @worker-2 is still working.
+      await postTool.execute({ text: "@coordinator [blocked] need schema decision" }, { sessionID: w1Sess });
+      // Transition @worker-1 to idle while track remains open.
+      pushEvent({ type: "session.status", data: { sessionID: w1Sess, status: { type: "idle" } } });
+      await new Promise((r) => setTimeout(r, 25));
+
+      let snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap.members.find((m: any) => m.name === "worker-1").track_status).toBe("open");
+      expect(snap.members.find((m: any) => m.name === "worker-2").state).toBe("working");
+      expect(prompts.filter((p) => p.sessionID === "sess_coord").length).toBe(0);
+
+      // @worker-2 finishes without mentioning @coordinator -> anyWorking becomes false, allWorkersDone is still false.
+      await postTool.execute({ text: "[done] finished UI" }, { sessionID: w2Sess });
+      await new Promise((r) => setTimeout(r, 25));
+
+      const coordPrompts = prompts.filter((p) => p.sessionID === "sess_coord");
+      expect(coordPrompts.length).toBe(1);
+      expect(coordPrompts[0].text).toContain("Colony handoff ready on board");
+
+      // Subsequent idle events must not double-wake @coordinator.
+      pushEvent({ type: "session.idle", data: { sessionID: "sess_coord" } });
+      pushEvent({ type: "session.idle", data: { sessionID: w2Sess } });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(prompts.filter((p) => p.sessionID === "sess_coord").length).toBe(1);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("Bug 9: incremental VERIFIED summary after busy verifier prevents duplicate incremental [verify] while still requiring final [verify]", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug9-dup-incremental-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, pushEvent } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const handlers = (ctx as any)._rpcHandlers;
+
+      const addW1 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "worker-1", brief: "Track 1" }, { sessionID: "sess_coord" })).content,
+      );
+      const addW2 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "worker-2", brief: "Track 2" }, { sessionID: "sess_coord" })).content,
+      );
+      const addVer = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "verifier", role: "verifier", brief: "Verify tracks" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addW1.ok).toBe(true);
+      expect(addW2.ok).toBe(true);
+      expect(addVer.ok).toBe(true);
+      const w1Sess = addW1.spawned[0].session_id as string;
+      const w2Sess = addW2.spawned[0].session_id as string;
+      const verSess = addVer.spawned[0].session_id as string;
+
+      // Ensure verifier is actively working when worker-1 posts [done].
+      pushEvent({ type: "session.status", data: { sessionID: verSess, status: { type: "busy" } } });
+      await new Promise((r) => setTimeout(r, 25));
+
+      // 1. @worker-1 posts [done] while @worker-2 is still open and @verifier is already working.
+      await postTool.execute({ text: "[done] finished track 1" }, { sessionID: w1Sess });
+      await new Promise((r) => setTimeout(r, 25));
+
+      let snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap.members.find((m: any) => m.name === "worker-1").track_status).toBe("done");
+      expect(snap.members.find((m: any) => m.name === "worker-2").track_status).toBe("open");
+      expect(
+        snap.board_posts.filter((p: any) => p.author === "coordinator" && /\[verify\]/i.test(p.body)),
+      ).toHaveLength(0);
+
+      // 2. @verifier posts incremental VERIFIED summary (withholding final PASS) and goes idle.
+      // Mentioning @worker-1 wakes worker-1 back to working, so settle worker-1 idle afterward.
+      await postTool.execute(
+        { text: "@coordinator VERIFIED @worker-1's track (reserving final PASS)" },
+        { sessionID: verSess },
+      );
+      pushEvent({ type: "session.status", data: { sessionID: w1Sess, status: { type: "idle" } } });
+      pushEvent({ type: "session.status", data: { sessionID: verSess, status: { type: "idle" } } });
+      await new Promise((r) => setTimeout(r, 25));
+
+      // 3. No duplicate incremental [verify] post is emitted for @worker-1's [done] post.
+      snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(
+        snap.board_posts.filter((p: any) => p.author === "coordinator" && /\[verify\]/i.test(p.body)),
+      ).toHaveLength(0);
+
+      // 4. When @worker-2 later finishes (all work done), final [verify] IS still requested because hasFreshPass is false.
+      await postTool.execute({ text: "[done] finished track 2" }, { sessionID: w2Sess });
+      await new Promise((r) => setTimeout(r, 25));
+
+      snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      const verifyPosts = snap.board_posts.filter(
+        (p: any) => p.author === "coordinator" && /\[verify\]/i.test(p.body),
+      );
+      expect(verifyPosts).toHaveLength(1);
+      expect(verifyPosts[0].body).toContain("All worker tracks are complete");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("Bug #10: colony kill pre-validates authorization atomically before mutating any matched group target", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug10-atomic-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    const { ctx, tools } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony")!;
+      const handlers = (ctx as any)._rpcHandlers;
+
+      const addW1 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w1", brief: "Caller" }, { sessionID: "sess_coord" })).content,
+      );
+      const w1Sess = addW1.spawned[0].session_id as string;
+
+      // Spawn a w1-owned helper and a coordinator-owned helper, then assign both the same group_prefix.
+      const addOwned = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "grp-1", brief: "Owned by w1" }, { sessionID: w1Sess })).content,
+      );
+      const addUnowned = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "grp-2", brief: "Owned by coordinator" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addOwned.ok).toBe(true);
+      expect(addUnowned.ok).toBe(true);
+
+      const rawDb = await openSqliteDatabase(dbPath);
+      rawDb
+        .prepare("UPDATE members SET group_prefix = ? WHERE name IN ('grp-1', 'grp-2')")
+        .run("grp");
+      rawDb.close();
+
+      // Non-coordinator w1 attempts to kill the group prefix matching both grp-1 (owned) and grp-2 (unowned).
+      const killRes = JSON.parse(
+        (await colonyTool.execute({ action: "kill", name: "grp" }, { sessionID: w1Sess })).content,
+      );
+      expect(killRes.ok).toBe(false);
+      expect(String(killRes.error)).toContain("@grp-2");
+
+      // Neither member may be killed (zero partial kills).
+      const snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap.members.find((m: any) => m.name === "grp-1")?.state).not.toBe("killed");
+      expect(snap.members.find((m: any) => m.name === "grp-2")?.state).not.toBe("killed");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("Bug #10: killing the last working worker cancels quota auto-resume and wakes idle coordinator", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug10-wake-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    const { ctx, tools, prompts, pushEvent } = createHarness(repoDir, dbPath);
+    ctx.options.quotaResumeDelayMs = 80;
+    ctx.options.autoSpawnVerifier = false;
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony")!;
+      const postTool = tools.get("post_message")!;
+
+      const addW1 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w1", brief: "Done worker" }, { sessionID: "sess_coord" }))
+          .content,
+      );
+      const addW2 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w2", brief: "Open worker" }, { sessionID: "sess_coord" }))
+          .content,
+      );
+      const w1Sess = addW1.spawned[0].session_id as string;
+      const w2Sess = addW2.spawned[0].session_id as string;
+
+      // w1 finishes while w2 is still working.
+      await postTool.execute({ text: "[done] track 1 complete" }, { sessionID: w1Sess });
+      pushEvent({ type: "session.status", data: { sessionID: w1Sess, status: { type: "idle" } } });
+
+      // Put coordinator idle (waiting) and schedule a pending quota auto-resume timer on w2.
+      pushEvent({ type: "session.status", data: { sessionID: "sess_coord", status: { type: "idle" } } });
+      pushEvent({
+        type: "session.error",
+        data: { sessionID: w2Sess, error: "429 rate limit exceeded" },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const promptsBeforeKill = prompts.filter((p) => p.sessionID === "sess_coord").length;
+      const workerPromptsBeforeKill = prompts.filter((p) => p.sessionID === w2Sess).length;
+
+      // Kill the last open/working worker.
+      const killRes = JSON.parse(
+        (await colonyTool.execute({ action: "kill", name: "w2" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(killRes.ok).toBe(true);
+
+      // Wait past quotaResumeDelayMs so any uncancelled timer would have fired.
+      await new Promise((r) => setTimeout(r, 120));
+
+      const coordPromptsAfterKill = prompts.filter((p) => p.sessionID === "sess_coord").length;
+      const workerPromptsAfterKill = prompts.filter((p) => p.sessionID === w2Sess).length;
+      expect(workerPromptsAfterKill).toBe(workerPromptsBeforeKill);
+      expect(coordPromptsAfterKill).toBeGreaterThan(promptsBeforeKill);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("Bug #14: zombie 'working' worker reclaim aborts waiters, cancels quota timers, and respects active tool calls", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug14-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(join(root, "data"), { recursive: true });
+    const rawDb = await openSqliteDatabase(dbPath);
+    const db = new ColonyBoardDB(rawDb, join(root, "data"));
+
+    try {
+      const created = db.createColonyWithCoordinator({
+        title: "Stale colony",
+        objective: "old",
+        coordinatorSessionId: "sess_old_coord",
+        workspaceDir: repoDir,
+      });
+      const worker = db.insertMember({
+        colonyId: created.colony.id,
+        name: "zombie-w1",
+        sessionId: "sess_zombie_w1",
+        role: "worker",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: repoDir,
+        brief: "old work",
+        state: "working",
+      });
+      const oldTs = Date.now() - 10 * 60 * 1000;
+      (rawDb as any).prepare("UPDATE colonies SET updated_at = ? WHERE id = ?").run(oldTs, created.colony.id);
+      (rawDb as any).prepare("UPDATE members SET last_active_at = ? WHERE colony_id = ?").run(oldTs, created.colony.id);
+
+      const commands = new Map<string, any>();
+      const syntheticCalls: any[] = [];
+      const abortedWaiters: string[] = [];
+      const cancelledQuota: Array<{ id: string; reset: boolean | undefined }> = [];
+      let activeTools = 1;
+      let allowEnsure = false;
+
+      const ctx: any = {
+        command: {
+          async transform(fn: Function) {
+            fn({ add: (def: any) => commands.set(def.name, def) });
+          },
+        },
+        session: {
+          async synthetic(args: any) {
+            syntheticCalls.push(args);
+          },
+          async interrupt() {},
+          async prompt() {},
+        },
+        model: { async list() { return []; } },
+      };
+
+      await registerColonyCommands(ctx, {
+        db,
+        stallTimeoutMs: 180_000,
+        exitedSessionColony: new Map(),
+        getRpcHandlers: () => undefined,
+        ensureCoordinator: async (sessionId, title, objective) => {
+          if (!allowEnsure) {
+            throw new Error("active colony exists");
+          }
+          const next = db.createColonyWithCoordinator({
+            title: title ?? "New",
+            objective: objective ?? "New",
+            coordinatorSessionId: sessionId,
+            workspaceDir: repoDir,
+          });
+          return { colonyId: next.colony.id, coordinator: next.coordinator };
+        },
+        getActiveToolCount: (sid) => (sid === "sess_zombie_w1" ? activeTools : 0),
+        resolveWaiterAborted: (memberId) => abortedWaiters.push(memberId),
+        cancelQuotaAutoResume: (memberId, resetAttempts) => cancelledQuota.push({ id: memberId, reset: resetAttempts }),
+        emitColonyChanged: () => {},
+      });
+
+      const colonyCmd = commands.get("colony")!;
+
+      // Active tool call > 0 still blocks reclaim even when inactive past zombieThresholdMs.
+      await colonyCmd.execute({ sessionID: "sess_new_coord", prompt: "New work" });
+      expect(db.getColony(created.colony.id)!.status).toBe("running");
+      expect(abortedWaiters).toEqual([]);
+      expect(cancelledQuota).toEqual([]);
+      expect(syntheticCalls).toHaveLength(1);
+      expect(syntheticCalls[0].text).toContain("active tool call");
+
+      // Once active tool count drops to 0, zombie reclaim succeeds and cleans up waiters/quota timers.
+      activeTools = 0;
+      allowEnsure = true;
+      // Fail first ensureCoordinator call so orphan reclaim runs, then succeed on retry.
+      let ensureCalls = 0;
+      commands.clear();
+      await registerColonyCommands(ctx, {
+        db,
+        stallTimeoutMs: 180_000,
+        exitedSessionColony: new Map(),
+        getRpcHandlers: () => undefined,
+        ensureCoordinator: async (sessionId, title, objective) => {
+          ensureCalls++;
+          if (ensureCalls === 1) throw new Error("active colony exists");
+          const next = db.createColonyWithCoordinator({
+            title: title ?? "New",
+            objective: objective ?? "New",
+            coordinatorSessionId: sessionId,
+            workspaceDir: repoDir,
+          });
+          return { colonyId: next.colony.id, coordinator: next.coordinator };
+        },
+        getActiveToolCount: () => 0,
+        resolveWaiterAborted: (memberId) => abortedWaiters.push(memberId),
+        cancelQuotaAutoResume: (memberId, resetAttempts) => cancelledQuota.push({ id: memberId, reset: resetAttempts }),
+        emitColonyChanged: () => {},
+      });
+
+      await commands.get("colony")!.execute({ sessionID: "sess_new_coord", prompt: "New work" });
+      expect(db.getColony(created.colony.id)!.status).toBe("interrupted");
+      expect(abortedWaiters.sort()).toEqual([created.coordinator.id, worker.id].sort());
+      expect(cancelledQuota.map((q) => `${q.id}:${q.reset}`).sort()).toEqual(
+        [`${created.coordinator.id}:true`, `${worker.id}:true`].sort(),
+      );
+      expect(db.getActiveColonies()).toHaveLength(1);
+    } finally {
+      db.close();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("Bug #22: failed multi-shard colony add rolls back earlier shards and posts a [system] notice on main", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug22-rollback-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    const { ctx, tools } = createHarness(repoDir, dbPath);
+    let createCalls = 0;
+    const origCreate = ctx.session.create.bind(ctx.session);
+    ctx.session.create = async (args: any) => {
+      createCalls++;
+      if (createCalls === 3) {
+        throw new Error("Simulated shard-3 session create failure");
+      }
+      return origCreate(args);
+    };
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony")!;
+      const handlers = (ctx as any)._rpcHandlers;
+
+      const addRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            {
+              action: "add",
+              name: "shard",
+              brief: "Process shard",
+              tasks: ["Slice 1", "Slice 2", "Slice 3"],
+            },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addRes.ok).toBe(false);
+      expect(String(addRes.error)).toContain("Simulated shard-3 session create failure");
+
+      const snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      const s1 = snap.members.find((m: any) => m.name === "shard-1");
+      const s2 = snap.members.find((m: any) => m.name === "shard-2");
+      expect(s1?.state).toBe("killed");
+      expect(s2?.state).toBe("killed");
+
+      const rollbackPosts = snap.board_posts.filter(
+        (p: any) => p.channel === "main" && p.author === "system" && p.body.includes("[system]"),
+      );
+      expect(rollbackPosts).toHaveLength(1);
+      expect(rollbackPosts[0].body).toContain("@shard-1");
+      expect(rollbackPosts[0].body).toContain("@shard-2");
+      expect(rollbackPosts[0].body).not.toContain("@shard-3");
+      expect(rollbackPosts[0].body).toContain("Simulated shard-3 session create failure");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
   });
 });

@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
-import { dirname, extname, join, normalize } from "node:path";
+import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_URL_HOSTS,
@@ -17,7 +17,7 @@ import {
   type SynthesizedColonyPlan,
   type SynthesizePlanArgs,
 } from "./plan-synthesis.js";
-import { isVerificationTask } from "../core/verification-tasks.js";
+import { resolvePlanTasks } from "../core/verification-tasks.js";
 import { hasFreshVerifierPass } from "../runtime/monitor.js";
 import type { ColonyBoardDB } from "../storage/db.js";
 import { formatModelSpec, parseModelSpec, type AvailableModelEntry } from "../core/models.js";
@@ -36,6 +36,7 @@ export interface BoardServerDeps {
   setRoleModelDefault: (role: MemberRole, spec: string) => void;
   getRoleModelDefaults: () => Partial<Record<MemberRole, string>>;
   stallTimeoutMs?: number;
+  modelCacheTtlMs?: number;
   workspaceRoot?: string;
 }
 
@@ -51,7 +52,8 @@ const MAX_BODY_BYTES = 65_536;
 const MAX_NARRATOR_FRAMES = 16;
 const NARRATOR_FRAME_TTL_MS = 30_000;
 const MAX_NARRATOR_FRAME_BYTES = 256 * 1024;
-const DEFAULT_STALL_TIMEOUT_MS = 120_000;
+const DEFAULT_STALL_TIMEOUT_MS = 180_000;
+const DEFAULT_MODEL_CACHE_TTL_MS = 15_000;
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ASSETS_DIR = join(__dirname, "..", "..", "assets", "colony_board");
 
@@ -370,9 +372,13 @@ const PRELOAD_JS = `(() => {
   if (token && typeof window.fetch === 'function') {
     const origFetch = window.fetch.bind(window);
     window.fetch = (input, init = {}) => {
-      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input && input.url) || '';
       if (url.startsWith('/api/') || url.startsWith(window.location.origin + '/api/')) {
-        const headers = new Headers(init.headers || (typeof input !== 'string' && input.headers) || undefined);
+        const headers = new Headers(
+          init.headers ||
+            (typeof input !== 'string' && !(input instanceof URL) && input && input.headers) ||
+            undefined,
+        );
         if (!headers.has('Authorization')) headers.set('Authorization', 'Bearer ' + token);
         if (init.method && init.method.toUpperCase() === 'POST' && !headers.has('Content-Type')) {
           headers.set('Content-Type', 'application/json');
@@ -413,6 +419,33 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
   let dead = false;
   const openSockets = new Set<Socket>();
   const narratorFrames = new Map<string, { html: string; expiresAt: number }>();
+  const modelCacheTtlMs = Math.max(0, deps.modelCacheTtlMs ?? DEFAULT_MODEL_CACHE_TTL_MS);
+  let cachedCatalog:
+    | { expiresAt: number; value: Awaited<ReturnType<BoardServerDeps["getAvailableModels"]>> }
+    | undefined;
+  let inflightCatalog: Promise<Awaited<ReturnType<BoardServerDeps["getAvailableModels"]>>> | undefined;
+
+  const getCatalog = async () => {
+    const now = Date.now();
+    if (modelCacheTtlMs > 0 && cachedCatalog && now < cachedCatalog.expiresAt) {
+      return cachedCatalog.value;
+    }
+    if (inflightCatalog) return inflightCatalog;
+    inflightCatalog = deps.getAvailableModels().then(
+      (value) => {
+        if (modelCacheTtlMs > 0) {
+          cachedCatalog = { expiresAt: Date.now() + modelCacheTtlMs, value };
+        }
+        inflightCatalog = undefined;
+        return value;
+      },
+      (err) => {
+        inflightCatalog = undefined;
+        throw err;
+      },
+    );
+    return inflightCatalog;
+  };
 
   const server: Server = createServer(async (req, res) => {
     try {
@@ -608,7 +641,7 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
           deps.workspaceRoot ?? members.find((m) => m.role === "coordinator")?.workspace_dir;
         const frames = effectiveWorkspaceRoot ? extractScreenshotFrames(posts, effectiveWorkspaceRoot) : [];
 
-        const catalog = await deps.getAvailableModels();
+        const catalog = await getCatalog();
         const colonyDir = deps.db.getColonyDir(colony.id);
         const files = omitRaw
           ? { view: readColonyViewSnapshot(colonyDir), raw: null }
@@ -623,32 +656,8 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
             posts,
           });
 
-        const assignedTaskMemberIds = new Set(dbTasks.map((t) => t.assignee_member_id).filter(Boolean));
-        const assignedTaskMemberNames = new Set(dbTasks.map((t) => t.assignee_name).filter(Boolean));
-        const unassignedVerifier =
-          members.find(
-            (m) =>
-              m.role === "verifier" &&
-              m.state !== "killed" &&
-              !assignedTaskMemberIds.has(m.id) &&
-              !assignedTaskMemberNames.has(m.name),
-          ) ??
-          members.find(
-            (m) =>
-              m.role === "verifier" &&
-              !assignedTaskMemberIds.has(m.id) &&
-              !assignedTaskMemberNames.has(m.name),
-          );
-
-        const liveVerifier = members.find(
-          (m) => m.role === "verifier" && m.state !== "killed",
-        );
-        const anyVerifier = members.find((m) => m.role === "verifier");
-        const verificationGateVerifier = unassignedVerifier ?? liveVerifier ?? anyVerifier;
-
-        const verifierHasFreshPass = verificationGateVerifier
-          ? hasFreshVerifierPass(deps.db, colony.id, members)
-          : false;
+        const verifierHasFreshPass =
+          members.some((m) => m.role === "verifier") && hasFreshVerifierPass(deps.db, colony.id, members);
 
         const channelSubscribers = buildChannelSubscribers(deps.db, colony.id, members, posts);
 
@@ -668,60 +677,42 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
           builtinOverview: true,
           systemAttention,
           channels: channels.filter((c) => c.name !== "main"),
-          tasks: dbTasks.map((t) => {
-            if (verificationGateVerifier && isVerificationTask(t)) {
-              const verStatus =
-                colony.status === "completed" || verifierHasFreshPass
-                  ? "done"
-                  : verificationGateVerifier.state === "working"
-                    ? "assigned"
-                    : "open";
-              return {
-                id: t.id,
-                seq: t.seq,
-                label: t.label,
-                status: verStatus,
-                assignee: verificationGateVerifier.name,
-              };
-            }
+          tasks: resolvePlanTasks(dbTasks, members, colony.status, verifierHasFreshPass),
+          members: members.map((m) => {
+            const memberChannels = deps.db.getMemberChannels(colony.id, m.id);
             return {
-              id: t.id,
-              seq: t.seq,
-              label: t.label,
-              status: t.status,
-              assignee: t.assignee_name,
+              id: m.id,
+              name: m.name,
+              role: m.role,
+              addedBy: m.added_by,
+              status: m.state,
+              state: m.state,
+              killed: m.state === "killed",
+              conversation_id: m.session_id,
+              local: true,
+              pausedQuota: m.paused_quota === 1,
+              lastError: m.last_error,
+              model: m.model_provider && m.model_id ? `${m.model_provider}/${m.model_id}` : null,
+              variant: m.model_variant,
+              workspaceMode: m.workspace_mode,
+              workspace_mode: m.workspace_mode,
+              workspaceDir: m.workspace_dir,
+              workspace: m.workspace_dir,
+              channels: memberChannels,
+              wakeMode: m.wake_mode,
+              steps: m.steps,
+              posts: postCounts.get(m.name) ?? 0,
+              activity: m.activity,
+              activityKind: m.activity_kind,
+              wait_since: m.wait_since,
+              brief: m.brief,
+              assignedTasks: dbTasks.filter((t) => t.assignee_member_id === m.id).map((t) => t.label),
+              unread: deps.db.countUnreadForMember(colony.id, m.id, m.name, m.last_read_seq, memberChannels),
+              lastReadSeq: m.last_read_seq,
+              last_read_seq: m.last_read_seq,
+              lastPostSeq: m.last_post_seq,
             };
           }),
-          members: members.map((m) => ({
-            id: m.id,
-            name: m.name,
-            role: m.role,
-            addedBy: m.added_by,
-            status: m.state,
-            state: m.state,
-            killed: m.state === "killed",
-            conversation_id: m.session_id,
-            local: true,
-            pausedQuota: m.paused_quota === 1,
-            lastError: m.last_error,
-            model: m.model_provider && m.model_id ? `${m.model_provider}/${m.model_id}` : null,
-            variant: m.model_variant,
-            workspaceMode: m.workspace_mode,
-            workspace_mode: m.workspace_mode,
-            workspaceDir: m.workspace_dir,
-            workspace: m.workspace_dir,
-            channels: deps.db.getMemberChannels(colony.id, m.id),
-            wakeMode: m.wake_mode,
-            steps: m.steps,
-            posts: postCounts.get(m.name) ?? 0,
-            activity: m.activity,
-            brief: m.brief,
-            assignedTasks: dbTasks.filter((t) => t.assignee_member_id === m.id).map((t) => t.label),
-            unread: Math.max(0, head - m.last_read_seq),
-            lastReadSeq: m.last_read_seq,
-            last_read_seq: m.last_read_seq,
-            lastPostSeq: m.last_post_seq,
-          })),
           messages: posts.map((p) => formatBoardMessage(p, channelSubscribers)),
           edges: Array.from(edgeMap.values()),
           view: files.view,
@@ -885,9 +876,10 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
         if (!rawSpec.trim()) {
           return sendJson(res, 400, { ok: false, error: "Model must be specified" });
         }
+        let parsed: ReturnType<typeof parseModelSpec>;
         let spec: string;
         try {
-          const parsed = parseModelSpec(rawSpec);
+          parsed = parseModelSpec(rawSpec);
           if (!parsed?.providerID || !parsed.id) {
             return sendJson(res, 400, {
               ok: false,
@@ -898,6 +890,32 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
         } catch (err) {
           return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
         }
+
+        const catalog = await getCatalog();
+        if (catalog.models.length > 0) {
+          const match = catalog.models.find((m) => m.providerID === parsed!.providerID && m.id === parsed!.id);
+          if (!match) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: `Model "${parsed.providerID}/${parsed.id}" not found in available catalog.`,
+            });
+          }
+          if (parsed.variant) {
+            if (match.variants.length === 0) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: `Model "${match.spec}" does not support variants.`,
+              });
+            }
+            if (!match.variants.includes(parsed.variant)) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: `Variant "${parsed.variant}" is not supported by ${match.spec}. Available variants: ${match.variants.join(", ")}.`,
+              });
+            }
+          }
+        }
+
         deps.setRoleModelDefault(role, spec);
         return sendJson(res, 200, { ok: true, roleModels: deps.getRoleModelDefaults() });
       }
@@ -918,7 +936,7 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
         const filePath = join(ASSETS_DIR, safeRel);
         const ext = extname(filePath).toLowerCase();
         const mime = MIME_TYPES[ext];
-        if (mime && filePath.startsWith(ASSETS_DIR) && existsSync(filePath)) {
+        if (mime && filePath.startsWith(ASSETS_DIR + sep) && existsSync(filePath)) {
           res.writeHead(200, {
             "Content-Type": mime,
             "Cache-Control": "no-store",

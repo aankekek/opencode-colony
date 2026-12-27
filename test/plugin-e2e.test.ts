@@ -9,7 +9,7 @@ import { KILL_LOCK_GRACE_MS, openSqliteDatabase, ColonyBoardDB } from "../src/st
 async function seedOrphanColony(
   dbPath: string,
   repoDir: string,
-  opts: { coordinatorState?: "waiting" | "working" | "killed"; workingWorkers?: number } = {},
+  opts: { coordinatorState?: "waiting" | "working" | "killed"; workingWorkers?: number; ageMs?: number } = {},
 ): Promise<{ seeded: ColonyBoardDB; colonyId: string }> {
   const seeded = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
   const created = seeded.createColonyWithCoordinator({
@@ -34,7 +34,7 @@ async function seedOrphanColony(
       state: "working",
     });
   }
-  const old = Date.now() - 10 * 60 * 1000;
+  const old = Date.now() - (opts.ageMs ?? 10 * 60 * 1000);
   const raw = (seeded as unknown as { db: any }).db;
   raw.prepare("UPDATE colonies SET updated_at = ? WHERE id = ?").run(old, created.colony.id);
   raw.prepare("UPDATE members SET last_active_at = ? WHERE colony_id = ?").run(old, created.colony.id);
@@ -341,6 +341,7 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       expect(JSON.parse(readFileSync(policyPath, "utf8"))).toEqual({
         autoAllowShell: false,
         autoSpawnMonitor: false,
+        autoSpawnVerifier: true,
       });
       expect(await autoAllowShellFor(harness1)).toBe(false);
       expect(await shellEffectFor(harness1, workerSession)).toBe("ask");
@@ -1029,6 +1030,61 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
     }
   });
 
+  test("variant-only spawn validates roleModels[role] and falls back to callerModel when unavailable", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-variant-fallback-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    // Case 1: unavailable roleModels.worker -> falls back to callerModel and applies variant
+    const unavailable = createMockContext(repoDir, dbPath, {
+      roleModels: { worker: "offline-provider/missing-model" },
+    });
+    const cleanupUnavailable = (await colonyRuntimePlugin.setup(unavailable.ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = unavailable.tools.get("colony");
+      const addRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "fallback-worker", brief: "work", variant: "high" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addRes.ok).toBe(true);
+      expect(addRes.spawned[0].model).toBe("anthropic/claude-sonnet-4-6#high");
+    } finally {
+      await cleanupUnavailable();
+    }
+
+    // Case 2: available roleModels.worker -> uses roleModels.worker and applies variant
+    const repoDir2 = join(root, "repo2");
+    const dbPath2 = join(root, "data2", "board.db");
+    execFileSync("git", ["init", repoDir2], { stdio: "ignore" });
+    const available = createMockContext(repoDir2, dbPath2, {
+      roleModels: { worker: "openai/gpt-5.4#medium" },
+    });
+    const cleanupAvailable = (await colonyRuntimePlugin.setup(available.ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = available.tools.get("colony");
+      const addRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "tuned-worker", brief: "work", variant: "high" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addRes.ok).toBe(true);
+      expect(addRes.spawned[0].model).toBe("openai/gpt-5.4#high");
+    } finally {
+      await cleanupAvailable();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
   test("/colony reclaims an orphaned idle colony whose coordinator row is still 'working'", async () => {
     const root = mkdtempSync(join(tmpdir(), "colony-reclaim-"));
     const repoDir = join(root, "repo");
@@ -1096,8 +1152,8 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
 
     try {
       // Coordinator is stale-'working' too, but a non-coordinator worker is genuinely
-      // running: that must block reclaim.
-      const seededOrphan = await seedOrphanColony(dbPath, repoDir, { workingWorkers: 2 });
+      // running (recently active): that must block reclaim.
+      const seededOrphan = await seedOrphanColony(dbPath, repoDir, { workingWorkers: 2, ageMs: 30_000 });
       seeded = seededOrphan.seeded;
       const colonyCmd = commands.get("colony");
 
@@ -1122,6 +1178,47 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       expect(notice).toContain("a worker (");
       expect(notice).toContain("still working");
       expect(notice).toContain('colony{action:"complete"}');
+    } finally {
+      seeded?.close();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("/colony reclaims a zombie 'working' worker past zombie threshold with zero active tools", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-zombie-reclaim-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, commands, promptCalls, syntheticCalls } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let seeded: ColonyBoardDB | undefined;
+
+    try {
+      // Worker is still marked 'working', but last_active_at is 10m ago (past
+      // Math.max(stallTimeoutMs * 2, 120_000) = 6m) and has zero active tool calls.
+      const seededOrphan = await seedOrphanColony(dbPath, repoDir, { workingWorkers: 1, ageMs: 10 * 60 * 1000 });
+      seeded = seededOrphan.seeded;
+      const colonyCmd = commands.get("colony");
+
+      await colonyCmd.execute({
+        sessionID: "sess_coord",
+        prompt: "Build feature Z",
+        delivery: "queue",
+      });
+
+      expect(seeded.getColony(seededOrphan.colonyId)!.status).toBe("interrupted");
+      expect(seeded.listMembers(seededOrphan.colonyId, false)).toHaveLength(0);
+      const active = seeded.getActiveColonies();
+      expect(active).toHaveLength(1);
+      expect(active[0].id).not.toBe(seededOrphan.colonyId);
+      expect(active[0].title).toBe("Build feature Z");
+      expect(syntheticCalls).toHaveLength(0);
+      expect(promptCalls).toHaveLength(1);
+      expect(promptCalls[0].text).toContain("Build feature Z");
     } finally {
       seeded?.close();
       await cleanup();
@@ -2506,6 +2603,225 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       await permHook(shellEvent);
       expect(shellEvent.effect).toBe("deny");
       expect(shellEvent.message).toContain("[COLONY]");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("Bug #6: tool.execute.before denies unknown/MCP tools for read-only roles and post_message rejects narrator", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-readonly-hook-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    mkdirSync(repoDir, { recursive: true });
+    writeFileSync(join(repoDir, "README.md"), "hello\n", "utf8");
+
+    const { ctx, tools, hooks, commands } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      await commands.get("colony").execute({ sessionID: "sess_coord", prompt: "Readonly hook test", delivery: "queue" });
+
+      const addMember = async (name: string, role: string) => {
+        const res = JSON.parse(
+          (await colonyTool.execute({ action: "add", name, role, brief: `role ${role}` }, { sessionID: "sess_coord" })).content,
+        );
+        expect(res.ok).toBe(true);
+        return res.spawned[0].session_id as string;
+      };
+
+      const verifierSession = await addMember("verifier", "verifier");
+      const monitorSession = await addMember("monitor", "monitor");
+      const narratorSession = await addMember("narrator", "narrator");
+
+      const beforeHook = hooks["tool.execute.before"];
+
+      for (const [role, sessionID] of [
+        ["verifier", verifierSession],
+        ["monitor", monitorSession],
+        ["narrator", narratorSession],
+      ] as const) {
+        // Unknown / MCP mutating tools without write keywords are denied
+        await expect(
+          beforeHook({ id: `${role}-gh`, tool: "mcp__github__merge_pull_request", sessionID, input: {} }),
+        ).rejects.toThrow(/read-only/i);
+        await expect(
+          beforeHook({ id: `${role}-slack`, tool: "mcp__slack__post", sessionID, input: {} }),
+        ).rejects.toThrow(/read-only/i);
+
+        // Standard read-only & colony tools are allowed
+        for (const tool of ["read", "glob", "grep", "read_board", "colony_wait", "colony"]) {
+          await expect(
+            beforeHook({ id: `${role}-${tool}`, tool, sessionID, input: {} }),
+          ).resolves.toBeUndefined();
+        }
+      }
+
+      // post_message allowed through hook for verifier and monitor, denied for narrator
+      await expect(
+        beforeHook({ id: "ver-post", tool: "post_message", sessionID: verifierSession, input: { text: "ok" } }),
+      ).resolves.toBeUndefined();
+      await expect(
+        beforeHook({ id: "mon-post", tool: "post_message", sessionID: monitorSession, input: { text: "ok" } }),
+      ).resolves.toBeUndefined();
+      await expect(
+        beforeHook({ id: "nar-post", tool: "post_message", sessionID: narratorSession, input: { text: "nope" } }),
+      ).rejects.toThrow(/read-only/i);
+
+      // Direct post_message tool execution also rejects narrator
+      const narPostRes = JSON.parse(
+        (await postTool.execute({ text: "should fail" }, { sessionID: narratorSession })).content,
+      );
+      expect(narPostRes.ok).toBe(false);
+      expect(narPostRes.error).toContain("narrator");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("restores pre-colony coordinator session model on colony complete", async () => {
+    const root = mkdtempSync(join(tmpdir(), "opencode-colony-restore-model-complete-"));
+    const dbPath = join(root, ".opencode-colony", "board.db");
+    const { ctx, tools, commands, sessions, switchModelCalls } = createMockContext(root, dbPath, {
+      boardServer: false,
+      roleModels: { coordinator: "openai/gpt-5.4#high" },
+    });
+    const origSwitchModel = ctx.session.switchModel;
+    ctx.session.switchModel = async (input: any) => {
+      await origSwitchModel(input);
+      const sess = sessions.get(input.sessionID);
+      if (sess) sess.model = { ...input.model };
+    };
+
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Restore model on complete",
+        delivery: "queue",
+      });
+
+      expect(sessions.get("sess_coord").model).toEqual({
+        providerID: "openai",
+        id: "gpt-5.4",
+        variant: "high",
+      });
+      expect(switchModelCalls).toHaveLength(1);
+
+      const completeRes = JSON.parse(
+        (await tools.get("colony").execute({ action: "complete" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(completeRes.ok).toBe(true);
+      expect(sessions.get("sess_coord").model).toEqual({
+        providerID: "anthropic",
+        id: "claude-sonnet-4-6",
+        variant: "low",
+      });
+      expect(switchModelCalls).toHaveLength(2);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("restores pre-colony coordinator session model on /colony stop", async () => {
+    const root = mkdtempSync(join(tmpdir(), "opencode-colony-restore-model-stop-"));
+    const dbPath = join(root, ".opencode-colony", "board.db");
+    const { ctx, commands, sessions, switchModelCalls } = createMockContext(root, dbPath, {
+      boardServer: false,
+      roleModels: { coordinator: "openai/gpt-5.4#high" },
+    });
+    const origSwitchModel = ctx.session.switchModel;
+    ctx.session.switchModel = async (input: any) => {
+      await origSwitchModel(input);
+      const sess = sessions.get(input.sessionID);
+      if (sess) sess.model = { ...input.model };
+    };
+
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Restore model on stop",
+        delivery: "queue",
+      });
+
+      expect(sessions.get("sess_coord").model).toEqual({
+        providerID: "openai",
+        id: "gpt-5.4",
+        variant: "high",
+      });
+
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "stop",
+        delivery: "queue",
+      });
+
+      expect(sessions.get("sess_coord").model).toEqual({
+        providerID: "anthropic",
+        id: "claude-sonnet-4-6",
+        variant: "low",
+      });
+      expect(switchModelCalls).toHaveLength(2);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("does not overwrite coordinator session model on complete if user changed it mid-colony", async () => {
+    const root = mkdtempSync(join(tmpdir(), "opencode-colony-restore-model-manual-"));
+    const dbPath = join(root, ".opencode-colony", "board.db");
+    const { ctx, tools, commands, sessions, switchModelCalls } = createMockContext(root, dbPath, {
+      boardServer: false,
+      roleModels: { coordinator: "openai/gpt-5.4#high" },
+    });
+    const origSwitchModel = ctx.session.switchModel;
+    ctx.session.switchModel = async (input: any) => {
+      await origSwitchModel(input);
+      const sess = sessions.get(input.sessionID);
+      if (sess) sess.model = { ...input.model };
+    };
+
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Manual mid-colony model change",
+        delivery: "queue",
+      });
+
+      expect(sessions.get("sess_coord").model).toEqual({
+        providerID: "openai",
+        id: "gpt-5.4",
+        variant: "high",
+      });
+
+      // Simulate user manually switching the session to a third model/variant mid-colony.
+      const manualChoice = {
+        providerID: "anthropic",
+        id: "claude-sonnet-4-6",
+        variant: "high",
+      };
+      sessions.get("sess_coord").model = { ...manualChoice };
+
+      const completeRes = JSON.parse(
+        (await tools.get("colony").execute({ action: "complete" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(completeRes.ok).toBe(true);
+      expect(sessions.get("sess_coord").model).toEqual(manualChoice);
+      expect(switchModelCalls).toHaveLength(1);
     } finally {
       await cleanup();
       try {

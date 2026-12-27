@@ -191,7 +191,7 @@ function registerColonySettings(deps) {
             view,
             "colony-board.composerPill",
             "Show composer pill",
-            "Show active handles and verifier status above the message composer",
+            "Show a Buzzing or Dozing pill with activity, verification and alert icons above the composer",
             "composerPill",
             settings.composerPill,
           ),

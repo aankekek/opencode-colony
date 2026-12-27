@@ -87,6 +87,7 @@
  * @property {boolean | undefined} [paused_quota]
  * @property {boolean | undefined} [stalled]
  * @property {string | undefined} [verifierStatus]
+ * @property {{ done: number, total: number }} [taskProgress]
  * @property {boolean | undefined} [autoAllowShell]
  * @property {boolean | undefined} [autoSpawnMonitor]
  * @property {ColonyMember[]} members
@@ -163,7 +164,7 @@ const SETTINGS_ENTRIES = [
   {
     id: "colony-board.composerPill",
     title: "Show composer pill",
-    description: "Show active handles and verifier status above the message composer",
+    description: "Show a Buzzing or Dozing pill with activity, verification and alert icons above the composer",
     keywords: "colony composer pill",
   },
   {
@@ -369,6 +370,106 @@ function normalizeColonyList(raw) {
 }
 
 /**
+ * Parse a CommonMark opening or closing code fence line (0-3 leading spaces).
+ *
+ * @param {string} line
+ * @returns {{ char: "`" | "~", length: number, info: string } | null}
+ */
+function parseFenceLine(line) {
+  const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!m) return null;
+  const marker = m[1];
+  const char = /** @type {"`" | "~"} */ (marker[0]);
+  const info = m[2];
+  // Per CommonMark, backtick fence info strings cannot contain backticks.
+  if (char === "`" && info.includes("`")) return null;
+  return { char, length: marker.length, info };
+}
+
+/**
+ * Strip CommonMark fenced code blocks (backtick or tilde fences, 3+ chars,
+ * 0-3 leading spaces) while leaving inline code spans untouched.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function stripFencedCodeBlocks(text) {
+  const lines = text.split("\n");
+  const out = [];
+  /** @type {{ char: "`" | "~", length: number } | null} */
+  let open = null;
+  for (const line of lines) {
+    const cleanLine = line.endsWith("\r") ? line.slice(0, -1) : line;
+    const fence = parseFenceLine(cleanLine);
+    if (open) {
+      if (fence && fence.char === open.char && fence.length >= open.length && fence.info.trim() === "") {
+        open = null;
+      }
+      continue;
+    }
+    if (fence) {
+      open = { char: fence.char, length: fence.length };
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
+/**
+ * Return true when a post merely acknowledges a verifier PASS without
+ * reporting new edits or implementation work.
+ *
+ * @param {string} body
+ * @returns {boolean}
+ */
+function isPassAcknowledgementPost(body) {
+  return (
+    /\bPASS\b[\s\S]{0,40}acknowledg|acknowledg[\s\S]{0,40}\bPASS\b|no further action|no action open/i.test(body) &&
+    !/\[fixed\]|\bfixed\b|\bpatched\b|\bupdated\b|\bimplemented\b/i.test(body)
+  );
+}
+
+/**
+ * Compute verifier status from board posts and members, matching backend
+ * `hasFreshVerifierPass` semantics:
+ * - Non-verdict follow-up posts by a verifier do not erase an earlier verdict.
+ * - A substantive worker post after a `PASS` invalidates `PASS`.
+ *
+ * @param {ColonyMember[]} members
+ * @param {ColonyBoardPost[]} posts
+ * @returns {"PASS" | "FAIL" | undefined}
+ */
+function deriveVerifierStatus(members, posts) {
+  /** @type {Map<string, ColonyMember>} */
+  const byName = new Map();
+  for (const m of members) {
+    byName.set(m.handle.replace(/^@/, "").toLowerCase(), m);
+  }
+
+  let sawWorkerPost = false;
+  for (let i = posts.length - 1; i >= 0; i--) {
+    const p = posts[i];
+    const author = p.author.replace(/^@/, "").toLowerCase();
+    const member = byName.get(author);
+    const role = (member?.role || "").toLowerCase();
+    const isVerifier = member ? role === "verifier" : /^verifier(-\d+)?$/i.test(author);
+    if (isVerifier) {
+      const verdict = parseVerifierVerdict(p.body);
+      if (verdict === "FAIL") return "FAIL";
+      if (verdict === "PASS") return sawWorkerPost ? undefined : "PASS";
+      continue;
+    }
+    if (author === "system" || author === "monitor" || author === "narrator") continue;
+    if (role === "monitor" || role === "narrator") continue;
+    if (role === "coordinator" || author === "coordinator") continue;
+    if (isPassAcknowledgementPost(p.body)) continue;
+    sawWorkerPost = true;
+  }
+  return undefined;
+}
+
+/**
  * Parse an explicit verifier verdict (`"PASS"` or `"FAIL"`) from a board post body.
  * Strips fenced code blocks, skips markdown blockquotes and empty lines, rejects
  * withheld/pending/deferred/ambiguous phrasing, and uses last-explicit-verdict-wins.
@@ -378,7 +479,7 @@ function normalizeColonyList(raw) {
  */
 function parseVerifierVerdict(body) {
   if (typeof body !== "string" || !body) return undefined;
-  const withoutFences = body.replace(/```[\s\S]*?```/g, "");
+  const withoutFences = stripFencedCodeBlocks(body);
   const lines = withoutFences.split(/\r?\n/);
   const disqualifierRe =
     /^\s*(?:[-–—:,(\s]*)?(?:withheld|pending|deferred|not\s+yet|or\s+(?:fail|pass))\b/i;
@@ -501,17 +602,22 @@ function normalizeColonySnapshot(raw) {
       typeof l.claimed_at === "number" ? new Date(l.claimed_at).toISOString() : l.acquiredAt,
   }));
 
-  const pausedQuota = rawMembers.some((/** @type {any} */ m) => Boolean(m.paused_quota));
-  const verifierHandles = new Set(
-    members
-      .filter((m) => (m.role || "").toLowerCase() === "verifier")
-      .map((m) => m.handle.replace(/^@/, "").toLowerCase()),
-  );
-  const latestVerifier = [...posts].reverse().find((p) => {
-    const author = p.author.replace(/^@/, "").toLowerCase();
-    return verifierHandles.has(author) || /^verifier(-\d+)?$/i.test(author);
-  });
-  const verifierStatus = latestVerifier ? parseVerifierVerdict(latestVerifier.body) : undefined;
+  // Stopping a member cancels quota retries but can leave its old flag set.
+  const pausedQuota = members.some((m) => m.state !== "killed" && m.state !== "stopped" && m.pausedQuota);
+  const progress = r.taskProgress;
+  const taskProgress =
+    Number.isSafeInteger(progress?.total) && progress.total > 0 &&
+    Number.isSafeInteger(progress.done) && progress.done >= 0 && progress.done <= progress.total
+      ? { done: progress.done, total: progress.total }
+      : undefined;
+  /** @type {string | undefined} */
+  let verifierStatus;
+  if (Object.prototype.hasOwnProperty.call(r, "verifierStatus") && r.verifierStatus !== undefined) {
+    verifierStatus =
+      r.verifierStatus === "PASS" || r.verifierStatus === "FAIL" ? r.verifierStatus : undefined;
+  } else {
+    verifierStatus = deriveVerifierStatus(members, posts);
+  }
 
   /** @type {ColonyHandoff[]} */
   const handoffs = [];
@@ -537,6 +643,7 @@ function normalizeColonySnapshot(raw) {
     paused_quota: pausedQuota,
     stalled: Boolean(r.stalled),
     verifierStatus,
+    taskProgress,
     autoAllowShell: typeof r.autoAllowShell === "boolean" ? r.autoAllowShell : undefined,
     autoSpawnMonitor: typeof r.autoSpawnMonitor === "boolean" ? r.autoSpawnMonitor : undefined,
     members,
@@ -561,6 +668,7 @@ function snapshotSignature(snap) {
     .map((m) =>
       [
         m.handle,
+        m.role ?? "",
         m.state,
         m.trackStatus ?? "",
         m.model ?? "",
@@ -578,8 +686,11 @@ function snapshotSignature(snap) {
     snap.title,
     snap.status,
     snap.boardUrl ?? "",
+    (snap.pausedQuota ?? snap.paused_quota) ? "1" : "0",
     snap.stalled ? "1" : "0",
     snap.verifierStatus ?? "",
+    snap.taskProgress?.done ?? "",
+    snap.taskProgress?.total ?? "",
     snap.autoAllowShell === true ? "1" : snap.autoAllowShell === false ? "0" : "",
     snap.autoSpawnMonitor === true ? "1" : snap.autoSpawnMonitor === false ? "0" : "",
     String(snap.posts.length),
@@ -587,6 +698,11 @@ function snapshotSignature(snap) {
     members,
     locks,
   ].join("\u0000");
+}
+
+/** @param {string} state */
+function isWorkingState(state) {
+  return state === "working" || state === "active";
 }
 
 /**
@@ -601,7 +717,7 @@ function computeCounts(snap) {
   let waiting = 0;
   for (const m of snap.members) {
     const s = m.state.toLowerCase();
-    if (s === "working" || s === "active") active++;
+    if (isWorkingState(s)) active++;
     else if (s === "waiting" || s === "idle") waiting++;
   }
   return {
@@ -627,6 +743,47 @@ function isColonyBuzzing(snap, counts) {
         (snap.status === "running" &&
           snap.members.some((m) => m.state.toLowerCase() === "working"))),
   );
+}
+
+/**
+ * Keep the visible label stable while the accessible title describes the
+ * current work, including details that a higher-priority icon may hide.
+ * @param {ColonySnapshot | null} snap
+ * @returns {{ label: string, title: string, icon: string, tone?: "accent" | "success" | "danger" | "warning" }}
+ */
+function deriveComposerPill(snap) {
+  const counts = computeCounts(snap);
+  const buzzing = isColonyBuzzing(snap, counts);
+  const label = buzzing ? "Colony: Buzzing" : "Colony: Dozing";
+  const active = (snap?.members ?? []).filter(
+    (m) => isWorkingState(m.state.toLowerCase()) && !(m.pausedQuota ?? m.paused_quota),
+  );
+  const workers = active
+    .filter((m) => m.role === "worker" && m.handle)
+    .map((m) => m.handle.startsWith("@") ? m.handle : `@${m.handle}`);
+  const verifying = active.some((m) => m.role === "verifier");
+  const verdict = snap?.verifierStatus?.toUpperCase();
+  const progress = snap?.taskProgress;
+
+  const details = [label];
+  if (counts.paused) details.push("Paused on quota");
+  if (counts.stalled) details.push("Stalled");
+  if (workers.length) details.push(workers.join(", "));
+  if (progress && progress.total > 0) {
+    details.push(`${progress.done} of ${progress.total} ${progress.total === 1 ? "task" : "tasks"} done`);
+  }
+  if (verifying) details.push("Verifying");
+  if (verdict) details.push(`Verifier ${verdict}`);
+  details.push("Open Colony Control");
+  const base = { label, title: details.join(" · ") };
+
+  if (counts.paused) return { ...base, icon: "colony-paused", tone: "danger" };
+  if (verdict === "FAIL") return { ...base, icon: "circle-x", tone: "danger" };
+  if (counts.stalled) return { ...base, icon: "warning", tone: "warning" };
+  if (verifying) return { ...base, icon: "magnifying-glass", tone: "accent" };
+  if (verdict === "PASS") return { ...base, icon: "circle-check", tone: "success" };
+  if (buzzing) return { ...base, icon: "colony-buzzing", tone: "accent" };
+  return { ...base, icon: "colony-dozing" };
 }
 
 /**
@@ -670,6 +827,7 @@ module.exports = {
   snapshotSignature,
   computeCounts,
   isColonyBuzzing,
+  deriveComposerPill,
   shortModelLabel,
   formatBytes,
 };

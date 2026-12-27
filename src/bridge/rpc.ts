@@ -58,6 +58,8 @@ export interface ColonySnapshot {
   boardUrl: string;
   head: number;
   stalled?: boolean;
+  verifierStatus?: "PASS" | "FAIL" | null;
+  taskProgress?: { done: number; total: number };
   autoAllowShell?: boolean;
   autoSpawnMonitor?: boolean;
   members: ColonySnapshotMember[];
@@ -104,6 +106,8 @@ export interface ColonyRoleConfig {
     monitor: string;
     narrator?: string;
   };
+  configuredRoleModels?: Partial<Record<"coordinator" | "worker" | "verifier" | "monitor" | "narrator", string>>;
+  recommendedRoleModels?: Partial<Record<"coordinator" | "worker" | "verifier" | "monitor", string>>;
   models: ColonyModelCatalogItem[];
 }
 

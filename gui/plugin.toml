@@ -50,7 +50,7 @@ keywords = "colony titlebar idle"
 id = "colony-board.composerPill"
 page = "colony-board"
 title = "Show composer pill"
-description = "Show active handles and verifier status above the message composer"
+description = "Show a Buzzing or Dozing pill with activity, verification and alert icons above the composer"
 keywords = "colony composer pill"
 
 [[settings_search]]

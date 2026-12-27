@@ -241,6 +241,16 @@ function createControlHarness(options: {
     findUiNode(tree, (node, props) => node.type === "button" && props.key === "control-apply-btn")!;
   const modifiedBadges = (tree: unknown) =>
     collectUiNodes(tree, (node, props) => node.type === "badge" && props.text === "Modified");
+  const inheritedBadges = (tree: unknown) =>
+    collectUiNodes(
+      tree,
+      (node, props) => node.type === "badge" && props.text === "Inherited (session)",
+    );
+  const saveDefaultsButton = (tree: unknown) =>
+    findUiNode(
+      tree,
+      (node, props) => node.type === "button" && props.key === "control-save-defaults-btn",
+    );
   const hasNoPendingNote = (tree: unknown) =>
     Boolean(
       findUiNode(
@@ -280,6 +290,8 @@ function createControlHarness(options: {
     triggerText,
     applyButton,
     modifiedBadges,
+    inheritedBadges,
+    saveDefaultsButton,
     hasNoPendingNote,
     setRoleModelCalls,
     toasts,
@@ -287,19 +299,65 @@ function createControlHarness(options: {
 }
 
 describe("Colony Control role-default agreement with Setup Wizard", () => {
-  test("fresh unconfigured roleModels displays per-role recommendations with no pending changes", async () => {
+  test("fresh unconfigured roleModels displays per-role recommendations as Inherited (session) with no pending changes and 1-click Save Suggested Defaults", async () => {
     const harness = createControlHarness({
       getConfig: () => ({ roleModels: {}, models: catalog }),
     });
     await harness.open();
 
-    const tree = harness.render();
+    let tree = harness.render();
     for (const [role, spec] of Object.entries(recommended)) {
       expect(harness.triggerText(tree, role)).toBe(spec);
     }
     expect(harness.modifiedBadges(tree)).toHaveLength(0);
+    expect(harness.inheritedBadges(tree)).toHaveLength(4);
     expect(harness.hasNoPendingNote(tree)).toBe(true);
     expect(getNodeProps(harness.applyButton(tree)).disabled).toBe(true);
+
+    const saveBtn = harness.saveDefaultsButton(tree);
+    expect(saveBtn).toBeDefined();
+    expect(getNodeProps(saveBtn!).text).toBe("Save Suggested Defaults");
+
+    getNodeProps(saveBtn!).onPress();
+    await flushMicrotasks();
+
+    expect(harness.setRoleModelCalls).toEqual([
+      { role: "coordinator", spec: recommended.coordinator },
+      { role: "worker", spec: recommended.worker },
+      { role: "verifier", spec: recommended.verifier },
+      { role: "monitor", spec: recommended.monitor },
+    ]);
+
+    tree = harness.render();
+    expect(harness.inheritedBadges(tree)).toHaveLength(0);
+    expect(harness.saveDefaultsButton(tree)).toBeUndefined();
+    expect(harness.modifiedBadges(tree)).toHaveLength(0);
+    expect(harness.hasNoPendingNote(tree)).toBe(true);
+  });
+
+  test("RPC configuredRoleModels distinguishes saved roles from recommended display fallback", async () => {
+    const harness = createControlHarness({
+      getConfig: () => ({
+        roleModels: { ...recommended },
+        configuredRoleModels: {},
+        recommendedRoleModels: { ...recommended },
+        models: catalog,
+      }),
+    });
+    await harness.open();
+
+    let tree = harness.render();
+    expect(harness.modifiedBadges(tree)).toHaveLength(0);
+    expect(harness.inheritedBadges(tree)).toHaveLength(4);
+    expect(harness.saveDefaultsButton(tree)).toBeDefined();
+
+    getNodeProps(harness.saveDefaultsButton(tree)!).onPress();
+    await flushMicrotasks();
+
+    expect(harness.setRoleModelCalls).toHaveLength(4);
+    tree = harness.render();
+    expect(harness.inheritedBadges(tree)).toHaveLength(0);
+    expect(harness.saveDefaultsButton(tree)).toBeUndefined();
   });
 
   test("explicit selection marks only that role dirty and Apply persists only the chosen role", async () => {
@@ -380,6 +438,8 @@ describe("Colony Control role-default agreement with Setup Wizard", () => {
     expect(harness.triggerText(tree, "worker")).toBe(liveWorker);
     expect(harness.triggerText(tree, "coordinator")).toBe(recommended.coordinator);
     expect(harness.modifiedBadges(tree)).toHaveLength(0);
+    expect(harness.inheritedBadges(tree)).toHaveLength(0);
+    expect(harness.saveDefaultsButton(tree)).toBeUndefined();
     expect(harness.hasNoPendingNote(tree)).toBe(true);
     expect(getNodeProps(harness.applyButton(tree)).disabled).toBe(true);
 
@@ -404,12 +464,27 @@ describe("Colony Control role-default agreement with Setup Wizard", () => {
     });
     await harness.open();
 
-    const tree = harness.render();
+    let tree = harness.render();
     expect(harness.triggerText(tree, "coordinator")).toBe(recommended.coordinator);
     expect(harness.triggerText(tree, "worker")).toBe(customWorker);
     expect(harness.triggerText(tree, "verifier")).toBe(recommended.verifier);
     expect(harness.triggerText(tree, "monitor")).toBe(recommended.monitor);
+    expect(harness.inheritedBadges(tree)).toHaveLength(3);
     expect(harness.hasNoPendingNote(tree)).toBe(true);
     expect(getNodeProps(harness.applyButton(tree)).disabled).toBe(true);
+
+    const saveBtn = harness.saveDefaultsButton(tree);
+    expect(saveBtn).toBeDefined();
+    getNodeProps(saveBtn!).onPress();
+    await flushMicrotasks();
+
+    expect(harness.setRoleModelCalls).toEqual([
+      { role: "coordinator", spec: recommended.coordinator },
+      { role: "verifier", spec: recommended.verifier },
+      { role: "monitor", spec: recommended.monitor },
+    ]);
+    tree = harness.render();
+    expect(harness.inheritedBadges(tree)).toHaveLength(0);
+    expect(harness.saveDefaultsButton(tree)).toBeUndefined();
   });
 });

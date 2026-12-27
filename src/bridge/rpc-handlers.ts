@@ -3,6 +3,10 @@ import { randomBytes } from "node:crypto";
 import { KILL_LOCK_GRACE_MS, type ColonyBoardDB } from "../storage/db.js";
 import { formatModelSpec, isModelSpecInCatalog, listAvailableModels, resolveAndValidateModel } from "../core/models.js";
 import { resolveRecommendedRoleModels } from "../core/recommended-models.js";
+import { normalizeHandle } from "../core/security.js";
+import { parseVerifierVerdict } from "../core/verdict.js";
+import { resolvePlanTasks } from "../core/verification-tasks.js";
+import { hasFreshVerifierPass, isVerifierAuthor } from "../runtime/monitor.js";
 import type { ColonyChangedEvent, UninstallCategoryId, UninstallResult, UninstallSelection } from "./rpc.js";
 import type { MemberRole, ModelSelection, PendingKillCleanupEntry } from "../types.js";
 import { buildUninstallPlan, executeUninstallPlan } from "./uninstall.js";
@@ -50,6 +54,8 @@ export interface RpcHandlerDeps {
   setAutoSpawnMonitor?: (enabled: boolean) => Promise<boolean> | boolean;
   emitColonyChanged: (event: ColonyChangedEvent) => void;
   resolveWaiterAborted: (memberId: string) => void;
+  cancelQuotaAutoResume?: (memberId: string, resetAttempts?: boolean) => void;
+  maybeWakeIdleCoordinator?: (colonyId: string) => Promise<void>;
   waitForQuiesce: (sessionId: string, timeoutMs?: number) => Promise<boolean>;
   pendingKillCleanup: Map<string, PendingKillCleanupEntry>;
   switchMemberModelInPlace: (
@@ -65,6 +71,7 @@ export interface RpcHandlerDeps {
     rerun: boolean;
   }>;
   beforeUninstallRuntimeDataDelete: () => Promise<void>;
+  restoreCoordinatorSessionModel?: (sessionId: string) => Promise<void>;
   markSessionColonyExited?: (sessionId: string, colonyId: string) => void;
   isSessionColonyExited?: (sessionId: string, colonyId: string) => boolean;
 }
@@ -110,6 +117,7 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           boardUrl: "",
           head: 0,
           stalled: false,
+          verifierStatus: null,
           autoAllowShell: getAutoAllowShell(),
           autoSpawnMonitor: getAutoSpawnMonitor(),
           members: [],
@@ -138,6 +146,7 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           boardUrl: deps.getBoardUrl(),
           head: 0,
           stalled: false,
+          verifierStatus: null,
           autoAllowShell: getAutoAllowShell(),
           autoSpawnMonitor: getAutoSpawnMonitor(),
           members: [],
@@ -152,7 +161,8 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         arr.push(l.glob_pattern);
         globsByMember.set(l.owner_member_id, arr);
       }
-      const members = db.listMembers(colony.id, true).map((m) => ({
+      const rawMembers = db.listMembers(colony.id, true);
+      const members = rawMembers.map((m) => ({
         id: m.id,
         handle: m.name,
         name: m.name,
@@ -179,6 +189,26 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         body: p.body,
         created_at: p.created_at,
       }));
+      let verifierStatus: "PASS" | "FAIL" | null = null;
+      if (hasFreshVerifierPass(db, colony.id, rawMembers)) {
+        verifierStatus = "PASS";
+      } else {
+        const memberByName = new Map(rawMembers.map((m) => [m.name, m]));
+        for (let i = board_posts.length - 1; i >= 0; i--) {
+          const post = board_posts[i];
+          if (isVerifierAuthor(post.author, memberByName.get(post.author))) {
+            const verdict = parseVerifierVerdict(post.body);
+            if (verdict === "FAIL") {
+              verifierStatus = "FAIL";
+              break;
+            }
+            if (verdict === "PASS") {
+              break;
+            }
+          }
+        }
+      }
+      const tasks = resolvePlanTasks(db.listTasks(colony.id), rawMembers, colony.status, verifierStatus === "PASS");
       const latest = db.getLatestPost(colony.id);
       const head = latest?.colony_seq ?? 0;
       const stalled =
@@ -204,6 +234,8 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         boardUrl: withColonyId(deps.getBoardUrl(), colony.id),
         head,
         stalled,
+        verifierStatus,
+        taskProgress: { done: tasks.filter((t) => t.status === "done").length, total: tasks.length },
         autoAllowShell: getAutoAllowShell(),
         autoSpawnMonitor: getAutoSpawnMonitor(),
         members,
@@ -243,6 +275,11 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           } catch {
             // Ignore if session update unsupported
           }
+          try {
+            await deps.restoreCoordinatorSessionModel?.(sessionId);
+          } catch {
+            // Best-effort model restore
+          }
           deps.emitColonyChanged({ colonyId: "", reason: "session_exited", handle: sessionId, summary });
           return { ok: true, status: "exited" };
         }
@@ -263,6 +300,11 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
             await ctx.session.update({ sessionID: coordSessionId, permissions: [] });
           } catch {
             // Ignore if session update unsupported
+          }
+          try {
+            await deps.restoreCoordinatorSessionModel?.(coordSessionId);
+          } catch {
+            // Best-effort model restore
           }
         }
         deps.emitColonyChanged({
@@ -380,6 +422,11 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           } catch {
             // Ignore if session update unsupported
           }
+          try {
+            await deps.restoreCoordinatorSessionModel?.(coordSessionId);
+          } catch {
+            // Best-effort model restore
+          }
         }
         if (exitSession && sessionId) {
           deps.markSessionColonyExited?.(sessionId, colony.id);
@@ -413,7 +460,13 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
     killMember: async (args?: Record<string, unknown>) => {
       if (deps.isDbClosed()) return { ok: false, error: "Colony database is closed." };
       const colonyId = typeof args?.colonyId === "string" ? args.colonyId : "";
-      const handle = typeof args?.handle === "string" ? args.handle : "";
+      const rawHandle = typeof args?.handle === "string" ? args.handle : "";
+      let handle: string;
+      try {
+        handle = normalizeHandle(rawHandle);
+      } catch {
+        handle = rawHandle.trim().toLowerCase();
+      }
       const reason = typeof args?.reason === "string" ? args.reason : undefined;
       const callerSessionId = typeof args?.callerSessionId === "string" ? args.callerSessionId.trim() : "";
       if (!callerSessionId) return { ok: false, error: "callerSessionId is required." };
@@ -425,7 +478,7 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         .listMembers(colony.id, false)
         .find((m) => m.name === handle);
       if (!target) {
-        return { ok: false, error: `Active member '${handle}' not found in colony '${colonyId}'.` };
+        return { ok: false, error: `Active member '${rawHandle}' not found in colony '${colonyId}'.` };
       }
       if (target.role === "coordinator") {
         return { ok: false, error: "Cannot kill @coordinator." };
@@ -438,6 +491,7 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
       ) {
         return { ok: false, error: `Only @coordinator or the member that added @${target.name} may kill it.` };
       }
+      deps.cancelQuotaAutoResume?.(target.id, true);
       db.setMemberState(target.id, "killed");
       try {
         db.releaseTasksForMember(target.id);
@@ -489,6 +543,13 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         deps.pendingKillCleanup.set(target.id, entry);
       }
       deps.emitColonyChanged({ colonyId: colony.id, reason: "member_killed", handle: target.name, summary: reason });
+      if (target.role === "worker") {
+        try {
+          await deps.maybeWakeIdleCoordinator?.(colony.id);
+        } catch (err) {
+          console.warn("[opencode-colony] maybeWakeIdleCoordinator failed after RPC killMember:", err);
+        }
+      }
       return { ok: true };
     },
     getRoleConfig: async (args?: Record<string, unknown>) => {
@@ -507,6 +568,8 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
             monitor: deps.roleModels.monitor ?? "",
             narrator: deps.roleModels.narrator ?? "",
           },
+          configuredRoleModels: { ...deps.roleModels },
+          recommendedRoleModels: {},
           models: [],
         };
       }
@@ -538,10 +601,25 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           : "";
       const liveMembers = colony ? db.listMembers(colony.id, false) : [];
       // Per-role recommended specs (Setup Wizard targets), resolved from the
-      // same catalog the GUI sees. No fallback override is passed, so a role
-      // with no catalog match surfaces its target `fallbackSpec`, exactly as
-      // the wizard resolver does. Display only: nothing is persisted here.
-      const recommendedRoleModels = resolveRecommendedRoleModels(catalog.models);
+      // same catalog the GUI sees. When no pattern matches a non-empty catalog,
+      // fall back to `defaultSpec` (the host's default model) so every resolved
+      // recommendation is guaranteed to exist in the live catalog.
+      const defaultFallback = defaultSpec
+        ? {
+            coordinator: defaultSpec,
+            worker: defaultSpec,
+            verifier: defaultSpec,
+            monitor: defaultSpec,
+          }
+        : undefined;
+      const recommendedRoleModels = resolveRecommendedRoleModels(catalog.models, defaultFallback);
+      const configuredRoleModels: Partial<Record<MemberRole, string>> = {};
+      for (const role of ["coordinator", "worker", "verifier", "monitor", "narrator"] as const) {
+        const configured = deps.roleModels[role];
+        if (configured && (catalog.models.length === 0 || isModelSpecInCatalog(configured, catalog.models))) {
+          configuredRoleModels[role] = configured;
+        }
+      }
       const pickRoleModel = (role: "coordinator" | "worker" | "verifier" | "monitor" | "narrator") => {
         const member = liveMembers.find((m) => m.role === role);
         if (member?.model_provider && member?.model_id) {
@@ -551,8 +629,8 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
             ...(member.model_variant ? { variant: member.model_variant } : {}),
           });
         }
-        const configured = deps.roleModels[role];
-        if (configured && (catalog.models.length === 0 || isModelSpecInCatalog(configured, catalog.models))) {
+        const configured = configuredRoleModels[role];
+        if (configured) {
           return configured;
         }
         if (role !== "narrator") {
@@ -578,9 +656,12 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           monitor: pickRoleModel("monitor"),
           narrator: pickRoleModel("narrator"),
         },
+        configuredRoleModels,
+        recommendedRoleModels,
         models: catalog.models.map((m) => ({
           providerID: m.providerID,
           id: m.id,
+          ...(m.name ? { name: m.name } : {}),
           variants: m.variants,
         })),
       };

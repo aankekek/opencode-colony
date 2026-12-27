@@ -3,7 +3,7 @@ import { KILL_LOCK_GRACE_MS, type ColonyBoardDB } from "../storage/db.js";
 import { checkPendingWakePosts, parseMentionsFromText, stripFencedCodeBlocks } from "../core/mentions.js";
 import { formatModelSpec, isModelSpecInCatalog, listAvailableModels } from "../core/models.js";
 import { hasFreshVerifierPass } from "./monitor.js";
-import { parseVerifierVerdict } from "../core/verdict.js";
+import { isDoneHandoffText, parseVerifierVerdict } from "../core/verdict.js";
 import { isVerificationTask } from "../core/verification-tasks.js";
 import type { ColonyChangedEvent } from "../bridge/rpc.js";
 import { normalizeChannelName, normalizeHandle, validateMemberName } from "../core/security.js";
@@ -47,6 +47,7 @@ export interface ColonyToolsDeps {
   emitColonyChanged: (event: ColonyChangedEvent) => void;
   colonyAddLocks: Map<string, Promise<unknown>>;
   ensureCoordinator: (sessionId: string, title?: string) => Promise<{ colonyId: string; coordinator: MemberRow }>;
+  restoreCoordinatorSessionModel?: (sessionId: string) => Promise<void>;
   spawnSingleMember: (args: {
     colonyId: string;
     caller: MemberRow;
@@ -82,6 +83,7 @@ export interface ColonyToolsDeps {
     excludeMemberIds?: Set<string>,
   ) => Promise<BoardPostRow>;
   maybeWakeIdleCoordinator: (colonyId: string, triggerPost?: BoardPostRow) => Promise<void>;
+  cancelQuotaAutoResume?: (memberId: string, resetAttempts?: boolean) => void;
   getLastWakeSeq: (memberId: string) => number;
   recordWakeSeq: (memberId: string, seq: number) => void;
   resolveWaiterAborted: (memberId: string) => void;
@@ -646,7 +648,26 @@ export async function registerColonyTools(
                 }
                 emitColonyChanged({ colonyId, reason: "member_killed", handle: m.name });
               }
-              return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
+              const errMessage = err instanceof Error ? err.message : String(err);
+              if (spawnedMembers.length > 0) {
+                try {
+                  const handles = spawnedMembers.map((m) => `@${m.name}`).join(", ");
+                  const body = `[system] Rolled back ${handles} after add failed (assignment posts cancelled): ${errMessage}`;
+                  db.addPost({
+                    colonyId,
+                    channel: "main",
+                    authorName: "system",
+                    body,
+                    mentions: [],
+                    channelMentions: [],
+                    isAll: false,
+                  });
+                  emitColonyChanged({ colonyId, reason: "board_post", summary: body });
+                } catch {
+                  // Best-effort rollback notice; never mask the original error.
+                }
+              }
+              return toolJson({ ok: false, error: errMessage });
             }
           });
           deps.colonyAddLocks.set(colonyId, next);
@@ -696,13 +717,14 @@ export async function registerColonyTools(
             targetName = rawTargetName.toLowerCase();
           }
           const allMembers = db.listMembers(caller.colony_id, false);
-          const targets = allMembers.filter(
-            (m) => m.name === targetName || m.group_prefix === targetName,
-          );
+          const exactMatches = allMembers.filter((m) => m.name === targetName);
+          const targets =
+            caller.role !== "coordinator" && exactMatches.length > 0
+              ? exactMatches
+              : allMembers.filter((m) => m.name === targetName || m.group_prefix === targetName);
           if (targets.length === 0) {
             return toolJson({ ok: false, error: `No live member found for "${rawTargetName}".` });
           }
-          const killed: string[] = [];
           for (const t of targets) {
             if (t.role === "coordinator") {
               return toolJson({ ok: false, error: "Cannot kill @coordinator." });
@@ -713,6 +735,11 @@ export async function registerColonyTools(
                 error: `@${caller.name} can only kill helpers it added (not @${t.name}).`,
               });
             }
+          }
+          const killed: string[] = [];
+          let killedWorker = false;
+          for (const t of targets) {
+            deps.cancelQuotaAutoResume?.(t.id, true);
             db.setMemberState(t.id, "killed");
             try {
               db.releaseTasksForMember(t.id);
@@ -770,9 +797,17 @@ export async function registerColonyTools(
               handle: t.name,
             });
             killed.push(t.name);
+            if (t.role === "worker") killedWorker = true;
           }
           if (killed.length > 0) {
             emitColonyChanged({ colonyId: caller.colony_id, reason: "member_killed" });
+            if (killedWorker) {
+              try {
+                await deps.maybeWakeIdleCoordinator(caller.colony_id);
+              } catch (err) {
+                console.warn("[opencode-colony] maybeWakeIdleCoordinator failed after kill:", err);
+              }
+            }
           }
           return toolJson({ ok: true, killed });
         }
@@ -987,6 +1022,11 @@ export async function registerColonyTools(
             } catch {
               // Ignore if session update unsupported
             }
+            try {
+              await deps.restoreCoordinatorSessionModel?.(caller.session_id);
+            } catch {
+              // Best-effort model restore
+            }
           }
 
           const boardLink = `colony://board/${caller.colony_id}`;
@@ -1034,6 +1074,12 @@ export async function registerColonyTools(
         }
         const caller = db.getActiveMemberBySession(toolCtx.sessionID);
         if (!caller) return toolJson({ ok: false, error: "Session is not an active colony member." });
+        if (caller.role === "narrator") {
+          return toolJson({
+            ok: false,
+            error: `[COLONY] @${caller.name} (narrator) is read-only and may not post messages to the board.`,
+          });
+        }
         const input = rawInput as { text: string; channel?: string; mark_done?: boolean };
         const text = typeof input.text === "string" ? input.text : "";
         const textBytes = Buffer.byteLength(text, "utf8");
@@ -1056,10 +1102,7 @@ export async function registerColonyTools(
         recent.push(now);
         memberPostTimestamps.set(caller.id, recent);
 
-        const isDonePost =
-          Boolean(input.mark_done) ||
-          /^\s*\[done\]/i.test(text) ||
-          /@\S+\s+\[done\]/i.test(text);
+        const isDonePost = Boolean(input.mark_done) || isDoneHandoffText(text);
         const verifierVerdict = caller.role === "verifier" ? parseVerifierVerdict(text) : undefined;
         const isVerifierPass = verifierVerdict === "PASS";
         const isVerifierFail = verifierVerdict === "FAIL";

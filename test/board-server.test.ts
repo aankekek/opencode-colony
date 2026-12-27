@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { startBoardServer, type BoardServerDeps } from "../src/board/server.js";
 import { createRpcHandlers, type RpcHandlerDeps } from "../src/bridge/rpc-handlers.js";
+import { startEventStreamConsumer } from "../src/runtime/hooks.js";
 import { openSqliteDatabase, ColonyBoardDB } from "../src/storage/db.js";
 
 async function createTestDeps(rootDir: string) {
@@ -290,6 +291,7 @@ describe("board-server", () => {
         ["/styles.css", "text/css"],
         ["/hive.css", "text/css"],
         ["/hive.js", "application/javascript"],
+        ["/colony.svg", "image/svg+xml"],
         ["/app.js", "application/javascript"],
         ["/gif.js", "application/javascript"],
       ]) {
@@ -698,6 +700,80 @@ describe("board-server", () => {
     }
   });
 
+  test("default stallTimeoutMs is 180_000: 150s idle worker is not flagged, >180s idle worker is flagged", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-stall-default-"));
+    const { db, sqlite, deps } = await createTestDeps(dir);
+    delete deps.stallTimeoutMs;
+
+    const { colony } = db.createColonyWithCoordinator({
+      title: "Default Stall Timeout Colony",
+      objective: "Verify 180s default stallTimeoutMs in Overview",
+      coordinatorSessionId: "sess-coord",
+      workspaceDir: dir,
+    });
+    const wIdle150 = db.insertMember({
+      colonyId: colony.id,
+      name: "w-150s",
+      sessionId: "sess-150",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "150s idle worker",
+      channels: ["main"],
+    });
+    const wIdle185 = db.insertMember({
+      colonyId: colony.id,
+      name: "w-185s",
+      sessionId: "sess-185",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "185s idle worker",
+      channels: ["main"],
+    });
+
+    const now = Date.now();
+    sqlite
+      .prepare(`UPDATE members SET state = 'working', last_active_at = ? WHERE id = ?`)
+      .run(now - 150_000, wIdle150.id);
+    sqlite
+      .prepare(`UPDATE members SET state = 'working', last_active_at = ? WHERE id = ?`)
+      .run(now - 185_000, wIdle185.id);
+
+    const handle = await startBoardServer(deps, 0);
+    const headers = { Authorization: `Bearer ${handle.token}` };
+    try {
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/colony`, { headers });
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as {
+        systemAttention: Array<{
+          id: string;
+          member: string;
+          kind: string;
+          detail: string;
+          text: string;
+          conversation_id: string;
+        }>;
+      };
+      expect(data.systemAttention).toEqual([
+        {
+          id: "sys-w-185s-stuck",
+          member: "w-185s",
+          kind: "stuck",
+          detail: "Working without activity for over 3m",
+          text: "Working without activity for over 3m",
+          conversation_id: "sess-185",
+        },
+      ]);
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("supports omitRaw=1 on /api/colony and authenticated lazy /api/colony/raw", async () => {
     const dir = mkdtempSync(join(tmpdir(), "colony-board-raw-"));
     const { db, sqlite, deps } = await createTestDeps(dir);
@@ -1097,6 +1173,720 @@ describe("board-server", () => {
       const dataB = (await resB.json()) as { colony: string; member: string | null };
       expect(dataB.colony).toBe(colonyB.id);
       expect(dataB.member).toBe("w-b-shared");
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("board md() renders GFM tables and preserves multi-token inline code spans", () => {
+    const src = readFileSync(new URL("../assets/colony_board/app.js", import.meta.url), "utf8");
+    const escMatch = src.match(/const esc = [^\n]+;/);
+    const mentionStart = src.indexOf("const MENTION_RE =");
+    const mdEnd = src.indexOf("const canOpenConversation =", mentionStart);
+    expect(escMatch).not.toBeNull();
+    expect(mentionStart).toBeGreaterThan(-1);
+    expect(mdEnd).toBeGreaterThan(mentionStart);
+
+    const escSrc = escMatch![0];
+    const mdSectionSrc = src.slice(mentionStart, mdEnd);
+    const buildMd = new Function(
+      "state",
+      `
+      const hasChannels = () => false;
+      const colonyChannels = () => [];
+      const members = () => state.snap?.members || [];
+      const memberByLower = (lower) => members().find((m) => m.name.toLowerCase() === lower);
+      const statusLabel = (s) => s || "waiting";
+      ${escSrc}
+      ${mdSectionSrc}
+      return md;
+      `,
+    );
+    const md = buildMd({
+      snap: {
+        members: [{ name: "verifier", status: "waiting" }, { name: "types", status: "working" }],
+        messages: [{ seq: 5, agent: "worker-1" }, { seq: 1, agent: "coordinator" }],
+      },
+    }) as (input: string) => string;
+
+    // 1. GFM verification table with alignment markers, escaped HTML, and inline formatting
+    const tableOut = md(
+      [
+        "| Check | Result | Notes |",
+        "| :--- | :---: | ---: |",
+        "| `bun test` | **PASS** | <script>alert(1)</script> \\| `#5` |",
+        "no-outer-pipes | ok | @verifier",
+      ].join("\n"),
+    );
+    expect(tableOut).toContain("<table><thead><tr>");
+    expect(tableOut).toContain('<th style="text-align:left">Check</th>');
+    expect(tableOut).toContain('<th style="text-align:center">Result</th>');
+    expect(tableOut).toContain('<th style="text-align:right">Notes</th>');
+    expect(tableOut).toContain("<tbody><tr>");
+    expect(tableOut).toContain("<code>bun test</code>");
+    expect(tableOut).toContain("<strong>PASS</strong>");
+    expect(tableOut).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(tableOut).not.toContain("<script>");
+    expect(tableOut).toContain('<code class="seq-ref-only"><button type="button" class="ref seq-ref" data-seq-ref="5"');
+    expect(tableOut).toContain('<span class="mention" title="verifier · waiting">@verifier</span>');
+    expect(tableOut).toContain('<td style="text-align:left">no-outer-pipes</td>');
+
+    // 2. Multi-token inline code stays intact without <em>, mention spans, or #seq buttons
+    const multiCode = md("Check `src/*.ts @types/node #1` and `a *b* c` with *real italic*.");
+    expect(multiCode).toContain("<code>src/*.ts @types/node #1</code>");
+    expect(multiCode).toContain("<code>a *b* c</code>");
+    expect(multiCode).not.toContain("<em>b</em>");
+    expect(multiCode).not.toContain("@types</span>");
+    expect(multiCode).not.toContain('data-seq-ref="1"');
+    expect(multiCode).toContain("<em>real italic</em>");
+
+    // 3. Standalone `#5` still renders the seq-ref-only citation pill
+    const standalone = md("See `#5` for details and #1 too.");
+    expect(standalone).toContain(
+      '<code class="seq-ref-only"><button type="button" class="ref seq-ref" data-seq-ref="5" data-ov-seq="5" data-testid="colony-seq-ref" title="Go to #5 (worker-1)">#5</button></code>',
+    );
+    expect(standalone).toContain('data-seq-ref="1"');
+
+    // 4. Pipe line without a separator row stays a paragraph
+    const plain = md("a | b\nnot a separator");
+    expect(plain).toBe("<p>a | b</p><p>not a separator</p>");
+  });
+
+  test("board goToPost pages older messages when seq precedes the window and toasts when unreachable", async () => {
+    const src = readFileSync(new URL("../assets/colony_board/app.js", import.meta.url), "utf8");
+    const loadStart = src.indexOf("async function loadOlderMessages()");
+    const loadEnd = src.indexOf("function ingest(snap)", loadStart);
+    const goStart = src.indexOf("const MAX_GOTO_PAGES =");
+    const goEnd = src.indexOf("// Feedback starts in the coordinator's chat", goStart);
+    expect(loadStart).toBeGreaterThan(-1);
+    expect(loadEnd).toBeGreaterThan(loadStart);
+    expect(goStart).toBeGreaterThan(-1);
+    expect(goEnd).toBeGreaterThan(goStart);
+
+    const harness = (opts: {
+      initialMessages: Array<{ seq: number }>;
+      hasMore: boolean;
+      pages: Record<number, { messages: Array<{ seq: number }>; hasMore: boolean }>;
+      onGetJson?: (path: string) => void;
+    }) => {
+      const state = {
+        colony: "c1",
+        loadingOlder: false,
+        olderRequestSeq: 0,
+        olderMessages: [] as Array<{ seq: number }>,
+        olderHasMore: null as boolean | null,
+        seenSeqs: new Set(opts.initialMessages.map((m) => m.seq)),
+        stick: true,
+        snap: {
+          hasMore: opts.hasMore,
+          messages: [...opts.initialMessages],
+        },
+      };
+      const toasts: string[] = [];
+      const scrolled: number[] = [];
+      const requests: string[] = [];
+      const feedEl = {
+        querySelector: (sel: string) => {
+          const match = sel.match(/\[data-seq="(\d+)"\]/);
+          if (!match) return null;
+          const seq = Number(match[1]);
+          if (!state.snap.messages.some((m) => m.seq === seq)) return null;
+          return {
+            offsetWidth: 1,
+            classList: { remove: () => {}, add: () => {} },
+            scrollIntoView: () => scrolled.push(seq),
+          };
+        },
+      };
+      const fn = new Function(
+        "deps",
+        `
+        const { state, params, currentConv, getJson, renderFeed, nearBottom, document, window, $, posInt, selectTab, filtersActive, clearFilters, updateJump, toast, console, setTimeout } = deps;
+        ${src.slice(loadStart, loadEnd)}
+        ${src.slice(goStart, goEnd)}
+        return { goToPost, loadOlderMessages };
+        `,
+      );
+      const api = fn({
+        state,
+        params: new URLSearchParams(),
+        currentConv: () => "",
+        getJson: async (path: string) => {
+          requests.push(path);
+          opts.onGetJson?.(path);
+          const u = new URL(path, "http://127.0.0.1");
+          const beforeSeq = Number(u.searchParams.get("beforeSeq"));
+          return opts.pages[beforeSeq] ?? { messages: [], hasMore: false };
+        },
+        renderFeed: () => {},
+        nearBottom: () => false,
+        document: { documentElement: { scrollHeight: 1000 } },
+        window: { scrollY: 0, scrollTo: () => {} },
+        $: (id: string) => (id === "feed" ? feedEl : null),
+        posInt: (n: unknown) => typeof n === "number" && Number.isInteger(n) && n > 0,
+        selectTab: () => {},
+        filtersActive: () => false,
+        clearFilters: () => {},
+        updateJump: () => {},
+        toast: (msg: string) => toasts.push(msg),
+        console: { warn: () => {} },
+        setTimeout: (cb: () => void) => { cb(); return 0; },
+      }) as { goToPost: (seq: number) => Promise<void> };
+      return { api, state, toasts, scrolled, requests };
+    };
+
+    // 1. Pages multiple older batches until #1 is found and scrolls to it.
+    const foundCase = harness({
+      initialMessages: [{ seq: 201 }, { seq: 300 }],
+      hasMore: true,
+      pages: {
+        201: { messages: [{ seq: 101 }, { seq: 200 }], hasMore: true },
+        101: { messages: [{ seq: 1 }, { seq: 100 }], hasMore: false },
+      },
+    });
+    await foundCase.api.goToPost(1);
+    expect(foundCase.requests.length).toBe(2);
+    expect(foundCase.scrolled).toEqual([1]);
+    expect(foundCase.toasts).toEqual([]);
+
+    // 2. Stops immediately without looping if beforeSeq does not advance and toasts.
+    const stuckCase = harness({
+      initialMessages: [{ seq: 201 }, { seq: 300 }],
+      hasMore: true,
+      pages: {
+        201: { messages: [], hasMore: true },
+      },
+    });
+    await stuckCase.api.goToPost(1);
+    expect(stuckCase.requests.length).toBe(1);
+    expect(stuckCase.scrolled).toEqual([]);
+    expect(stuckCase.toasts).toEqual(["Post #1 isn't available."]);
+
+    // 3. Toasts when seq is missing within the paged range (e.g. deleted / unseen).
+    const missingCase = harness({
+      initialMessages: [{ seq: 201 }, { seq: 300 }],
+      hasMore: true,
+      pages: {
+        201: { messages: [{ seq: 101 }, { seq: 200 }], hasMore: true },
+      },
+    });
+    await missingCase.api.goToPost(150);
+    expect(missingCase.requests.length).toBe(1);
+    expect(missingCase.scrolled).toEqual([]);
+    expect(missingCase.toasts).toEqual(["Post #150 isn't available."]);
+  });
+
+  test("serializes activityKind and wait_since in /api/colony and transitions activity_kind from tool to thinking on session.step.started (Bug #17)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-activity-"));
+    const { db, sqlite, deps } = await createTestDeps(dir);
+    const { colony } = db.createColonyWithCoordinator({
+      title: "Activity Colony",
+      objective: "Verify activityKind and wait_since",
+      coordinatorSessionId: "sess-coord",
+      workspaceDir: dir,
+    });
+    const worker = db.insertMember({
+      colonyId: colony.id,
+      name: "worker-1",
+      sessionId: "sess-w1",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "test activity transitions",
+      channels: ["main"],
+    });
+    db.setMemberWait(worker.id, "mentions", 42);
+
+    // Emit session.tool.called followed by session.step.started through hooks consumer.
+    let doneResolve!: () => void;
+    const done = new Promise<void>((resolve) => {
+      doneResolve = resolve;
+    });
+    const ctx = {
+      event: {
+        subscribe: () =>
+          (async function* () {
+            yield { type: "session.tool.called", data: { sessionID: worker.session_id, id: "c1", tool: "read" } };
+            yield { type: "session.step.started", data: { sessionID: worker.session_id } };
+            doneResolve();
+          })(),
+      },
+    } as never;
+
+    const consumer = startEventStreamConsumer(ctx, {
+      db,
+      debugEvents: false,
+      eventDebugLogPath: "",
+      logDebug: () => {},
+      pendingCalls: new Map(),
+      decrementActiveTool: () => {},
+      clearActiveTools: () => {},
+      cancelQuotaAutoResume: () => {},
+      scheduleQuotaAutoResume: () => {},
+      isQuotaOrRateLimitError: () => false,
+      emitColonyChanged: () => {},
+      maybeWakePendingMember: async () => false,
+      maybeWakeIdleCoordinator: async () => {},
+      resolveWaiterAborted: () => {},
+    });
+
+    const handle = await startBoardServer(deps, 0);
+    try {
+      await done;
+      // Allow the event loop to process the yielded step.started event.
+      await new Promise((r) => setTimeout(r, 25));
+      consumer.abortController.abort();
+
+      const updated = db.getMemberById(worker.id)!;
+      expect(updated.activity).toBe("Thinking...");
+      expect(updated.activity_kind).toBe("thinking");
+      expect(updated.wait_since).toBe(42);
+
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/colony`, {
+        headers: { Authorization: `Bearer ${handle.token}` },
+      });
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as {
+        members: Array<{ name: string; activity: string | null; activityKind: string | null; wait_since: number }>;
+      };
+      const w = data.members.find((m) => m.name === "worker-1");
+      expect(w).toBeDefined();
+      expect(w?.activity).toBe("Thinking...");
+      expect(w?.activityKind).toBe("thinking");
+      expect(w?.wait_since).toBe(42);
+    } finally {
+      consumer.abortController.abort();
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("turn completion events only emit one member_state change when back-to-back (plan.md Bug #23)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-dedupe-state-"));
+    const { db, sqlite } = await createTestDeps(dir);
+    const { colony } = db.createColonyWithCoordinator({
+      title: "Dedupe State Colony",
+      objective: "Verify single member_state event on turn completion",
+      coordinatorSessionId: "sess-coord",
+      workspaceDir: dir,
+    });
+    const worker = db.insertMember({
+      colonyId: colony.id,
+      name: "worker-1",
+      sessionId: "sess-w1",
+      role: "worker",
+      addedBy: "coordinator",
+      groupPrefix: null,
+      model: undefined,
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      workspaceBranch: null,
+      brief: "work",
+      state: "working",
+      lastReadSeq: 0,
+      channels: ["main"],
+    });
+
+    const emitted: Array<{ colonyId: string; reason: string; handle?: string }> = [];
+    let wakePendingCalls = 0;
+    let wakeCoordCalls = 0;
+    let doneResolve!: () => void;
+    const done = new Promise<void>((resolve) => {
+      doneResolve = resolve;
+    });
+    const ctx = {
+      event: {
+        subscribe: () =>
+          (async function* () {
+            yield { type: "session.execution.succeeded", data: { sessionID: worker.session_id } };
+            yield { type: "session.status", data: { sessionID: worker.session_id, status: { type: "idle" } } };
+            yield { type: "session.idle", data: { sessionID: worker.session_id } };
+            doneResolve();
+          })(),
+      },
+    } as never;
+
+    const consumer = startEventStreamConsumer(ctx, {
+      db,
+      debugEvents: false,
+      eventDebugLogPath: "",
+      logDebug: () => {},
+      pendingCalls: new Map(),
+      decrementActiveTool: () => {},
+      clearActiveTools: () => {},
+      cancelQuotaAutoResume: () => {},
+      scheduleQuotaAutoResume: () => {},
+      isQuotaOrRateLimitError: () => false,
+      emitColonyChanged: (ev) => {
+        emitted.push(ev);
+      },
+      maybeWakePendingMember: async () => {
+        wakePendingCalls += 1;
+        return false;
+      },
+      maybeWakeIdleCoordinator: async () => {
+        wakeCoordCalls += 1;
+      },
+      resolveWaiterAborted: () => {},
+    });
+
+    try {
+      await done;
+      await new Promise((r) => setTimeout(r, 25));
+      expect(emitted.filter((e) => e.reason === "member_state")).toHaveLength(1);
+      expect(emitted[0]).toEqual({ colonyId: colony.id, reason: "member_state", handle: "worker-1" });
+      expect(wakePendingCalls).toBe(3);
+      expect(wakeCoordCalls).toBe(3);
+    } finally {
+      consumer.abortController.abort();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("computes unread over subscribed channels excluding self-authored posts in /api/colony (Bug #18)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-unread-"));
+    const { db, sqlite, deps } = await createTestDeps(dir);
+    const { colony } = db.createColonyWithCoordinator({
+      title: "Unread Colony",
+      objective: "Verify accurate unread counts",
+      coordinatorSessionId: "sess-coord",
+      workspaceDir: dir,
+    });
+    db.createChannel(colony.id, "backend", "Backend discussion", "coordinator");
+    db.createChannel(colony.id, "frontend", "Frontend discussion", "coordinator");
+
+    const worker1 = db.insertMember({
+      colonyId: colony.id,
+      name: "worker-1",
+      sessionId: "sess-w1",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "backend worker",
+      channels: ["main", "backend"],
+    });
+    const worker2 = db.insertMember({
+      colonyId: colony.id,
+      name: "worker-2",
+      sessionId: "sess-w2",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "frontend worker",
+      channels: ["main", "frontend"],
+    });
+
+    // seq 1: coordinator on main (before worker-1's read cursor)
+    const p1 = db.addPost({
+      colonyId: colony.id,
+      authorName: "coordinator",
+      channel: "main",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "kickoff",
+    });
+    db.advanceReadCursor(worker1.id, p1.colony_seq);
+
+    // seq 2: worker-1 self-authored on backend (MUST be excluded for worker-1, counted for worker-2? No, worker-2 is not subscribed to backend!)
+    db.addPost({
+      colonyId: colony.id,
+      authorName: "worker-1",
+      channel: "backend",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "self update on backend",
+    });
+    // seq 3: worker-2 on frontend (unsubscribed for worker-1 -> MUST be excluded; self-authored for worker-2 -> excluded)
+    db.addPost({
+      colonyId: colony.id,
+      authorName: "worker-2",
+      channel: "frontend",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "frontend update",
+    });
+    // seq 4: coordinator on backend (subscribed for worker-1 -> counted for worker-1; unsubscribed for worker-2 -> excluded)
+    db.addPost({
+      colonyId: colony.id,
+      authorName: "coordinator",
+      channel: "backend",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "backend note",
+    });
+    // seq 5: coordinator on main (subscribed for both -> counted for both)
+    db.addPost({
+      colonyId: colony.id,
+      authorName: "coordinator",
+      channel: "main",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "main update",
+    });
+
+    // Direct DB helper check
+    expect(db.countUnreadForMember(colony.id, worker1.id, worker1.name, db.getMemberById(worker1.id)!.last_read_seq)).toBe(2); // seq 4 (backend) + seq 5 (main)
+    expect(db.countUnreadForMember(colony.id, worker2.id, worker2.name, 0)).toBe(2); // seq 1 (main) + seq 5 (main)
+
+    const handle = await startBoardServer(deps, 0);
+    try {
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/colony`, {
+        headers: { Authorization: `Bearer ${handle.token}` },
+      });
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as {
+        members: Array<{ name: string; unread: number }>;
+      };
+      expect(data.members.find((m) => m.name === "worker-1")?.unread).toBe(2);
+      expect(data.members.find((m) => m.name === "worker-2")?.unread).toBe(2);
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("app.js, hive.js, and styles.css explicitly handle stopped member state (Bug #18)", () => {
+    const assetsDir = join(process.cwd(), "assets", "colony_board");
+    const appJs = readFileSync(join(assetsDir, "app.js"), "utf8");
+    const hiveJs = readFileSync(join(assetsDir, "hive.js"), "utf8");
+    const stylesCss = readFileSync(join(assetsDir, "styles.css"), "utf8");
+    const hiveCss = readFileSync(join(assetsDir, "hive.css"), "utf8");
+
+    expect(appJs).toMatch(/STATUS_LABEL\s*=\s*\{[^}]*stopped:\s*'Stopped'/);
+    expect(appJs).toMatch(/STATUS_TIP\s*=\s*\{[^}]*stopped:\s*'Stopped:/);
+    expect(appJs).toContain("status === 'stopped'");
+
+    expect(hiveJs).toContain("m.status==='stopped' ? 'stopped' : 'parked'");
+    expect(hiveJs).toContain("st==='stopped'");
+    expect(hiveJs).toContain("Stopped</span>");
+
+    expect(stylesCss).toContain(".status-dot.stopped");
+    expect(stylesCss).toContain(".graph .status-dot.stopped");
+    expect(stylesCss).toContain(".badge.stopped");
+    expect(hiveCss).toContain(".o2-mavd.stopped");
+  });
+
+  test("POST /api/role-models validates model and variant against live catalog (Bug #21)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-role-models-"));
+    const { sqlite, deps } = await createTestDeps(dir);
+    const saved: Record<string, string> = {};
+    deps.setRoleModelDefault = (role, spec) => {
+      saved[role] = spec;
+    };
+    deps.getRoleModelDefaults = () => ({ ...saved });
+    deps.getAvailableModels = async () => ({
+      defaultModel: { providerID: "openai", modelID: "gpt-5" },
+      models: [
+        {
+          spec: "openai/gpt-5",
+          providerID: "openai",
+          id: "gpt-5",
+          enabled: true,
+          status: "active",
+          variants: ["low", "high"],
+        },
+        {
+          spec: "anthropic/claude-sonnet-4",
+          providerID: "anthropic",
+          id: "claude-sonnet-4",
+          enabled: true,
+          status: "active",
+          variants: [],
+        },
+      ],
+    });
+    const handle = await startBoardServer(deps, 0);
+    const base = `http://127.0.0.1:${handle.port}`;
+    const post = (body: Record<string, unknown>) =>
+      fetch(`${base}/api/role-models`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${handle.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+
+    try {
+      // Out-of-catalog model -> 400
+      const unknownModel = await post({ role: "worker", spec: "bogus/nonexistent" });
+      expect(unknownModel.status).toBe(400);
+      expect(((await unknownModel.json()) as { error: string }).error).toContain("bogus/nonexistent");
+      expect(saved.worker).toBeUndefined();
+
+      // Valid model, invalid variant -> 400
+      const badVariant = await post({ role: "worker", spec: "openai/gpt-5#ultra" });
+      expect(badVariant.status).toBe(400);
+      expect(((await badVariant.json()) as { error: string }).error).toContain("ultra");
+      expect(saved.worker).toBeUndefined();
+
+      // Model that supports no variants, given a variant -> 400
+      const noVariants = await post({ role: "worker", spec: "anthropic/claude-sonnet-4#high" });
+      expect(noVariants.status).toBe(400);
+      expect(((await noVariants.json()) as { error: string }).error).toContain("does not support variants");
+      expect(saved.worker).toBeUndefined();
+
+      // Valid in-catalog model with valid variant -> 200
+      const valid = await post({ role: "worker", spec: "openai/gpt-5#high" });
+      expect(valid.status).toBe(200);
+      const validBody = (await valid.json()) as { ok: boolean; roleModels: Record<string, string> };
+      expect(validBody.ok).toBe(true);
+      expect(validBody.roleModels.worker).toBe("openai/gpt-5#high");
+      expect(saved.worker).toBe("openai/gpt-5#high");
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("GET /api/colony caches getAvailableModels within modelCacheTtlMs (Bug #21)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-model-cache-"));
+    const { db, sqlite, deps } = await createTestDeps(dir);
+    db.createColonyWithCoordinator({
+      title: "Cache Colony",
+      objective: "Verify catalog caching",
+      coordinatorSessionId: "sess-cache",
+      workspaceDir: dir,
+    });
+    let listCalls = 0;
+    deps.modelCacheTtlMs = 5_000;
+    deps.getAvailableModels = async () => {
+      listCalls += 1;
+      return {
+        defaultModel: { providerID: "openai", modelID: "gpt-5" },
+        models: [
+          {
+            spec: "openai/gpt-5",
+            providerID: "openai",
+            id: "gpt-5",
+            enabled: true,
+            status: "active",
+            variants: ["low", "high"],
+          },
+        ],
+      };
+    };
+    const handle = await startBoardServer(deps, 0);
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const r1 = await fetch(`${base}/api/colony`, {
+        headers: { Authorization: `Bearer ${handle.token}` },
+      });
+      const r2 = await fetch(`${base}/api/colony`, {
+        headers: { Authorization: `Bearer ${handle.token}` },
+      });
+      const r3 = await fetch(`${base}/api/colony`, {
+        headers: { Authorization: `Bearer ${handle.token}` },
+      });
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      expect(r3.status).toBe(200);
+      expect(listCalls).toBe(1);
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("preload fetch shim attaches bearer token for URL, string, and Request-like inputs (Bug #24)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-preload-fetch-"));
+    const { sqlite, deps } = await createTestDeps(dir);
+    const handle = await startBoardServer(deps, 0);
+    try {
+      const origin = `http://127.0.0.1:${handle.port}`;
+      const source = await (await fetch(`${origin}/preload.js`)).text();
+      const recorded: Array<{ input: unknown; init: { headers?: Headers } }> = [];
+      const window: Record<string, unknown> = {
+        parent: null,
+        opener: null,
+        location: { search: `?token=${handle.token}`, origin },
+        addEventListener: () => {},
+        fetch: async (input: unknown, init: { headers?: Headers } = {}) => {
+          recorded.push({ input, init });
+          return { ok: true };
+        },
+      };
+      window.parent = window;
+      const document = {
+        documentElement: {
+          dataset: {} as Record<string, string>,
+          style: { colorScheme: "", setProperty: () => {} },
+        },
+      };
+      runInNewContext(source, { window, document, URL, URLSearchParams, Headers });
+      const shimmedFetch = window.fetch as (input: unknown, init?: Record<string, unknown>) => Promise<unknown>;
+
+      // URL instance pointing at /api/colony
+      await shimmedFetch(new URL(`${origin}/api/colony`));
+      expect(recorded[0].init.headers?.get("Authorization")).toBe(`Bearer ${handle.token}`);
+
+      // Relative string URL
+      await shimmedFetch("/api/colony");
+      expect(recorded[1].init.headers?.get("Authorization")).toBe(`Bearer ${handle.token}`);
+
+      // Absolute string URL
+      await shimmedFetch(`${origin}/api/colony`, { method: "POST" });
+      expect(recorded[2].init.headers?.get("Authorization")).toBe(`Bearer ${handle.token}`);
+      expect(recorded[2].init.headers?.get("Content-Type")).toBe("application/json");
+
+      // Request-like object with existing headers
+      await shimmedFetch({
+        url: `${origin}/api/colony`,
+        headers: new Headers({ "X-Custom": "yes" }),
+      });
+      expect(recorded[3].init.headers?.get("Authorization")).toBe(`Bearer ${handle.token}`);
+      expect(recorded[3].init.headers?.get("X-Custom")).toBe("yes");
+
+      // Non-API URL instance must NOT receive the bearer token
+      await shimmedFetch(new URL("https://example.com/other"));
+      expect(recorded[4].init.headers).toBeUndefined();
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("static asset serving serves valid assets and rejects traversal/sibling-prefix paths (Bug #24)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-static-boundary-"));
+    const { sqlite, deps } = await createTestDeps(dir);
+    const handle = await startBoardServer(deps, 0);
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      // Valid asset under ASSETS_DIR
+      const valid = await fetch(`${base}/app.js`);
+      expect(valid.status).toBe(200);
+      expect(valid.headers.get("content-type")).toContain("application/javascript");
+
+      // Traversal and sibling-prefix attempts must be rejected (404)
+      for (const badPath of [
+        "/../colony_board_secret/app.js",
+        "/%2e%2e/colony_board_secret/app.js",
+        "/../package.json",
+        "/../../src/board/server.ts",
+      ]) {
+        const res = await fetch(`${base}${badPath}`);
+        expect(res.status).toBe(404);
+      }
+
+      // Source invariant: containment check enforces trailing path separator
+      const serverSrc = readFileSync(new URL("../src/board/server.ts", import.meta.url), "utf8");
+      expect(serverSrc).toContain("filePath.startsWith(ASSETS_DIR + sep)");
     } finally {
       await handle.close();
       sqlite.close();

@@ -763,16 +763,21 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
     }
   });
 
-  test("all gui/*.js files obey static safety, confinement, and no-emoji-tofu rules, and bundle colony.svg", () => {
+  test("GUI modules and bundled icons obey safety, confinement, and no-emoji-tofu rules", () => {
     const jsFiles = readdirSync(GUI_DIR).filter((f) => f.endsWith(".js"));
     expect(jsFiles.length).toBeGreaterThan(0);
 
-    const iconPath = join(GUI_DIR, "icons", "colony.svg");
-    expect(existsSync(iconPath)).toBe(true);
-    const svg = readFileSync(iconPath, "utf8");
-    expect(svg).toContain('viewBox="0 0 16 16"');
-    expect(svg).toContain("currentColor");
-    expect(svg).not.toMatch(/<script|foreignObject|xlink:href|href\s*=\s*["']https?:/i);
+    for (const name of ["colony", "colony-buzzing", "colony-dozing", "colony-paused"]) {
+      const svg = readFileSync(join(GUI_DIR, "icons", `${name}.svg`), "utf8");
+      expect(svg).toContain('viewBox="0 0 16 16"');
+      expect(svg).toContain("currentColor");
+      expect(svg).not.toMatch(/<script|foreignObject|xlink:href|href\s*=\s*["']https?:/i);
+      if (name === "colony-buzzing") {
+        expect(svg.match(/<animateTransform\b[^>]*type="rotate"[^>]*repeatCount="indefinite"/g)).toHaveLength(2);
+      } else {
+        expect(svg).not.toMatch(/<animate/);
+      }
+    }
 
     const emojiRe = /[\u{1F300}-\u{1FAFF}\u2600-\u26FF\u2700-\u27BF]/gu;
     for (const file of jsFiles) {
@@ -813,6 +818,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
         title: "Test Colony",
         status: "running",
       },
+      taskProgress: { done: 0, total: 2 },
       boardUrl: "http://127.0.0.1:43123/",
       members: [
         {
@@ -927,7 +933,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       };
       const titlebarItem = harness.titlebarItems[0]!;
 
-      // Verify live snapshot UI surfaces use bundled colony icon and clean labels
+      // The titlebar uses the hive while the composer reflects live activity.
       const titlebar = titlebarItem.show();
       expect(titlebar).toBeDefined();
       expect(titlebar.icon).toBe("colony");
@@ -939,8 +945,18 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
 
       const pill = harness.composerPills[0]!.show({ directory: "/tmp/test-repo" });
       expect(pill).toBeDefined();
-      expect(pill.icon).toBe("colony");
+      expect(pill.icon).toBe("colony-buzzing");
       expect(pill.label).toBe("Colony: Buzzing");
+      expect(pill.title).toContain("@worker-1 · 0 of 2 tasks done");
+
+      liveSnapshot.taskProgress.done = 1;
+      harness.eventSignals.get("rpc.local.opencode-colony.changed")!.Fire({
+        data: { reason: "plan", colonyId: "sw_1" },
+      });
+      await flushMicrotasks();
+      const updated = harness.composerPills[0]!.show({ directory: "/tmp/test-repo" });
+      expect(updated.title).toContain("@worker-1 · 1 of 2 tasks done");
+      expect(updated.label).toBe(pill.label);
 
       const panel = harness.panels[0]!;
       expect(panel.icon).toBe("colony");

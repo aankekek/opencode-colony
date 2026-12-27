@@ -13,6 +13,10 @@ export interface ColonyCommandsDeps {
   exitedSessionColony: Map<string, string>;
   getRpcHandlers: () => Record<string, (args?: Record<string, unknown>) => Promise<unknown>> | undefined;
   ensureCoordinator: (sessionId: string, title?: string, objective?: string) => Promise<{ colonyId: string; coordinator: MemberRow }>;
+  restoreCoordinatorSessionModel?: (sessionId: string) => Promise<void>;
+  getActiveToolCount?: (sessionId: string) => number;
+  resolveWaiterAborted?: (memberId: string) => void;
+  cancelQuotaAutoResume?: (memberId: string, resetAttempts?: boolean) => void;
   emitColonyChanged: (event: ColonyChangedEvent) => void;
 }
 
@@ -70,9 +74,23 @@ export async function registerColonyCommands(ctx: Context, deps: ColonyCommandsD
     // The coordinator's own `working` state is not a signal: nothing transitions it
     // when its session disappears, so stale rows would never be reclaimable. The
     // coordinator is instead protected by the idle threshold below.
-    const workingMember = liveMembers.find((m) => m.role !== "coordinator" && m.state === "working");
-    if (workingMember) {
-      return { ok: false, reason: `a worker ('${workingMember.name}') is still working` };
+    // Non-coordinator `working` rows block reclaim unless every one of them has zero
+    // active tool calls and has been inactive for at least `zombieThresholdMs`.
+    const zombieThresholdMs = Math.max(stallTimeoutMs * 2, 120_000);
+    const now = Date.now();
+    const workingMembers = liveMembers.filter((m) => m.role !== "coordinator" && m.state === "working");
+    for (const workingMember of workingMembers) {
+      const activeTools = workingMember.session_id ? (deps.getActiveToolCount?.(workingMember.session_id) ?? 0) : 0;
+      const inactiveMs = now - (workingMember.last_active_at ?? 0);
+      if (activeTools > 0 || inactiveMs < zombieThresholdMs) {
+        return {
+          ok: false,
+          reason:
+            activeTools > 0
+              ? `a worker ('${workingMember.name}') is still working (${activeTools} active tool call${activeTools === 1 ? "" : "s"})`
+              : `a worker ('${workingMember.name}') is still working (inactive ${Math.round(inactiveMs / 1000)}s < ${Math.round(zombieThresholdMs / 1000)}s zombie threshold)`,
+        };
+      }
     }
     const latestPost = db.getLatestPost(colonyId);
     const lastActivity = Math.max(
@@ -97,6 +115,8 @@ export async function registerColonyCommands(ctx: Context, deps: ColonyCommandsD
       }
     }
     for (const member of liveMembers) {
+      deps.resolveWaiterAborted?.(member.id);
+      deps.cancelQuotaAutoResume?.(member.id, true);
       db.setMemberState(member.id, "killed");
     }
     db.releaseAllLocksForColony(colonyId);
@@ -138,6 +158,11 @@ export async function registerColonyCommands(ctx: Context, deps: ColonyCommandsD
         await ctx.session.update({ sessionID, permissions: [] });
       } catch {
         // Ignore
+      }
+      try {
+        await deps.restoreCoordinatorSessionModel?.(sessionID);
+      } catch {
+        // Best-effort model restore
       }
       emitColonyChanged({ colonyId: "", reason: "session_exited", handle: sessionID, summary: "Exited Colony mode" });
     }

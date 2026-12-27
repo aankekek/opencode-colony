@@ -15,6 +15,7 @@ const {
   snapshotSignature,
   computeCounts,
   isColonyBuzzing,
+  deriveComposerPill,
 } = require("./state.js");
 const { registerModelPicker } = require("./model_picker.js");
 const { registerColonyPanel } = require("./panel.js");
@@ -1237,18 +1238,7 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       if (!activeForThisSession()) return undefined;
       if (!getSettings().composerPill) return undefined;
-      const c = computeCounts(snapshot);
-      const verifier = ((snapshot && snapshot.verifierStatus) || "").toUpperCase();
-      /** @type {Tone | undefined} */
-      let tone;
-      if (c.paused || verifier === "FAIL") tone = "danger";
-      else if (c.stalled) tone = "warning";
-      return {
-        icon: "colony",
-        label: isColonyBuzzing(snapshot, c) ? "Colony: Buzzing" : "Colony: Dozing",
-        ...(tone ? { tone } : {}),
-        title: "Click to configure Colony role models or open Board",
-      };
+      return deriveComposerPill(snapshot);
     },
     run() {
       controlDialog.open();

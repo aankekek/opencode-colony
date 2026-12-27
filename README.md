@@ -72,7 +72,7 @@ In **OpenCode Desktop 2.6.7+**, `opencode-colony` loads a zero-build Psychoscrip
   - **Members** — Roster, model/variant tags, live status, and inline model switching.
   - **Graph** — Interactive Hive hexagon view with timeline replay scrubber and GIF89a export.
   - **Raw** — Lazy-loaded `members.json`, `board.jsonl`, and `view.json` inspector.
-- **Titlebar & Composer Pills** — Live `Colony: Buzzing` / `Colony: Dozing` / `Colony: Idle` status pills and a `Shell: Ask` / `Shell: Turbo` toggle above the composer.
+- **Titlebar & Composer Pills** — The composer keeps the short `Colony: Buzzing` and `Colony: Dozing` labels. A bee flutters its wings during work and stays still with reduced motion. Other icons show rest, verification, quota pauses and stalls. The accessible title includes active worker handles, plan progress and verifier results. The titlebar can also show `Colony: Idle`, and the separate shell pill switches between `Shell: Ask` and `Shell: Turbo`.
 - **Colony Control & Setup Wizard** — Click the composer pill to switch role models via a two-level picker (`provider/model` → thinking effort), toggle workspace Turbo shell policy, or exit Colony mode cleanly.
 
 ![OpenCode Desktop with a completed colony: chat and verification summary beside the Colony panel Overview tab](https://raw.githubusercontent.com/aankekek/opencode-colony/main/docs/screenshots/app-overview.png)

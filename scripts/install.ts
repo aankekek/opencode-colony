@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stripJsonComments } from "../src/bridge/uninstall.js";
+import { backupConfigIfCommented, stripJsonComments } from "../src/bridge/uninstall.js";
 
 const COLONY_MATCH_RE = /(?:^|[\\/])opencode-colony(?:$|[\\/])|local\.opencode-colony/i;
 
@@ -140,10 +140,12 @@ export function registerColonyInGlobalConfig(
   pluginRoot: string,
 ): { changed: boolean; created: boolean } {
   let created = false;
+  let existingRaw: string | null = null;
   let parsed: Record<string, unknown> = { $schema: "https://opencode.ai/config.json", plugins: [] };
 
   if (existsSync(configPath)) {
     const raw = readFileSync(configPath, "utf8");
+    existingRaw = raw;
     const obj = JSON.parse(stripJsonComments(raw)) as unknown;
     if (obj && typeof obj === "object" && !Array.isArray(obj)) {
       parsed = obj as Record<string, unknown>;
@@ -209,6 +211,9 @@ export function registerColonyInGlobalConfig(
     parsed.plugins = plugins;
   }
 
+  if (existingRaw !== null) {
+    backupConfigIfCommented(configPath, existingRaw);
+  }
   writeFileSync(configPath, JSON.stringify(parsed, null, 2) + "\n", "utf8");
   return { changed: true, created };
 }

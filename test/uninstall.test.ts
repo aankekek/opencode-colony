@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import {
   buildUninstallPlan,
   executeUninstallPlan,
+  formatLockedFolderHint,
+  hasJsonComments,
   removeColonyFromConfigContent,
   stripJsonComments,
   verifyUninstall,
@@ -526,5 +528,127 @@ describe("Colony Uninstall Checklist & Complete Removal", () => {
         rmSync(root, { recursive: true, force: true });
       } catch {}
     }
+  });
+
+  test("backs up commented .jsonc config files before rewriting in install and uninstall (bug #25)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-jsonc-backup-"));
+    const homeDir = join(root, "home");
+    const globalCfgDir = join(homeDir, ".config", "opencode");
+    const workspaceRoot = join(root, "workspace");
+    const pluginRoot = join(workspaceRoot, "tools", "opencode-colony");
+    mkdirSync(globalCfgDir, { recursive: true });
+    mkdirSync(pluginRoot, { recursive: true });
+
+    try {
+      const jsoncPath = join(globalCfgDir, "opencode.jsonc");
+      const originalJsonc = `{
+  "$schema": "https://opencode.ai/config.json", // keep my comment!
+  /* block comment */
+  "plugins": ["@slkiser/opencode-quota"]
+}
+`;
+      writeFileSync(jsoncPath, originalJsonc, "utf8");
+
+      // Plain JSON with URL must not be treated as commented
+      expect(hasJsonComments('{"$schema":"https://opencode.ai/config.json"}')).toBe(false);
+      expect(hasJsonComments(originalJsonc)).toBe(true);
+
+      // Install rewrites opencode.jsonc and saves .bak first
+      const reg = registerColonyInGlobalConfig(jsoncPath, pluginRoot);
+      expect(reg.changed).toBe(true);
+      expect(existsSync(`${jsoncPath}.bak`)).toBe(true);
+      expect(readFileSync(`${jsoncPath}.bak`, "utf8")).toBe(originalJsonc);
+
+      // Uninstall rewrites a commented opencode.json (no .jsonc extension) and saves .bak
+      const commentedJsonPath = join(globalCfgDir, "opencode.json");
+      const originalJson = `{
+  // user note before uninstall
+  "plugins": ["@slkiser/opencode-quota", { "package": ${JSON.stringify(pluginRoot)} }]
+}
+`;
+      writeFileSync(commentedJsonPath, originalJson, "utf8");
+
+      const env = {
+        homeDir,
+        tempDir: root,
+        workspaceRoot,
+        pluginRoot,
+        globalConfigDirs: [globalCfgDir],
+      };
+      const plan = buildUninstallPlan(env);
+      const res = await executeUninstallPlan(plan, { pluginRegistration: true }, { env });
+      expect(res.ok).toBe(true);
+      expect(existsSync(`${commentedJsonPath}.bak`)).toBe(true);
+      expect(readFileSync(`${commentedJsonPath}.bak`, "utf8")).toBe(originalJson);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("prunes stale git worktrees across all repos recorded in repo-root.txt on global uninstall (bug #25)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-multi-repo-prune-"));
+    const homeDir = join(root, "home");
+    const runtimeDataDir = join(homeDir, ".opencode-colony");
+    const currentRepo = join(root, "repo-a");
+    const otherRepo = join(root, "repo-b");
+
+    const initRepo = (dir: string) => {
+      mkdirSync(dir, { recursive: true });
+      execFileSync("git", ["init", dir], { stdio: "ignore" });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["config", "user.name", "Tester"], { cwd: dir, stdio: "ignore" });
+      writeFileSync(join(dir, "README.md"), "# test\n", "utf8");
+      execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+    };
+
+    try {
+      initRepo(currentRepo);
+      initRepo(otherRepo);
+
+      const otherHashDir = join(runtimeDataDir, "otherhash1234");
+      const otherWorktree = join(otherHashDir, "worktrees", "sw_other", "alpha");
+      mkdirSync(dirname(otherWorktree), { recursive: true });
+      writeFileSync(join(otherHashDir, "repo-root.txt"), `${otherRepo}\n`, "utf8");
+      execFileSync("git", ["worktree", "add", "-b", "colony/sw_other/alpha", otherWorktree], {
+        cwd: otherRepo,
+        stdio: "ignore",
+      });
+
+      const env = {
+        homeDir,
+        tempDir: root,
+        workspaceRoot: currentRepo,
+        pluginRoot: currentRepo,
+        globalConfigDirs: [] as string[],
+      };
+      const plan = buildUninstallPlan(env);
+      const res = await executeUninstallPlan(plan, { runtimeData: true }, { env });
+      expect(res.ok).toBe(true);
+      expect(existsSync(runtimeDataDir)).toBe(false);
+
+      // otherRepo's stale worktree entry must have been pruned automatically
+      const listOut = execFileSync("git", ["worktree", "list", "--porcelain"], {
+        cwd: otherRepo,
+        encoding: "utf8",
+      });
+      expect(listOut).not.toContain("sw_other");
+      expect(listOut).not.toContain("prunable");
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
+
+  test("formatLockedFolderHint uses platform-appropriate command (bug #25)", () => {
+    const winHint = formatLockedFolderHint("C:\\Users\\test\\node_modules", "win32");
+    expect(winHint).toContain('Remove-Item -Recurse -Force "C:\\Users\\test\\node_modules"');
+
+    const linuxHint = formatLockedFolderHint("/home/test/node_modules", "linux");
+    expect(linuxHint).toContain('rm -rf "/home/test/node_modules"');
+    expect(linuxHint).not.toContain("Remove-Item");
+
+    const macHint = formatLockedFolderHint("/Users/test/node_modules", "darwin");
+    expect(macHint).toContain('rm -rf "/Users/test/node_modules"');
+    expect(macHint).not.toContain("Remove-Item");
   });
 });

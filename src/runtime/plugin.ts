@@ -116,7 +116,6 @@ export const colonyRuntimePlugin = Plugin.define({
         : 10;
     const debugEvents = options.debugEvents ?? false;
     const debugHooks = options.debugHooks ?? false;
-    let autoSpawnVerifier = options.autoSpawnVerifier !== false;
 
     const repoHash = createHash("sha256")
       .update(IS_WINDOWS ? canonicalWorkspaceRoot.toLowerCase() : canonicalWorkspaceRoot)
@@ -140,6 +139,13 @@ export const colonyRuntimePlugin = Plugin.define({
       }
     }
     mkdirSync(dataDir, { recursive: true });
+    if (!options.dbPath) {
+      try {
+        writeFileSync(join(dataDir, "repo-root.txt"), `${canonicalWorkspaceRoot}\n`, "utf8");
+      } catch {
+        // Non-fatal: used for multi-repo worktree pruning on global uninstall
+      }
+    }
 
     const roleModelsPath = options.dbPath
       ? join(dataDir, "role-models.json")
@@ -191,6 +197,7 @@ export const colonyRuntimePlugin = Plugin.define({
       // opts out, and a persisted workspace-policy.json value always wins.
       autoAllowShell: options.overrideShellAllow !== false,
       autoSpawnMonitor: options.autoSpawnMonitor === true,
+      autoSpawnVerifier: options.autoSpawnVerifier !== false,
     };
     try {
       if (existsSync(workspacePolicyPath)) {
@@ -204,6 +211,9 @@ export const colonyRuntimePlugin = Plugin.define({
           if (typeof rec.autoSpawnMonitor === "boolean") {
             workspacePolicy.autoSpawnMonitor = rec.autoSpawnMonitor;
           }
+          if (typeof rec.autoSpawnVerifier === "boolean") {
+            workspacePolicy.autoSpawnVerifier = rec.autoSpawnVerifier;
+          }
         }
       }
     } catch {
@@ -215,6 +225,7 @@ export const colonyRuntimePlugin = Plugin.define({
       const persisted = {
         autoAllowShell: workspacePolicy.autoAllowShell,
         autoSpawnMonitor: workspacePolicy.autoSpawnMonitor,
+        autoSpawnVerifier: workspacePolicy.autoSpawnVerifier !== false,
       };
       try {
         writeFileSync(tmpPath, JSON.stringify(persisted, null, 2), "utf8");
@@ -333,6 +344,11 @@ export const colonyRuntimePlugin = Plugin.define({
       return !!entry && (entry.ids.size > 0 || entry.anonymous > 0);
     }
 
+    function getActiveToolCount(sessionId: string): number {
+      const entry = activeToolCalls.get(sessionId);
+      return entry ? entry.ids.size + entry.anonymous : 0;
+    }
+
     function incrementActiveTool(sessionId: string, callId?: string) {
       const entry = activeToolCalls.get(sessionId) ?? { ids: new Set<string>(), anonymous: 0 };
       if (typeof callId === "string" && callId.length > 0) entry.ids.add(callId);
@@ -429,6 +445,40 @@ export const colonyRuntimePlugin = Plugin.define({
     }
 
     const exitedSessionColony = new Map<string, string>();
+    const preColonySessionModels = new Map<string, { previous: ModelSelection; applied: ModelSelection }>();
+
+    function sameModelSelection(a: ModelSelection, b: ModelSelection): boolean {
+      return (
+        a.providerID === b.providerID &&
+        a.id === b.id &&
+        (a.variant ?? undefined) === (b.variant ?? undefined)
+      );
+    }
+
+    async function restoreCoordinatorSessionModel(sessionId: string): Promise<void> {
+      const saved = preColonySessionModels.get(sessionId);
+      if (!saved) return;
+      preColonySessionModels.delete(sessionId);
+      const current = await getSessionModel(sessionId);
+      // Do not clobber the session model if the user manually switched to a third model mid-colony.
+      if (current && !sameModelSelection(current, saved.applied)) {
+        return;
+      }
+      try {
+        await ctx.session.switchModel({
+          sessionID: sessionId,
+          model: {
+            providerID: saved.previous.providerID,
+            id: saved.previous.id,
+            ...(saved.previous.variant ? { variant: saved.previous.variant } : {}),
+          },
+        });
+      } catch (err) {
+        console.warn(
+          `[opencode-colony] Could not restore coordinator model to ${saved.previous.providerID}/${saved.previous.id}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
     const quotaResumeBaseMs =
       typeof options.quotaResumeDelayMs === "number" && options.quotaResumeDelayMs > 0
         ? options.quotaResumeDelayMs
@@ -602,9 +652,7 @@ export const colonyRuntimePlugin = Plugin.define({
         const changedModel =
           !!model &&
           !!sessionModel &&
-          (sessionModel.providerID !== model.providerID ||
-            sessionModel.id !== model.id ||
-            (sessionModel.variant ?? undefined) !== (model.variant ?? undefined));
+          !sameModelSelection(sessionModel, model);
         if (model && (changedModel || !sessionModel)) {
           try {
             await ctx.session.switchModel({
@@ -615,6 +663,12 @@ export const colonyRuntimePlugin = Plugin.define({
                 ...(model.variant ? { variant: model.variant } : {}),
               },
             });
+            if (changedModel && sessionModel && !preColonySessionModels.has(sessionId)) {
+              preColonySessionModels.set(sessionId, {
+                previous: sessionModel,
+                applied: model,
+              });
+            }
           } catch (err) {
             console.warn(
               `[opencode-colony] Could not switch coordinator model to ${model.providerID}/${model.id}: ${err instanceof Error ? err.message : String(err)}`,
@@ -694,7 +748,7 @@ export const colonyRuntimePlugin = Plugin.define({
 
     const wake = createWakeController({
       db,
-      getAutoSpawnVerifier: () => autoSpawnVerifier,
+      getAutoSpawnVerifier: () => workspacePolicy.autoSpawnVerifier !== false,
       waiters,
       promptSession: (args) => ctx.session.prompt(args),
       emitColonyChanged,
@@ -900,7 +954,7 @@ export const colonyRuntimePlugin = Plugin.define({
             : await getSessionModel(args.caller.session_id);
 
         let fallbackModel: ModelSelection | undefined = callerModel;
-        if (!args.model && !args.variant && roleDefaultSpec && roleDefault?.providerID && roleDefault?.id) {
+        if (!args.model && roleDefaultSpec && roleDefault?.providerID && roleDefault?.id) {
           try {
             fallbackModel = await resolveAndValidateModel(ctx, roleDefaultSpec, undefined, callerModel);
           } catch (err) {
@@ -1224,9 +1278,10 @@ export const colonyRuntimePlugin = Plugin.define({
         canonicalWorkspaceRoot,
         roleModels,
         persistRoleModels,
-        getAutoSpawnVerifier: () => autoSpawnVerifier,
+        getAutoSpawnVerifier: () => workspacePolicy.autoSpawnVerifier !== false,
         setAutoSpawnVerifier: (enabled) => {
-          autoSpawnVerifier = enabled;
+          workspacePolicy.autoSpawnVerifier = enabled;
+          persistWorkspacePolicy();
         },
         getAutoAllowShell: () => workspacePolicy.autoAllowShell,
         setAutoAllowShell,
@@ -1234,9 +1289,12 @@ export const colonyRuntimePlugin = Plugin.define({
         setAutoSpawnMonitor,
         emitColonyChanged,
         resolveWaiterAborted,
+        cancelQuotaAutoResume,
+        maybeWakeIdleCoordinator,
         waitForQuiesce,
         pendingKillCleanup,
         switchMemberModelInPlace,
+        restoreCoordinatorSessionModel,
         markSessionColonyExited: (sid, swId) => {
           exitedSessionColony.set(sid, swId || "*");
         },
@@ -1363,9 +1421,15 @@ export const colonyRuntimePlugin = Plugin.define({
             setRoleModelDefault: (role, spec) => {
               roleModels[role] = spec;
               persistRoleModels();
+              emitColonyChanged({
+                colonyId: db.getActiveColonies()[0]?.id ?? "",
+                reason: "role_model_changed",
+                handle: role,
+                summary: spec,
+              });
             },
             getRoleModelDefaults: () => ({ ...roleModels }),
-            stallTimeoutMs: options.stallTimeoutMs ?? 120_000,
+            stallTimeoutMs,
             workspaceRoot: canonicalWorkspaceRoot,
           },
           options.boardPort ?? 0,
@@ -1398,10 +1462,12 @@ export const colonyRuntimePlugin = Plugin.define({
       emitColonyChanged,
       colonyAddLocks,
       ensureCoordinator,
+      restoreCoordinatorSessionModel,
       spawnSingleMember,
       switchMemberModelInPlace,
       postToBoard,
       maybeWakeIdleCoordinator,
+      cancelQuotaAutoResume,
       getLastWakeSeq: wake.getLastWakeSeq,
       recordWakeSeq: wake.recordWakeSeq,
       resolveWaiterAborted,
@@ -1417,6 +1483,10 @@ export const colonyRuntimePlugin = Plugin.define({
       exitedSessionColony,
       getRpcHandlers: () => rpcHandlersRef,
       ensureCoordinator,
+      restoreCoordinatorSessionModel,
+      getActiveToolCount,
+      resolveWaiterAborted,
+      cancelQuotaAutoResume,
       emitColonyChanged,
     });
 
@@ -1541,6 +1611,7 @@ export const colonyRuntimePlugin = Plugin.define({
       activeToolCalls.clear();
       quiesceResolvers.clear();
       exitedSessionColony.clear();
+      preColonySessionModels.clear();
       inFlightCoordinatorInits.clear();
       for (const timer of quotaResumeTimers.values()) {
         clearTimeout(timer);

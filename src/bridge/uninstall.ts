@@ -116,6 +116,83 @@ export function stripJsonComments(raw: string): string {
   return cleaned;
 }
 
+export function hasJsonComments(raw: string): boolean {
+  const input = raw.replace(/^\uFEFF/, "");
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    const next = input[i + 1];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "/" && (next === "/" || next === "*")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function backupConfigIfCommented(configPath: string, raw: string): string | null {
+  if (!configPath.toLowerCase().endsWith(".jsonc") && !hasJsonComments(raw)) {
+    return null;
+  }
+  const backupPath = `${configPath}.bak`;
+  writeFileSync(backupPath, raw, "utf8");
+  return backupPath;
+}
+
+export function formatLockedFolderHint(
+  targetPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return platform === "win32"
+    ? `Remove locked folder after closing host: Remove-Item -Recurse -Force "${targetPath}"`
+    : `Remove locked folder after closing host: rm -rf "${targetPath}"`;
+}
+
+function collectRecordedRepoRoots(runtimeDataDir: string, currentWorkspaceRoot: string): string[] {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: string) => {
+    const trimmed = candidate.trim();
+    if (!trimmed) return;
+    const resolved = resolve(trimmed);
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) return;
+    seen.add(key);
+    roots.push(resolved);
+  };
+
+  add(currentWorkspaceRoot);
+  try {
+    for (const entry of readdirSync(runtimeDataDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const markerPath = join(runtimeDataDir, entry.name, "repo-root.txt");
+      if (!existsSync(markerPath)) continue;
+      try {
+        add(readFileSync(markerPath, "utf8"));
+      } catch {
+        // Ignore unreadable marker files
+      }
+    }
+  } catch {
+    // Ignore unreadable runtime data directory
+  }
+  return roots;
+}
+
 function samePath(a: string, b: string): boolean {
   const ra = canonicalPath(a);
   const rb = canonicalPath(b);
@@ -824,6 +901,7 @@ export async function executeUninstallPlan(
               pluginRoot: plan.pluginRoot,
             });
             if (res.changed) {
+              backupConfigIfCommented(item.path, raw);
               writeFileSync(item.path, res.nextContent, "utf8");
               edited.push(item.path);
             }
@@ -846,6 +924,13 @@ export async function executeUninstallPlan(
       } catch (err) {
         errors.push(`Shutdown hook error: ${err instanceof Error ? err.message : String(err)}`);
       }
+      const repoRootsToPrune = new Set<string>();
+      for (const item of runtimeCat.items) {
+        if (!existsSync(item.path)) continue;
+        for (const repoRoot of collectRecordedRepoRoots(item.path, plan.workspaceRoot)) {
+          repoRootsToPrune.add(repoRoot);
+        }
+      }
       for (const item of runtimeCat.items) {
         if (!existsSync(item.path)) continue;
         try {
@@ -853,6 +938,11 @@ export async function executeUninstallPlan(
           removed.push(item.path);
         } catch (err) {
           errors.push(`Runtime data ${item.path}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      for (const repoRoot of repoRootsToPrune) {
+        if (existsSync(join(repoRoot, ".git"))) {
+          runGit(repoRoot, ["worktree", "prune"]);
         }
       }
     }
@@ -872,7 +962,7 @@ export async function executeUninstallPlan(
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           errors.push(`Build artifact ${item.path}: ${msg}`);
-          nextSteps.push(`Remove locked folder after closing host: Remove-Item -Recurse -Force "${item.path}"`);
+          nextSteps.push(formatLockedFolderHint(item.path));
         }
       }
     }

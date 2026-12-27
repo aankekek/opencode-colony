@@ -1303,8 +1303,33 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
     });
   });
 
+  test("quoted or fenced [done] leaves worker track open while punctuated handoff closes it", async () => {
+    await withBridgeHarness(async ({ registeredTools, registeredHandlers }) => {
+      const colonyTool = registeredTools.get("colony")!;
+      const postTool = registeredTools.get("post_message")!;
+      const toolCtx = { sessionID: "coord-sess-1" };
+      await colonyTool.execute({ action: "title", title: "Done handoff parsing" }, toolCtx);
+      const add = parseToolResult(
+        await colonyTool.execute({ action: "add", name: "solo", brief: "work" }, toolCtx),
+      );
+      const workerCtx = { sessionID: add.spawned[0].session_id };
+
+      await postTool.execute({ text: "Waiting for @api [done] before finishing" }, workerCtx);
+      let snapshot = (await registeredHandlers.getColonySnapshot({ sessionId: "coord-sess-1" })) as any;
+      expect(snapshot.members.find((m: { name: string }) => m.name === "solo").track_status).toBe("open");
+
+      await postTool.execute({ text: "Example:\n```\n@coordinator [done] nope\n```" }, workerCtx);
+      snapshot = (await registeredHandlers.getColonySnapshot({ sessionId: "coord-sess-1" })) as any;
+      expect(snapshot.members.find((m: { name: string }) => m.name === "solo").track_status).toBe("open");
+
+      await postTool.execute({ text: "@coordinator — [done] finished" }, workerCtx);
+      snapshot = (await registeredHandlers.getColonySnapshot({ sessionId: "coord-sess-1" })) as any;
+      expect(snapshot.members.find((m: { name: string }) => m.name === "solo").track_status).toBe("done");
+    });
+  });
+
   test("verification plan unit stays not done after worker [done] and completes only on verifier PASS", async () => {
-    await withBridgeHarness(async ({ registeredTools }) => {
+    await withBridgeHarness(async ({ registeredTools, registeredHandlers }) => {
       const colonyTool = registeredTools.get("colony")!;
       const postTool = registeredTools.get("post_message")!;
       const toolCtx = { sessionID: "coord-sess-1" };
@@ -1344,6 +1369,7 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       expect(addQa.ok).toBe(true);
       const checkerCtx = { sessionID: addChecker.spawned[0].session_id };
       const qaCtx = { sessionID: addQa.spawned[0].session_id };
+      const snapshot = () => registeredHandlers.getColonySnapshot({ sessionId: toolCtx.sessionID });
 
       const checkerDone = parseToolResult(
         await postTool.execute(
@@ -1359,6 +1385,7 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       let status = parseToolResult(await colonyTool.execute({ action: "status" }, toolCtx));
       expect(verifyTaskOf(status).status).toBe("assigned");
       expect(status.done_units).toBe(0);
+      expect(await snapshot()).toMatchObject({ taskProgress: { done: 0, total: 2 } });
 
       const baseline = parseToolResult(
         await postTool.execute({ text: "[baseline] target absent" }, qaCtx),
@@ -1380,11 +1407,16 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       expect(
         status.tasks.find((t: { id: number }) => t.id === plan.task_ids[0]).status,
       ).toBe("assigned");
+      expect(await snapshot()).toMatchObject({ taskProgress: { done: 1, total: 2 }, verifierStatus: "PASS" });
+
+      // A recorded completion can outlive its verdict in storage.
+      await postTool.execute({ text: "[fixed] updated the target" }, { sessionID: addWriter.spawned[0].session_id });
+      expect(await snapshot()).toMatchObject({ taskProgress: { done: 0, total: 2 }, verifierStatus: null });
     });
   });
 
   test("status reports zero units and an empty task list with no plan", async () => {
-    await withBridgeHarness(async ({ registeredTools }) => {
+    await withBridgeHarness(async ({ registeredTools, registeredHandlers }) => {
       const colonyTool = registeredTools.get("colony")!;
       const toolCtx = { sessionID: "coord-sess-1" };
       await colonyTool.execute({ action: "title", title: "No plan" }, toolCtx);
@@ -1397,6 +1429,9 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       expect(status.unassigned_units).toBe(0);
       expect(status.tasks).toEqual([]);
       expect(status.tasks_truncated).toBe(false);
+      expect(await registeredHandlers.getColonySnapshot({ sessionId: toolCtx.sessionID })).toMatchObject({
+        taskProgress: { done: 0, total: 0 },
+      });
     });
   });
 
@@ -2020,9 +2055,18 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
 
       const initial = (await handlers.getRoleConfig({})) as {
         roleModels: Record<string, string>;
+        configuredRoleModels?: Record<string, string>;
+        recommendedRoleModels?: Record<string, string>;
       };
       expect(initial.roleModels.coordinator).toBe("opencode-go/deepseek-v4.1-flash#high");
       expect(initial.roleModels.worker).toBe("opencode-go/muse-ember-1.1#max");
+      expect(initial.configuredRoleModels).toEqual({});
+      expect(initial.recommendedRoleModels).toEqual({
+        coordinator: "opencode-go/deepseek-v4.1-flash#high",
+        worker: "opencode-go/muse-ember-1.1#max",
+        verifier: "opencode-go/deepseek-v4.1-flash#max",
+        monitor: "opencode-go/iceman-contributor-free",
+      });
       expect(persisted.calls).toBe(0);
       expect(roleModels).toEqual({});
 
@@ -2039,8 +2083,10 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
 
       const updated = (await handlers.getRoleConfig({})) as {
         roleModels: Record<string, string>;
+        configuredRoleModels?: Record<string, string>;
       };
       expect(updated.roleModels.worker).toBe(chosen);
+      expect(updated.configuredRoleModels).toEqual({ worker: chosen });
       expect(updated.roleModels.coordinator).toBe("opencode-go/deepseek-v4.1-flash#high");
       expect(updated.roleModels.verifier).toBe("opencode-go/deepseek-v4.1-flash#max");
       expect(updated.roleModels.monitor).toBe("opencode-go/iceman-contributor-free");
@@ -2127,6 +2173,159 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
     }
   });
 
+  test("getRoleConfig preserves friendly model name and enables name-based recommended matching", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-role-model-names-"));
+    try {
+      const { db, handlers } = await createDirectRoleConfigHandlers(tempDir, {
+        catalog: [
+          {
+            providerID: "opencode-go",
+            id: "alias-ds-id",
+            name: "DeepSeek V4.1 Flash",
+            enabled: true,
+            status: "active",
+            variants: [{ id: "high" }, { id: "max" }],
+          },
+          {
+            providerID: "opencode-go",
+            id: "alias-ember-id",
+            name: "Muse Ember 1.1",
+            enabled: true,
+            status: "active",
+            variants: [{ id: "max" }],
+          },
+          {
+            providerID: "openai",
+            id: "gpt-5.4",
+            enabled: true,
+            status: "active",
+            variants: [],
+          },
+        ] as any,
+        defaultModel: { providerID: "openai", modelID: "gpt-5.4" },
+        roleModels: {},
+      });
+
+      const cfg = (await handlers.getRoleConfig({})) as {
+        roleModels: Record<string, string>;
+        models: Array<{ providerID: string; id: string; name?: string; variants: string[] }>;
+      };
+      expect(cfg.models).toEqual([
+        {
+          providerID: "opencode-go",
+          id: "alias-ds-id",
+          name: "DeepSeek V4.1 Flash",
+          variants: ["high", "max"],
+        },
+        {
+          providerID: "opencode-go",
+          id: "alias-ember-id",
+          name: "Muse Ember 1.1",
+          variants: ["max"],
+        },
+        {
+          providerID: "openai",
+          id: "gpt-5.4",
+          variants: [],
+        },
+      ]);
+      // Name-based regex matching in resolveRecommendedRoleModels now works through listAvailableModels
+      // (including monitor matching the "Flash" lightweight tier via m.name).
+      expect(cfg.roleModels.coordinator).toBe("opencode-go/alias-ds-id#high");
+      expect(cfg.roleModels.worker).toBe("opencode-go/alias-ember-id#max");
+      expect(cfg.roleModels.verifier).toBe("opencode-go/alias-ds-id#max");
+      expect(cfg.roleModels.monitor).toBe("opencode-go/alias-ds-id");
+      db.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("getRoleConfig and setRoleModel succeed for all 4 roles when opencode-go is absent (Anthropic & local catalogs)", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-role-non-opencode-go-"));
+    try {
+      const anthropicHarness = await createDirectRoleConfigHandlers(tempDir, {
+        catalog: [
+          {
+            providerID: "anthropic",
+            id: "claude-haiku-4-5",
+            name: "Claude Haiku 4.5",
+            enabled: true,
+            status: "active",
+            variants: [],
+          },
+          {
+            providerID: "anthropic",
+            id: "claude-sonnet-4-6",
+            name: "Claude Sonnet 4.6",
+            enabled: true,
+            status: "active",
+            variants: [{ id: "high" }, { id: "max" }],
+          },
+          {
+            providerID: "anthropic",
+            id: "claude-opus-4-6",
+            name: "Claude Opus 4.6",
+            enabled: true,
+            status: "active",
+            variants: [{ id: "high" }, { id: "max" }],
+          },
+        ] as any,
+        defaultModel: { providerID: "anthropic", modelID: "claude-sonnet-4-6" },
+        roleModels: {},
+      });
+
+      const cfg = (await anthropicHarness.handlers.getRoleConfig({})) as {
+        roleModels: Record<string, string>;
+      };
+      expect(cfg.roleModels).toEqual({
+        coordinator: "anthropic/claude-opus-4-6#high",
+        worker: "anthropic/claude-sonnet-4-6#max",
+        verifier: "anthropic/claude-opus-4-6#max",
+        monitor: "anthropic/claude-haiku-4-5",
+        narrator: "anthropic/claude-sonnet-4-6",
+      });
+      for (const role of ["coordinator", "worker", "verifier", "monitor"]) {
+        const res = (await anthropicHarness.handlers.setRoleModel({
+          role,
+          model: cfg.roleModels[role],
+        })) as { ok: boolean; error?: string };
+        expect(res.ok).toBe(true);
+      }
+      anthropicHarness.db.close();
+
+      // Custom/local catalog with no tier match falls back to host defaultModel (never opencode-go/*).
+      const localHarness = await createDirectRoleConfigHandlers(tempDir, {
+        catalog: [
+          { providerID: "ollama", id: "llama3.3", enabled: true, status: "active", variants: [] },
+          { providerID: "ollama", id: "qwen3-32b", enabled: true, status: "active", variants: [] },
+        ] as any,
+        defaultModel: { providerID: "ollama", modelID: "qwen3-32b" },
+        roleModels: {},
+      });
+      const localCfg = (await localHarness.handlers.getRoleConfig({})) as {
+        roleModels: Record<string, string>;
+      };
+      expect(localCfg.roleModels).toEqual({
+        coordinator: "ollama/qwen3-32b",
+        worker: "ollama/qwen3-32b",
+        verifier: "ollama/qwen3-32b",
+        monitor: "ollama/qwen3-32b",
+        narrator: "ollama/qwen3-32b",
+      });
+      for (const role of ["coordinator", "worker", "verifier", "monitor"]) {
+        const res = (await localHarness.handlers.setRoleModel({
+          role,
+          model: localCfg.roleModels[role],
+        })) as { ok: boolean; error?: string };
+        expect(res.ok).toBe(true);
+      }
+      localHarness.db.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   test("setAutoAllowShell(false) overrides static overrideShellAllow and downgrades live session shell permissions to ask", async () => {
     await withBridgeHarness(
       async ({ registeredHandlers, registeredTools, sessionUpdates }, tempDir) => {
@@ -2148,6 +2347,7 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
         expect(JSON.parse(readFileSync(policyPath, "utf8"))).toEqual({
           autoAllowShell: false,
           autoSpawnMonitor: false,
+          autoSpawnVerifier: true,
         });
 
         const downgraded = sessionUpdates.find((u) => u.sessionID === "coord-sess-override") as {
@@ -2161,5 +2361,215 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
         verifierShellPolicy: "allow",
       },
     );
+  });
+
+  test("RPC killMember normalizes '@handle', cancels quota auto-resume, and wakes idle coordinator", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-rpc-kill-bug10-"));
+    try {
+      const db = new ColonyBoardDB(await openSqliteDatabase(join(tempDir, "board.sqlite")), tempDir);
+      const { colony } = db.createColonyWithCoordinator({
+        title: "Kill Bug 10",
+        objective: "Test RPC killMember",
+        coordinatorSessionId: "coord-s",
+        workspaceDir: tempDir,
+      });
+      const worker = db.insertMember({
+        colonyId: colony.id,
+        name: "worker-1",
+        role: "worker",
+        sessionId: "worker-s",
+        workspaceMode: "inherit",
+        workspaceDir: tempDir,
+        addedBy: "coordinator",
+        brief: "Worker 1",
+        state: "working",
+      });
+
+      const canceled: Array<{ memberId: string; resetAttempts?: boolean }> = [];
+      const woken: string[] = [];
+      let wakeShouldThrow = false;
+
+      const handlers = createRpcHandlers({
+        ctx: {
+          session: {
+            interrupt: async () => {},
+            switchModel: async () => {},
+          },
+          model: {
+            list: async () => [],
+            default: async () => ({ providerID: "openai", modelID: "gpt-5.4" }),
+          },
+        } as any,
+        db,
+        isDbClosed: () => false,
+        getBoardUrl: () => "http://127.0.0.1:0",
+        getBoardToken: () => "tok",
+        canonicalWorkspaceRoot: tempDir,
+        roleModels: {},
+        persistRoleModels: () => {},
+        getAutoSpawnVerifier: () => false,
+        setAutoSpawnVerifier: () => {},
+        emitColonyChanged: () => {},
+        resolveWaiterAborted: () => {},
+        cancelQuotaAutoResume: (memberId, resetAttempts) => {
+          canceled.push({ memberId, resetAttempts });
+        },
+        maybeWakeIdleCoordinator: async (colonyId) => {
+          woken.push(colonyId);
+          if (wakeShouldThrow) throw new Error("wake boom");
+        },
+        waitForQuiesce: async () => true,
+        pendingKillCleanup: new Map(),
+        switchMemberModelInPlace: async () => ({
+          name: "worker-1",
+          model: "openai/gpt-5.4",
+          preserved_history: true,
+          rerun: false,
+        }),
+        beforeUninstallRuntimeDataDelete: async () => {},
+      });
+
+      const res = (await handlers.killMember({
+        colonyId: colony.id,
+        handle: " @worker-1 ",
+        callerSessionId: "coord-s",
+      })) as { ok: boolean };
+      expect(res.ok).toBe(true);
+      expect(db.listMembers(colony.id, true).find((m) => m.name === "worker-1")?.state).toBe("killed");
+      expect(canceled).toEqual([{ memberId: worker.id, resetAttempts: true }]);
+      expect(woken).toEqual([colony.id]);
+
+      // Best-effort wake errors must not fail killMember.
+      const worker2 = db.insertMember({
+        colonyId: colony.id,
+        name: "worker-2",
+        role: "worker",
+        sessionId: "worker-s2",
+        workspaceMode: "inherit",
+        workspaceDir: tempDir,
+        addedBy: "coordinator",
+        brief: "Worker 1",
+        state: "working",
+      });
+      wakeShouldThrow = true;
+      const res2 = (await handlers.killMember({
+        colonyId: colony.id,
+        handle: "@worker-2",
+        callerSessionId: "coord-s",
+      })) as { ok: boolean };
+      expect(res2.ok).toBe(true);
+      expect(canceled).toEqual([
+        { memberId: worker.id, resetAttempts: true },
+        { memberId: worker2.id, resetAttempts: true },
+      ]);
+      expect(woken).toEqual([colony.id, colony.id]);
+      db.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("getColonySnapshot computes authoritative verifierStatus matching hasFreshVerifierPass", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-rpc-verifier-status-"));
+    try {
+      const { db, handlers } = await createDirectRoleConfigHandlers(tempDir, { catalog: [] });
+      const { colony } = db.createColonyWithCoordinator({
+        title: "Verifier Status",
+        objective: "Test verifierStatus",
+        coordinatorSessionId: "coord-s",
+        workspaceDir: tempDir,
+      });
+      db.insertMember({
+        colonyId: colony.id,
+        name: "worker-1",
+        role: "worker",
+        sessionId: "w1-s",
+        workspaceMode: "inherit",
+        workspaceDir: tempDir,
+        addedBy: "coordinator",
+        brief: "Work",
+        state: "waiting",
+      });
+      db.insertMember({
+        colonyId: colony.id,
+        name: "verifier",
+        role: "verifier",
+        sessionId: "ver-s",
+        workspaceMode: "inherit",
+        workspaceDir: tempDir,
+        addedBy: "coordinator",
+        brief: "Verify",
+        state: "waiting",
+      });
+
+      // No verdict yet -> null
+      let snap = (await handlers.getColonySnapshot({ colonyId: colony.id })) as { verifierStatus?: string | null };
+      expect(snap.verifierStatus).toBeNull();
+
+      // Fenced PASS/FAIL (~~~ and 4-backtick) are ignored -> null
+      db.addPost({
+        colonyId: colony.id,
+        authorName: "verifier",
+        channel: "main",
+        body: "Notes:\n~~~\nPASS\n~~~\n````\nVerdict: FAIL\n````",
+        mentions: [],
+        channelMentions: [],
+        isAll: false,
+      });
+      snap = (await handlers.getColonySnapshot({ colonyId: colony.id })) as { verifierStatus?: string | null };
+      expect(snap.verifierStatus).toBeNull();
+
+      // Explicit FAIL -> "FAIL"
+      db.addPost({
+        colonyId: colony.id,
+        authorName: "verifier",
+        channel: "main",
+        body: "Verdict: FAIL — missing test",
+        mentions: [],
+        channelMentions: [],
+        isAll: false,
+      });
+      snap = (await handlers.getColonySnapshot({ colonyId: colony.id })) as { verifierStatus?: string | null };
+      expect(snap.verifierStatus).toBe("FAIL");
+
+      // Explicit PASS followed by non-verdict verifier follow-up -> still "PASS"
+      db.addPost({
+        colonyId: colony.id,
+        authorName: "verifier",
+        channel: "main",
+        body: "PASS @coordinator — all checks green",
+        mentions: ["coordinator"],
+        channelMentions: [],
+        isAll: false,
+      });
+      db.addPost({
+        colonyId: colony.id,
+        authorName: "verifier",
+        channel: "main",
+        body: "FYI: attached timing notes above.",
+        mentions: [],
+        channelMentions: [],
+        isAll: false,
+      });
+      snap = (await handlers.getColonySnapshot({ colonyId: colony.id })) as { verifierStatus?: string | null };
+      expect(snap.verifierStatus).toBe("PASS");
+
+      // Substantive worker post after PASS invalidates it -> null
+      db.addPost({
+        colonyId: colony.id,
+        authorName: "worker-1",
+        channel: "main",
+        body: "[fixed] pushed follow-up tweak",
+        mentions: [],
+        channelMentions: [],
+        isAll: false,
+      });
+      snap = (await handlers.getColonySnapshot({ colonyId: colony.id })) as { verifierStatus?: string | null };
+      expect(snap.verifierStatus).toBeNull();
+
+      db.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

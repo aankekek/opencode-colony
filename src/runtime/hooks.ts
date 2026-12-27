@@ -147,29 +147,20 @@ export async function registerPolicyHooks(
     }
 
     if (isReadOnlyRole) {
-      if (
-        isKnownWrite ||
-        isKnownShell ||
-        looksWrite ||
-        toolName.includes("write") ||
-        toolName.includes("edit") ||
-        toolName.includes("exec")
-      ) {
-        const colony = db.getColony(member.colony_id);
-        if (colony) {
-          const targets = extractTargetPaths(toolName, event.input);
-          const verdict = evaluateActionForMember(
-            db,
-            canonicalWorkspaceRoot,
-            member,
-            colony,
-            toolName,
-            targets,
-            effectiveOptions,
-          );
-          if (verdict.decision === "deny") {
-            throw new Error(verdict.reason ?? `[COLONY] Blocked '${toolName}' for read-only @${member.name}.`);
-          }
+      const colony = db.getColony(member.colony_id);
+      if (colony) {
+        const targets = extractTargetPaths(toolName, event.input);
+        const verdict = evaluateActionForMember(
+          db,
+          canonicalWorkspaceRoot,
+          member,
+          colony,
+          toolName,
+          targets,
+          effectiveOptions,
+        );
+        if (verdict.decision === "deny") {
+          throw new Error(verdict.reason ?? `[COLONY] Blocked '${toolName}' for read-only @${member.name}.`);
         }
       }
       if (isKnownWrite || isKnownShell) incrementActiveTool(event.sessionID, event.id);
@@ -456,35 +447,42 @@ export function startEventStreamConsumer(
               if (statusObj?.type === "idle") {
                 if (member.paused_quota === 1 || member.state === "stopped") continue;
                 cancelQuotaAutoResume(member.id, true);
-                db.setMemberState(member.id, "waiting", { activity: null, pausedQuota: false });
-                emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+                if (db.setMemberState(member.id, "waiting", { activity: null, pausedQuota: false })) {
+                  emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+                }
                 const rewoke = await maybeWakePendingMember(member.id);
                 if (!rewoke) {
                   await maybeWakeIdleCoordinator(member.colony_id);
                 }
               } else if (statusObj?.type === "busy") {
                 cancelQuotaAutoResume(member.id, false);
-                db.setMemberState(member.id, "working", { pausedQuota: false });
-                emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+                if (db.setMemberState(member.id, "working", { pausedQuota: false })) {
+                  emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+                }
               } else if (statusObj?.type === "retry") {
                 if (isQuotaOrRateLimitError(statusObj.message ?? data)) {
-                  db.setMemberState(member.id, "waiting", {
-                    activity: null,
-                    error: "Quota/rate limit reached",
-                    pausedQuota: true,
-                  });
-                  emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+                  if (
+                    db.setMemberState(member.id, "waiting", {
+                      activity: null,
+                      error: "Quota/rate limit reached",
+                      pausedQuota: true,
+                    })
+                  ) {
+                    emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+                  }
                   scheduleQuotaAutoResume(member, statusObj.message ?? data);
                 }
               }
             } else if (eventType === "session.execution.started") {
               cancelQuotaAutoResume(member.id, false);
-              db.setMemberState(member.id, "working", { pausedQuota: false });
-              emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+              if (db.setMemberState(member.id, "working", { pausedQuota: false })) {
+                emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+              }
             } else if (eventType === "session.execution.succeeded") {
               cancelQuotaAutoResume(member.id, true);
-              db.setMemberState(member.id, "waiting", { activity: null, pausedQuota: false });
-              emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+              if (db.setMemberState(member.id, "waiting", { activity: null, pausedQuota: false })) {
+                emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+              }
               const rewoke = await maybeWakePendingMember(member.id);
               if (!rewoke) {
                 await maybeWakeIdleCoordinator(member.colony_id);
@@ -492,16 +490,18 @@ export function startEventStreamConsumer(
             } else if (eventType === "session.idle") {
               if (member.paused_quota === 1 || member.state === "stopped") continue;
               cancelQuotaAutoResume(member.id, true);
-              db.setMemberState(member.id, "waiting", { activity: null, pausedQuota: false });
-              emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+              if (db.setMemberState(member.id, "waiting", { activity: null, pausedQuota: false })) {
+                emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+              }
               const rewoke = await maybeWakePendingMember(member.id);
               if (!rewoke) {
                 await maybeWakeIdleCoordinator(member.colony_id);
               }
             } else if (eventType === "session.execution.interrupted") {
               cancelQuotaAutoResume(member.id, true);
-              db.setMemberState(member.id, "stopped", { activity: null });
-              emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+              if (db.setMemberState(member.id, "stopped", { activity: null })) {
+                emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+              }
             } else if (eventType === "session.execution.failed") {
               const isQuota = isQuotaOrRateLimitError(data.error ?? data);
               const rawError = data.error;
@@ -515,23 +515,26 @@ export function startEventStreamConsumer(
                       JSON.stringify(rawError),
                     )
                   : String(rawError ?? "Execution failed");
-              db.setMemberState(member.id, "waiting", {
-                activity: null,
-                error: isQuota ? "Quota/rate limit reached" : errorMessage,
-                pausedQuota: isQuota,
-              });
-              emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+              if (
+                db.setMemberState(member.id, "waiting", {
+                  activity: null,
+                  error: isQuota ? "Quota/rate limit reached" : errorMessage,
+                  pausedQuota: isQuota,
+                })
+              ) {
+                emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+              }
               if (isQuota) {
                 scheduleQuotaAutoResume(member, data.error ?? data);
               }
             } else if (eventType === "session.step.started") {
-              db.incrementMemberSteps(member.id, "Thinking...");
+              db.incrementMemberSteps(member.id, "Thinking...", "thinking");
             } else if (eventType === "session.tool.called") {
               const toolLabel = pendingCalls.get(String(data.id))?.tool ?? String(data.tool ?? "tool");
               db.incrementMemberSteps(member.id, `Running ${toolLabel}`, "tool");
             } else if (eventType === "session.deleted") {
               cancelQuotaAutoResume(member.id, true);
-              db.setMemberState(member.id, "killed");
+              const stateChanged = db.setMemberState(member.id, "killed");
               // Same teardown as an explicit kill: reopen assigned plan units
               // (assigned -> open) so a replacement can claim them, instead of
               // leaving them stranded on a member whose session is gone.
@@ -585,7 +588,9 @@ export function startEventStreamConsumer(
                   console.warn("[opencode-colony] Failed to clean up workspace for deleted-session member:", err);
                 }
               }
-              emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+              if (stateChanged) {
+                emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+              }
               // If this was the last working member, a parked/idle coordinator
               // must be woken or it can stall forever waiting for work that
               // will never report back. The coordinator's own deletion has no

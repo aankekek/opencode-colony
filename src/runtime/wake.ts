@@ -265,6 +265,9 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     if (prevReq && prevReq.seq === latestPost.colony_seq && (incremental || !prevReq.incremental)) {
       return "in_progress";
     }
+    if (incremental && hasIncrementalVerifierPostAfter(colonyId, latestPost.colony_seq, liveVerifiers)) {
+      return "in_progress";
+    }
     const verifyMsg = incremental
         ? `@${fresh.name} [verify] Incremental verification ready: ${latestPost.author_name} finished (#${latestPost.colony_seq}; completed: ${doneNames}; still open: ${openNames}). Verify the completed track(s) now with read_board, compare against your [baseline] (if captured) and worker handoff #${latestPost.colony_seq} plus git diff/timestamps, and run concrete checks — do not wait for remaining workers. Include a concise \`| Check | Result |\` table; start with FAIL to the owning @worker if issues are found, or VERIFIED/OK to @${coord.name} (reserve final PASS until all tracks are complete).`
         : `@${fresh.name} [verify] All worker tracks are complete (latest #${latestPost.colony_seq}). Independently verify completed worker output against the colony objective: read board with read_board, compare against your [baseline] (if captured) and worker handoff #${latestPost.colony_seq} plus git diff/timestamps, and run concrete checks. Include a concise \`| Check | Result |\` table with leading PASS to @${coord.name} or FAIL with exact file:line issues naming the responsible @worker.`;
@@ -282,6 +285,40 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       return "unavailable";
     } finally {
       verificationRequestsInFlight.delete(colonyId);
+    }
+  }
+
+  function isBaselineVerifierPost(body: string): boolean {
+    return /^\s*(?:@[a-zA-Z0-9._-]+\s+)*\[baseline\]/i.test(body);
+  }
+
+  function hasIncrementalVerifierPostAfter(colonyId: string, sinceSeq: number, liveVerifiers: MemberRow[]): boolean {
+    if (typeof db.getPostsPage !== "function") return false;
+    try {
+      const byName = new Map<string, MemberRow>();
+      if (typeof db.listMembers === "function") {
+        for (const m of db.listMembers(colonyId, true)) byName.set(m.name, m);
+      }
+      for (const m of liveVerifiers) byName.set(m.name, m);
+
+      let satisfied = false;
+      let cursor = sinceSeq;
+      while (true) {
+        const page = db.getPostsPage(colonyId, cursor, 100, "*");
+        if (!page || page.posts.length === 0) break;
+        for (const post of page.posts) {
+          const author = byName.get(post.author_name);
+          if (!isVerifierAuthor(post.author_name, author)) continue;
+          if (isBaselineVerifierPost(post.body)) continue;
+          satisfied = parseVerifierVerdict(post.body) !== "FAIL";
+        }
+        const lastInPage = page.posts[page.posts.length - 1];
+        if (!page.hasMore || lastInPage.colony_seq <= cursor) break;
+        cursor = lastInPage.colony_seq;
+      }
+      return satisfied;
+    } catch {
+      return false;
     }
   }
 
@@ -367,7 +404,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       }
     }
 
-    if (!latestPost || latestPost.author_name === coord.name) return;
+    if (!latestPost) return;
 
     const coordWaiter = waiters.get(coord.id);
     if ((!coordWaiter && coord.state !== "waiting") || coord.paused_quota === 1) {
@@ -375,9 +412,27 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     }
 
     const prevCoordinatorWakeSeq = lastCoordinatorWakeSeq.get(colonyId) ?? 0;
-    if (coord.last_read_seq >= latestPost.colony_seq || prevCoordinatorWakeSeq >= latestPost.colony_seq) {
+    const effectiveSinceSeq = Math.max(coord.last_read_seq, prevCoordinatorWakeSeq);
+    if (effectiveSinceSeq >= latestPost.colony_seq) {
       return;
     }
+
+    const isCoordinatorExplicitHandoffPost = (post: BoardPostRow): boolean => {
+      if (post.author_name === coord.name) return false;
+      let postMentions: string[] = [];
+      try {
+        postMentions = JSON.parse(post.mentions_json || "[]") as string[];
+      } catch {
+        postMentions = [];
+      }
+      if (!postMentions.includes(coord.name)) return false;
+      return (
+        /\[done\]|\[blocked\]|\[question\]/i.test(post.body) ||
+        parseVerifierVerdict(post.body) !== undefined
+      );
+    };
+
+    const isLatestByCoord = latestPost.author_name === coord.name;
     let parsedMentions: string[] = [];
     try {
       parsedMentions = JSON.parse(latestPost.mentions_json || "[]") as string[];
@@ -385,21 +440,49 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       parsedMentions = [];
     }
     const mentionsCoord = parsedMentions.includes(coord.name);
-    const isExplicitHandoff =
-      mentionsCoord &&
-      (/\[done\]|\[blocked\]|\[question\]/i.test(latestPost.body) ||
-        parseVerifierVerdict(latestPost.body) !== undefined);
+    const isExplicitHandoff = isCoordinatorExplicitHandoffPost(latestPost);
 
-    const isMonitorCoordinatorStall = isMonitorPost && (mentionsCoord || latestPost?.is_all === 1);
+    const isMonitorCoordinatorStall =
+      !isLatestByCoord && isMonitorPost && (mentionsCoord || latestPost.is_all === 1);
+
+    // Keep mid-flight suppression while any non-coord member is still working.
+    // Once !anyWorking, also scan unread posts since effectiveSinceSeq so an earlier
+    // [done]/[blocked]/[question]/verdict handoff to @coordinator is not masked by a
+    // later sibling post that did not mention @coordinator.
+    let hasUnreadExplicitHandoff = isExplicitHandoff;
+    let highestScannedSeq = latestPost.colony_seq;
+    if (!anyWorking && !hasUnreadExplicitHandoff) {
+      try {
+        let cursor = effectiveSinceSeq;
+        while (true) {
+          const page = db.getPostsPage(colonyId, cursor, 100, "*");
+          if (page.posts.length === 0) break;
+          const lastInPage = page.posts[page.posts.length - 1];
+          highestScannedSeq = Math.max(highestScannedSeq, lastInPage.colony_seq);
+          if (page.posts.some((p) => isCoordinatorExplicitHandoffPost(p))) {
+            hasUnreadExplicitHandoff = true;
+            break;
+          }
+          if (!page.hasMore || lastInPage.colony_seq >= latestPost.colony_seq) break;
+          cursor = lastInPage.colony_seq;
+        }
+      } catch (err) {
+        console.warn(
+          "[opencode-colony] maybeWakeIdleCoordinator unread handoff scan failed:",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
 
     const shouldWake =
-      (!isMonitorPost && !anyWorking && (allWorkersDone || isVerifierReport)) ||
+      (!isLatestByCoord && !isMonitorPost && !anyWorking && (allWorkersDone || isVerifierReport)) ||
       isMonitorCoordinatorStall ||
-      (!anyWorking && isExplicitHandoff);
+      (!anyWorking && hasUnreadExplicitHandoff);
     if (!shouldWake) return;
 
+    const wakeTargetSeq = Math.max(latestPost.colony_seq, highestScannedSeq);
     const prevReadSeq = coord.last_read_seq;
-    lastCoordinatorWakeSeq.set(colonyId, latestPost.colony_seq);
+    lastCoordinatorWakeSeq.set(colonyId, wakeTargetSeq);
     db.setMemberState(coord.id, "working");
     emitColonyChanged({ colonyId, reason: "member_state", handle: coord.name });
 
@@ -422,8 +505,8 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
           .getPostsPage(colonyId, coordWaiter.sinceSeq, 50, "*")
           .posts.filter((p) => p.author_name !== coord.name);
         if (unread.length > 0) posts = unread;
-        recordWakeSeq(coord.id, latestPost.colony_seq);
-        db.advanceReadCursor(coord.id, latestPost.colony_seq);
+        recordWakeSeq(coord.id, wakeTargetSeq);
+        db.advanceReadCursor(coord.id, wakeTargetSeq);
       } catch (err) {
         // Best-effort bookkeeping: the handoff still reaches the coordinator.
         console.warn(
@@ -443,7 +526,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
         text: handoffText,
         delivery: "queue",
       });
-      db.advanceReadCursor(coord.id, latestPost.colony_seq);
+      db.advanceReadCursor(coord.id, wakeTargetSeq);
     } catch (err) {
       lastCoordinatorWakeSeq.set(colonyId, prevCoordinatorWakeSeq);
       db.setMemberState(coord.id, "waiting", {

@@ -26,21 +26,34 @@ export const SHELL_TOOLS = new Set(["shell", "bash", "cmd", "powershell", "exec"
 
 // Names that are clearly read-only even when they contain a write-like word
 // (e.g. "get", "status"). Kept deliberately small and exact-match.
-const READ_ONLY_TOOL_NAMES = new Set([
+export const READ_ONLY_TOOL_NAMES = new Set([
   "read",
   "read_file",
   "list",
   "list_files",
+  "ls",
   "glob",
   "grep",
   "search",
   "find",
   "view",
+  "cat",
+  "head",
+  "tail",
   "get",
   "show",
   "webfetch",
+  "websearch",
   "fetch",
+  "todoread",
+  "question",
   "status",
+]);
+
+export const READ_ONLY_COLONY_TOOLS = new Set([
+  "read_board",
+  "colony_wait",
+  "colony",
 ]);
 
 // Broad write-capable hint. This is intentionally conservative: unknown tools
@@ -216,6 +229,13 @@ export function evaluateActionForMember(
         decision: policy,
         reason: `[COLONY] @${member.name} shell policy is '${policy}'.`,
       };
+    }
+    if (
+      READ_ONLY_TOOL_NAMES.has(action) ||
+      READ_ONLY_COLONY_TOOLS.has(action) ||
+      (action === "post_message" && member.role !== "narrator")
+    ) {
+      return { decision: "allow" };
     }
     // Deny unknown tools or tools not recognized for read-only roles
     return {
