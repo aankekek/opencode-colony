@@ -520,6 +520,47 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
     });
   });
 
+  test("executeUninstall input only accepts boolean allowlisted categories", () => {
+    const input = COLONY_RPC_DEF.methods.executeUninstall.input["~standard"].validate;
+    const rejected = input({ confirmationNonce: "abc", categories: { removeSource: true } });
+    expect("issues" in rejected ? rejected.issues[0]?.message : "").toContain("unknown key: removeSource");
+
+    const accepted = input({
+      confirmationNonce: "abc",
+      categories: {
+        pluginRegistration: false,
+        gitWorktreesAndBranches: true,
+        runtimeData: false,
+        buildArtifacts: true,
+        tempFiles: false,
+      },
+    });
+    expect("issues" in accepted).toBe(false);
+    const invalidValue = input({ confirmationNonce: "abc", categories: { runtimeData: "yes" } });
+    expect("issues" in invalidValue ? invalidValue.issues[0]?.message : "").toContain("runtimeData must be a boolean");
+  });
+
+  test("executeUninstall handler ignores removeSource and preserves plugin source", async () => {
+    const sourceFile = join(process.cwd(), "src/bridge/rpc-handlers.ts");
+    expect(existsSync(sourceFile)).toBe(true);
+
+    await withBridgeHarness(async ({ registeredHandlers }) => {
+      const preview = (await registeredHandlers.previewUninstall({})) as { confirmationNonce: string };
+      await registeredHandlers.executeUninstall({
+        confirmationNonce: preview.confirmationNonce,
+        categories: {
+          removeSource: true,
+          pluginRegistration: false,
+          gitWorktreesAndBranches: false,
+          runtimeData: false,
+          buildArtifacts: false,
+          tempFiles: false,
+        },
+      });
+      expect(existsSync(sourceFile)).toBe(true);
+    });
+  });
+
   test("getRoleConfig does not attach an exited or unrelated session to historical colonies", async () => {
     await withBridgeHarness(async ({ registeredHandlers, registeredTools }) => {
       const colonyTool = registeredTools.get("colony")!;

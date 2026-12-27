@@ -123,6 +123,14 @@ export type UninstallCategoryId =
   | "buildArtifacts"
   | "tempFiles";
 
+const UNINSTALL_CATEGORY_IDS: readonly UninstallCategoryId[] = [
+  "pluginRegistration",
+  "gitWorktreesAndBranches",
+  "runtimeData",
+  "buildArtifacts",
+  "tempFiles",
+];
+
 export type UninstallSelection = Record<UninstallCategoryId, boolean>;
 
 export interface UninstallPlanItem {
@@ -341,8 +349,18 @@ export const COLONY_RPC_DEF = {
     },
     executeUninstall: {
       input: optionalObjectSchema<{ categories?: Partial<UninstallSelection>; confirmationNonce?: string }>((v) => {
-        if (v.categories !== undefined && !isObject(v.categories)) {
-          return "categories must be an object";
+        if (v.categories !== undefined) {
+          if (!isObject(v.categories)) {
+            return "categories must be an object";
+          }
+          for (const [key, value] of Object.entries(v.categories)) {
+            if (!UNINSTALL_CATEGORY_IDS.includes(key as UninstallCategoryId)) {
+              return `categories contains unknown key: ${key}`;
+            }
+            if (value !== undefined && typeof value !== "boolean") {
+              return `categories.${key} must be a boolean`;
+            }
+          }
         }
         if (typeof v.confirmationNonce !== "string" || !v.confirmationNonce.trim()) {
           return "confirmationNonce is required";

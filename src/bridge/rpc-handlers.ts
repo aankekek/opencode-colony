@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { KILL_LOCK_GRACE_MS, type ColonyBoardDB } from "../storage/db.js";
 import { formatModelSpec, isModelSpecInCatalog, listAvailableModels, resolveAndValidateModel } from "../core/models.js";
 import { resolveRecommendedRoleModels } from "../core/recommended-models.js";
-import type { ColonyChangedEvent, UninstallResult, UninstallSelection } from "./rpc.js";
+import type { ColonyChangedEvent, UninstallCategoryId, UninstallResult, UninstallSelection } from "./rpc.js";
 import type { MemberRole, ModelSelection, PendingKillCleanupEntry } from "../types.js";
 import { buildUninstallPlan, executeUninstallPlan } from "./uninstall.js";
 import { cleanupMemberWorkspace } from "../workspace/workspace.js";
@@ -750,11 +750,21 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
       // Single-use: consume before any destructive work.
       uninstallConfirmation = undefined;
 
-      const categories = (
+      const rawCategories =
         args?.categories && typeof args.categories === "object" && !Array.isArray(args.categories)
-          ? args.categories
-          : {}
-      ) as Partial<UninstallSelection>;
+          ? args.categories as Record<string, unknown>
+          : {};
+      const categoryIds: UninstallCategoryId[] = [
+        "pluginRegistration",
+        "gitWorktreesAndBranches",
+        "runtimeData",
+        "buildArtifacts",
+        "tempFiles",
+      ];
+      const categories: Partial<UninstallSelection> = {};
+      for (const id of categoryIds) {
+        if (typeof rawCategories[id] === "boolean") categories[id] = rawCategories[id] as boolean;
+      }
       const prevBoardUrl = deps.getBoardUrl() || undefined;
       const plan = buildUninstallPlan({
         workspaceRoot: deps.canonicalWorkspaceRoot,
