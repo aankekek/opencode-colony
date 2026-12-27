@@ -84,6 +84,29 @@ async function makeBoard() {
 }
 
 describe("board snapshot contract", () => {
+  test("progress reel frames use authenticated fetch blobs and keep tokens out of frame URLs", async () => {
+    const hive = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "assets", "colony_board", "hive.js"), "utf8");
+    expect(hive).toContain("window.fetch(url)");
+    expect(hive).toContain("URL.createObjectURL(blob)");
+    expect(hive).toContain("data-frame-src=");
+    expect(hive).not.toContain("&token=");
+    expect(hive).not.toContain("get('token')");
+
+    const board = await makeBoard();
+    try {
+      mkdirSync(join(board.dir, "shots"), { recursive: true });
+      writeFileSync(join(board.dir, "shots", "frame.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      const url = `http://127.0.0.1:${board.handle.port}/api/frame?conversationId=sess-contract-coord&colonyId=${encodeURIComponent(board.colony.id)}&path=${encodeURIComponent("/shots/frame.png")}&seq=1`;
+      const queryOnly = await fetch(`${url}&token=${encodeURIComponent(board.handle.token)}`);
+      expect(queryOnly.status).toBe(401);
+      const authenticated = await fetch(url, { headers: { Authorization: `Bearer ${board.handle.token}` } });
+      expect(authenticated.status).toBe(200);
+      expect(authenticated.headers.get("content-type")).toBe("image/png");
+    } finally {
+      await board.close();
+    }
+  });
+
   test("emits the view/raw/urlHosts/frames shape the vendored pane reads", async () => {
     const board = await makeBoard();
     try {

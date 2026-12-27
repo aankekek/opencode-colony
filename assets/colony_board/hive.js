@@ -10,8 +10,34 @@
 (function() {
   let S = {}, P = [];
   const state = {view: 'overview'};
+  const frameBlobs = new Map(), frameLoads = new Map();
+  let frameColony = '', activeFrameUrls = new Set();
   const $ = (s, el = document) => el.querySelector(s);
   const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+  function syncFrameCache(colony, urls){
+    if (frameColony !== colony) {
+      frameBlobs.forEach(URL.revokeObjectURL); frameBlobs.clear(); frameLoads.clear();
+      frameColony = colony;
+    }
+    activeFrameUrls = new Set(urls);
+    for (const [url, blobUrl] of frameBlobs) if (!activeFrameUrls.has(url)) { URL.revokeObjectURL(blobUrl); frameBlobs.delete(url); }
+  }
+  function setFrameImage(img, url){
+    if (!img || !url) return;
+    img.dataset.frameSrc = url;
+    const cached = frameBlobs.get(url);
+    if (cached) { img.src = cached; return; }
+    if (frameLoads.has(url)) { frameLoads.get(url).then(blobUrl => { if (img.isConnected && img.dataset.frameSrc === url && blobUrl) img.src = blobUrl; }); return; }
+    const colony = frameColony;
+    let load;
+    load = window.fetch(url).then(res => { if (!res.ok) throw new Error(`Frame request failed: ${res.status}`); return res.blob(); }).then(blob => {
+      const blobUrl = URL.createObjectURL(blob);
+      if (colony === frameColony && activeFrameUrls.has(url)) frameBlobs.set(url, blobUrl); else URL.revokeObjectURL(blobUrl);
+      return colony === frameColony && activeFrameUrls.has(url) ? blobUrl : null;
+    }).catch(() => null).finally(() => { if (frameLoads.get(url) === load) frameLoads.delete(url); });
+    frameLoads.set(url, load);
+    load.then(blobUrl => { if (img.isConnected && img.dataset.frameSrc === url && blobUrl) img.src = blobUrl; });
+  }
   const people = sc => Object.entries(sc.members).filter(([n, x]) => !x.system);
   const ORDER = {needs_you: 0, working: 1, waiting_on: 2, parked: 3};
 
@@ -273,7 +299,7 @@
     const i = Math.min(F.length-1, Math.max(0, state.o2reel ?? F.length-1)); const f = F[i];
     return `<section class="o2-reel" data-reel="${esc(JSON.stringify(F))}">
       <div class="o2-rh"><span class="o2-glbl">${ui('progress')}</span><span class="o2-rwhen">${esc(f.when)}</span><button class="o2-btn o2-rcmp" aria-pressed="${!!state.o2reelCmp}">${state.o2reelCmp ? 'Hide compare' : ui('compare')}</button></div>
-      <div class="o2-rstage"><img class="o2-rnow" src="${esc(F[F.length-1].src)}" alt=""><img class="o2-rimg" src="${esc(f.src)}" alt="${esc(f.cap)}"><i class="o2-rline" ${state.o2reelCmp?'':'hidden'}></i><input class="o2-rswipe" type="range" min="0" max="100" value="${state.o2reelSwipe ?? 50}" aria-label="Compare then and now" ${state.o2reelCmp?'':'hidden'}><span class="o2-rtag">${i===F.length-1?ui('now'):`${i+1} / ${F.length}`}</span><button class="o2-rexp" type="button" aria-label="${ui('expand')}" title="${ui('expand')}"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div>
+      <div class="o2-rstage"><img class="o2-rnow" data-frame-src="${esc(F[F.length-1].src)}" alt=""><img class="o2-rimg" data-frame-src="${esc(f.src)}" alt="${esc(f.cap)}"><i class="o2-rline" ${state.o2reelCmp?'':'hidden'}></i><input class="o2-rswipe" type="range" min="0" max="100" value="${state.o2reelSwipe ?? 50}" aria-label="Compare then and now" ${state.o2reelCmp?'':'hidden'}><span class="o2-rtag">${i===F.length-1?ui('now'):`${i+1} / ${F.length}`}</span><button class="o2-rexp" type="button" aria-label="${ui('expand')}" title="${ui('expand')}"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div>
       <p class="o2-rcap">${esc(f.cap)}</p>
       <p class="o2-rmeta">${f.done} of ${total} tasks done</p>
       <div class="o2-rtrack">${F.map((x,k)=>`<i style="left:${F.length>1?(k/(F.length-1)*100).toFixed(2):0}%"></i>`).join('')}<input class="o2-rscrub" type="range" min="0" max="${F.length-1}" value="${i}" step="1" aria-label="Scrub through progress"></div>
@@ -716,6 +742,7 @@
     el.innerHTML = v === 'cards' ? membersView(sc) : overviewView(sc, el);
     el.dataset.view = v;
     paintSprites(el);
+    el.querySelectorAll('img[data-frame-src]').forEach(img => setFrameImage(img, img.dataset.frameSrc));
     requestAnimationFrame(() => snapBees(el));
     bind(el);
     if (typing) {
@@ -738,8 +765,9 @@
     lb.innerHTML = `<div class="o2-tvh"><b>${ui('progress')}</b><span class="o2-tvpos"></span><span class="o2-tvwhen"></span><button class="o2-tvx" type="button" aria-label="Close">\u2715</button></div>
       <div class="o2-tvstage"><div class="o2-tvscroll"><img class="o2-tvimg" alt=""></div><button class="o2-tvnav prev" type="button" aria-label="Previous">\u2039</button><button class="o2-tvnav next" type="button" aria-label="Next">\u203a</button></div>
       <div class="o2-tvtext"><p class="o2-tvcap"></p><p class="o2-tvmeta"></p></div>
-      <div class="o2-tvstrip" role="listbox" aria-label="Frames">${F.map((f, k) => `<button class="o2-tvth" type="button" role="option" data-k="${k}" aria-label="${esc(`${k + 1}. ${f.cap || ''}`)}"><img src="${esc(f.src)}" alt="" loading="lazy"><span>${k + 1}</span></button>`).join('')}</div>`;
+      <div class="o2-tvstrip" role="listbox" aria-label="Frames">${F.map((f, k) => `<button class="o2-tvth" type="button" role="option" data-k="${k}" aria-label="${esc(`${k + 1}. ${f.cap || ''}`)}"><img data-frame-src="${esc(f.src)}" alt="" loading="lazy"><span>${k + 1}</span></button>`).join('')}</div>`;
     document.body.appendChild(lb);
+    lb.querySelectorAll('img[data-frame-src]').forEach(el => setFrameImage(el, el.dataset.frameSrc));
     const img = $('.o2-tvimg', lb), scroller = $('.o2-tvscroll', lb), strip = $('.o2-tvstrip', lb);
     let i = -1;
     // Only real steps re-render the card; opening and pressing past either end
@@ -749,7 +777,7 @@
       if (n === i) return;
       i = n; const f = F[i];
       scroller.classList.remove('zoom');
-      img.src = f.src; img.alt = f.cap || '';
+      setFrameImage(img, f.src); img.alt = f.cap || '';
       $('.o2-tvpos', lb).textContent = i === F.length - 1 ? `${ui('now')} \u00b7 ${i + 1} / ${F.length}` : `${i + 1} / ${F.length}`;
       $('.o2-tvwhen', lb).textContent = f.when || '';
       $('.o2-tvcap', lb).textContent = f.cap || '';
@@ -794,7 +822,7 @@
           line = r.querySelector('.o2-rline'), cmp = r.querySelector('.o2-rcmp');
       const show = i => {
         const f = F[i]; if (!f) return;
-        img.src = f.src; img.alt = f.cap;
+        setFrameImage(img, f.src); img.alt = f.cap;
         r.querySelector('.o2-rcap').textContent = f.cap;
         r.querySelector('.o2-rwhen').textContent = f.when;
         r.querySelector('.o2-rmeta').textContent = r.querySelector('.o2-rmeta').textContent.replace(/^\d+/, f.done);
@@ -1169,8 +1197,9 @@
       attention, workstreams, members,
       source: snap.source && typeof snap.source==='object' ? snap.source : null,
       // Progress reel (UI work only): frames the narrator picked; images come from /api/frame.
-      reel: (()=>{ const fr=(vj.reel && Array.isArray(vj.reel.frames) && vj.reel.frames.length) ? vj.reel.frames : (Array.isArray(snap.frames) ? snap.frames : []); const conv=snap.conversationId||''; const cid=snap.id||snap.colony||''; const tok=new URLSearchParams(location.search).get('token')||'';
-        const out=fr.filter(f=>f && typeof f.path==='string' && f.path.startsWith('/')).slice(0,40).map(f=>({ src:`/api/frame?conversationId=${encodeURIComponent(conv)}${cid?`&colonyId=${encodeURIComponent(cid)}`:''}&path=${encodeURIComponent(f.path)}&seq=${Number(f.seq)||0}${tok?`&token=${encodeURIComponent(tok)}`:''}`, seq:Number(f.seq)||0, caption:String(f.caption||'').slice(0,90) }));
+      reel: (()=>{ const fr=(vj.reel && Array.isArray(vj.reel.frames) && vj.reel.frames.length) ? vj.reel.frames : (Array.isArray(snap.frames) ? snap.frames : []); const conv=snap.conversationId||''; const cid=snap.id||snap.colony||'';
+        const out=fr.filter(f=>f && typeof f.path==='string' && f.path.startsWith('/')).slice(0,40).map(f=>({ src:`/api/frame?conversationId=${encodeURIComponent(conv)}${cid?`&colonyId=${encodeURIComponent(cid)}`:''}&path=${encodeURIComponent(f.path)}&seq=${Number(f.seq)||0}`, seq:Number(f.seq)||0, caption:String(f.caption||'').slice(0,90) }));
+        syncFrameCache(`${conv}|${cid}`, out.map(f=>f.src));
         return out.length>=2 ? out : null; })(),
       goal: vj.goal && typeof vj.goal==='object' && vj.goal.title ? {title:String(vj.goal.title).slice(0,80), line:String(vj.goal.line||'').slice(0,120)} : null,
       fromPlan: !!plan,
