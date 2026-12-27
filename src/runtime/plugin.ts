@@ -296,6 +296,7 @@ export const colonyRuntimePlugin = Plugin.define({
     const activeToolCalls = new Map<string, { ids: Set<string>; anonymous: number }>();
     const quiesceResolvers = new Map<string, Array<() => void>>();
     const pendingKillCleanup = new Map<string, PendingKillCleanupEntry>();
+    const inFlightCoordinatorInits = new Map<string, Promise<{ colonyId: string; coordinator: MemberRow }>>();
 
     function hasPendingKillForSession(sessionId: string): boolean {
       for (const entry of pendingKillCleanup.values()) {
@@ -544,83 +545,99 @@ export const colonyRuntimePlugin = Plugin.define({
       if (existing) {
         return { colonyId: existing.colony_id, coordinator: existing };
       }
-      const sessionModel = await getSessionModel(sessionId);
-      // Manual coordinator default (e.g. a durable $60+ tier). The coordinator is the
-      // caller's own session, so apply the pick by switching that session's model.
-      let model = sessionModel;
-      const coordinatorSpec = roleModels.coordinator;
-      if (coordinatorSpec) {
-        try {
-          model = await resolveAndValidateModel(ctx, coordinatorSpec, undefined, sessionModel);
-        } catch (err) {
-          console.warn(
-            `[opencode-colony] Ignoring invalid roleModels.coordinator "${coordinatorSpec}": ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      }
-      let resolvedTitle = (title ?? "").trim();
-      if (!resolvedTitle || resolvedTitle === "Colony") {
-        resolvedTitle = "Colony";
-        try {
-          const info = (await ctx.session.get?.({ sessionID: sessionId })) as
-            | { title?: unknown; data?: { title?: unknown } }
-            | undefined;
-          const rawTitle =
-            typeof info?.data?.title === "string"
-              ? info.data.title
-              : typeof info?.title === "string"
-                ? info.title
-                : "";
-          const normalized = rawTitle.replace(/\s+/g, " ").trim();
-          const lower = normalized.toLowerCase();
-          if (normalized && lower !== "new session" && lower !== "colony") {
-            resolvedTitle = normalized.length > 60 ? `${normalized.slice(0, 59)}…` : normalized;
+      const inFlight = inFlightCoordinatorInits.get(sessionId);
+      if (inFlight) return inFlight;
+      const pending = (async () => {
+        const sessionModel = await getSessionModel(sessionId);
+        // Manual coordinator default (e.g. a durable $60+ tier). The coordinator is the
+        // caller's own session, so apply the pick by switching that session's model.
+        let model = sessionModel;
+        const coordinatorSpec = roleModels.coordinator;
+        if (coordinatorSpec) {
+          try {
+            model = await resolveAndValidateModel(ctx, coordinatorSpec, undefined, sessionModel);
+          } catch (err) {
+            console.warn(
+              `[opencode-colony] Ignoring invalid roleModels.coordinator "${coordinatorSpec}": ${err instanceof Error ? err.message : String(err)}`,
+            );
           }
-        } catch {
-          // Ignore if session title cannot be fetched
         }
-      }
-      const created = db.createColonyWithCoordinator({
-        title: resolvedTitle,
-        objective: (objective && objective.trim()) || resolvedTitle,
-        coordinatorSessionId: sessionId,
-        workspaceDir: canonicalWorkspaceRoot,
-        model,
-        ownerInstance: instanceId,
-      });
-      emitColonyChanged({ colonyId: created.colony.id, reason: "colony_created", summary: resolvedTitle });
-      const changedModel =
-        !!model &&
-        !!sessionModel &&
-        (sessionModel.providerID !== model.providerID ||
-          sessionModel.id !== model.id ||
-          (sessionModel.variant ?? undefined) !== (model.variant ?? undefined));
-      if (model && (changedModel || !sessionModel)) {
-        try {
-          await ctx.session.switchModel({
-            sessionID: sessionId,
-            model: {
-              providerID: model.providerID,
-              id: model.id,
-              ...(model.variant ? { variant: model.variant } : {}),
-            },
-          });
-        } catch (err) {
-          console.warn(
-            `[opencode-colony] Could not switch coordinator model to ${model.providerID}/${model.id}: ${err instanceof Error ? err.message : String(err)}`,
-          );
+        let resolvedTitle = (title ?? "").trim();
+        if (!resolvedTitle || resolvedTitle === "Colony") {
+          resolvedTitle = "Colony";
+          try {
+            const info = (await ctx.session.get?.({ sessionID: sessionId })) as
+              | { title?: unknown; data?: { title?: unknown } }
+              | undefined;
+            const rawTitle =
+              typeof info?.data?.title === "string"
+                ? info.data.title
+                : typeof info?.title === "string"
+                  ? info.title
+                  : "";
+            const normalized = rawTitle.replace(/\s+/g, " ").trim();
+            const lower = normalized.toLowerCase();
+            if (normalized && lower !== "new session" && lower !== "colony") {
+              resolvedTitle = normalized.length > 60 ? `${normalized.slice(0, 59)}…` : normalized;
+            }
+          } catch {
+            // Ignore if session title cannot be fetched
+          }
         }
-      }
-      // Apply coordinator permissions to current session
-      try {
-        await ctx.session.update({
-          sessionID: sessionId,
-          permissions: buildRolePermissions("coordinator", getEffectiveOptions()),
+        // Defensive re-check: another path may have created the colony while
+        // the awaits above were in flight.
+        const raced = db.getActiveMemberBySession(sessionId);
+        if (raced) {
+          return { colonyId: raced.colony_id, coordinator: raced };
+        }
+        const created = db.createColonyWithCoordinator({
+          title: resolvedTitle,
+          objective: (objective && objective.trim()) || resolvedTitle,
+          coordinatorSessionId: sessionId,
+          workspaceDir: canonicalWorkspaceRoot,
+          model,
+          ownerInstance: instanceId,
         });
-      } catch {
-        // Ignore if session update unsupported
-      }
-      return { colonyId: created.colony.id, coordinator: created.coordinator };
+        emitColonyChanged({ colonyId: created.colony.id, reason: "colony_created", summary: resolvedTitle });
+        const changedModel =
+          !!model &&
+          !!sessionModel &&
+          (sessionModel.providerID !== model.providerID ||
+            sessionModel.id !== model.id ||
+            (sessionModel.variant ?? undefined) !== (model.variant ?? undefined));
+        if (model && (changedModel || !sessionModel)) {
+          try {
+            await ctx.session.switchModel({
+              sessionID: sessionId,
+              model: {
+                providerID: model.providerID,
+                id: model.id,
+                ...(model.variant ? { variant: model.variant } : {}),
+              },
+            });
+          } catch (err) {
+            console.warn(
+              `[opencode-colony] Could not switch coordinator model to ${model.providerID}/${model.id}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+        // Apply coordinator permissions to current session
+        try {
+          await ctx.session.update({
+            sessionID: sessionId,
+            permissions: buildRolePermissions("coordinator", getEffectiveOptions()),
+          });
+        } catch {
+          // Ignore if session update unsupported
+        }
+        return { colonyId: created.colony.id, coordinator: created.coordinator };
+      })().finally(() => {
+        if (inFlightCoordinatorInits.get(sessionId) === pending) {
+          inFlightCoordinatorInits.delete(sessionId);
+        }
+      });
+      inFlightCoordinatorInits.set(sessionId, pending);
+      return pending;
     }
 
     async function setAutoAllowShell(enabled: boolean): Promise<boolean> {
@@ -1491,6 +1508,7 @@ export const colonyRuntimePlugin = Plugin.define({
       activeToolCalls.clear();
       quiesceResolvers.clear();
       exitedSessionColony.clear();
+      inFlightCoordinatorInits.clear();
       for (const timer of quotaResumeTimers.values()) {
         clearTimeout(timer);
       }

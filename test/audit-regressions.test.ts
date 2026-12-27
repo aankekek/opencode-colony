@@ -3528,4 +3528,56 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       } catch {}
     }
   });
+
+  test("Bug 21: concurrent ensureCoordinator calls for a fresh session share one colony", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug21-ensure-race-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools } = createHarness(repoDir, dbPath);
+    // Slow session.get down so both tool calls enter ensureCoordinator before
+    // the first caller's awaits settle — the exact race window in Bug #21.
+    const origGet = ctx.session.get.bind(ctx.session);
+    ctx.session.get = async (input: { sessionID: string }) => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return origGet(input);
+    };
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const handlers = (ctx as any)._rpcHandlers;
+
+      // title and plan both invoke ensureCoordinator on a fresh session.
+      const [titleResult, planResult] = await Promise.all([
+        colonyTool.execute({ action: "title", title: "Alpha" }, { sessionID: "sess_coord" }),
+        colonyTool.execute({ action: "plan", tasks: ["Unit A"] }, { sessionID: "sess_coord" }),
+      ]);
+      const titleRes = JSON.parse(titleResult.content);
+      const planRes = JSON.parse(planResult.content);
+      expect(titleRes.ok).toBe(true);
+      expect(planRes.ok).toBe(true);
+      const planColonyId = String(planRes.board_link ?? "").replace("colony://board/", "");
+      expect(planColonyId).toBe(titleRes.colony_id);
+
+      const statusRes = JSON.parse(
+        (await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(statusRes.ok).toBe(true);
+      expect(statusRes.colony?.id).toBe(titleRes.colony_id);
+
+      // Exactly one colony exists, and colony_created fired only once.
+      const list = await handlers.listColonies({});
+      expect(list.colonies).toHaveLength(1);
+      expect(list.colonies[0].id).toBe(titleRes.colony_id);
+
+      const rpcEvents = (ctx as any)._rpcEvents as Array<{ event: string; payload: any }>;
+      expect(rpcEvents.filter((e) => e.payload?.reason === "colony_created")).toHaveLength(1);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
 });
