@@ -3580,4 +3580,332 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       } catch {}
     }
   });
+
+  // Bug #27: switchMemberModelInPlace lock keys, killed-member races, and rerun prompt recovery.
+  const readBug27MemberRow = async (dbPath: string) => {
+    const rawDb = await openSqliteDatabase(dbPath);
+    try {
+      return rawDb
+        .prepare(
+          "SELECT name, state, model_provider, model_id, model_variant, last_error, paused_quota FROM members WHERE name = 'w1'",
+        )
+        .get() as {
+        name: string;
+        state: string;
+        model_provider: string | null;
+        model_id: string | null;
+        model_variant: string | null;
+        last_error: string | null;
+        paused_quota: number;
+      };
+    } finally {
+      rawDb.close();
+    }
+  };
+
+  const setBug27MemberStateRaw = async (dbPath: string, state: string) => {
+    const rawDb = await openSqliteDatabase(dbPath);
+    try {
+      rawDb.prepare("UPDATE members SET state = ? WHERE name = 'w1'").run(state);
+    } finally {
+      rawDb.close();
+    }
+  };
+
+  test("Bug 27: concurrent switches via '@w1' and 'w1' serialize through the same lock", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug27-lock-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const addRes = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w1", brief: "Bug 27 lock work" }, { sessionID: "sess_coord" }))
+          .content,
+      );
+      expect(addRes.ok).toBe(true);
+      const w1Sess = addRes.spawned[0].session_id as string;
+
+      // The colony model action (no interrupt/rerun) only runs against a waiting member.
+      await setBug27MemberStateRaw(dbPath, "waiting");
+
+      const origSwitchModel = ctx.session.switchModel;
+      let activeSwitches = 0;
+      let maxActiveSwitches = 0;
+      ctx.session.switchModel = async (input: any) => {
+        activeSwitches++;
+        maxActiveSwitches = Math.max(maxActiveSwitches, activeSwitches);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return await origSwitchModel(input);
+        } finally {
+          activeSwitches--;
+        }
+      };
+      (ctx as any)._switched.length = 0;
+
+      const [firstRaw, secondRaw] = await Promise.all([
+        colonyTool.execute(
+          { action: "model", name: "@w1", model: "openai/gpt-5.4#high" },
+          { sessionID: "sess_coord" },
+        ),
+        colonyTool.execute(
+          { action: "model", name: "w1", model: "anthropic/claude-sonnet-4-6#low" },
+          { sessionID: "sess_coord" },
+        ),
+      ]);
+      const first = JSON.parse(firstRaw.content);
+      const second = JSON.parse(secondRaw.content);
+      expect(first.ok).toBe(true);
+      expect(second.ok).toBe(true);
+      expect(maxActiveSwitches).toBe(1);
+      expect((ctx as any)._switched.filter((s: any) => s.sessionID === w1Sess)).toHaveLength(2);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("Bug 27: member killed while resolveAndValidateModel is pending aborts before interrupt/switch/prompt", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug27-killed-resolve-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, prompts } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let releaseResolve = () => {};
+    try {
+      const colonyTool = tools.get("colony");
+      const handlers = (ctx as any)._rpcHandlers;
+      const addRes = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w1", brief: "Bug 27 killed resolve work" }, { sessionID: "sess_coord" }))
+          .content,
+      );
+      expect(addRes.ok).toBe(true);
+      const w1Sess = addRes.spawned[0].session_id as string;
+      const promptsBefore = prompts.filter((p) => p.sessionID === w1Sess).length;
+      (ctx as any)._switched.length = 0;
+      (ctx as any)._interrupted.length = 0;
+
+      // Gate the second model.list call: setRoleModel validates once, then
+      // switchMemberModelInPlace validates again — that second call is the
+      // in-flight resolve during which we kill the worker.
+      const origList = ctx.model.list;
+      let listCalls = 0;
+      let enteredResolve = () => {};
+      const enteredResolvePromise = new Promise<void>((resolve) => {
+        enteredResolve = resolve;
+      });
+      const releasePromise = new Promise<void>((resolve) => {
+        releaseResolve = resolve;
+      });
+      ctx.model.list = async () => {
+        listCalls++;
+        if (listCalls === 2) {
+          enteredResolve();
+          await releasePromise;
+        }
+        return origList();
+      };
+
+      const switchPromise = handlers.setRoleModel({
+        role: "worker",
+        model: "openai/gpt-5.4#high",
+        sessionId: "sess_coord",
+      });
+      switchPromise.catch(() => {});
+      await Promise.race([
+        enteredResolvePromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("timed out waiting for gated resolveAndValidateModel")), 3000),
+        ),
+      ]);
+
+      await setBug27MemberStateRaw(dbPath, "killed");
+      releaseResolve();
+      releaseResolve = () => {};
+
+      const res = await switchPromise;
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain('Cannot switch model of killed member "@w1"');
+      expect(res.switchedMembers).toEqual([]);
+      expect(res.rerunMembers).toEqual([]);
+      expect((ctx as any)._interrupted).not.toContain(w1Sess);
+      expect((ctx as any)._switched.some((s: any) => s.sessionID === w1Sess)).toBe(false);
+      expect(prompts.filter((p) => p.sessionID === w1Sess)).toHaveLength(promptsBefore);
+
+      const row = await readBug27MemberRow(dbPath);
+      expect(row.state).toBe("killed");
+      expect(row.model_id).not.toBe("gpt-5.4");
+    } finally {
+      releaseResolve();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("Bug 27: member killed while ctx.session.switchModel is pending gets no rerun prompt", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug27-killed-switch-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, prompts } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let releaseSwitch = () => {};
+    try {
+      const colonyTool = tools.get("colony");
+      const handlers = (ctx as any)._rpcHandlers;
+      const addRes = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w1", brief: "Bug 27 killed switch work" }, { sessionID: "sess_coord" }))
+          .content,
+      );
+      expect(addRes.ok).toBe(true);
+      const w1Sess = addRes.spawned[0].session_id as string;
+      const promptsBefore = prompts.filter((p) => p.sessionID === w1Sess).length;
+
+      const origSwitchModel = ctx.session.switchModel;
+      let enteredSwitch = () => {};
+      const enteredSwitchPromise = new Promise<void>((resolve) => {
+        enteredSwitch = resolve;
+      });
+      const releasePromise = new Promise<void>((resolve) => {
+        releaseSwitch = resolve;
+      });
+      let switchGateUsed = false;
+      ctx.session.switchModel = async (input: any) => {
+        if (!switchGateUsed) {
+          switchGateUsed = true;
+          enteredSwitch();
+          await releasePromise;
+        }
+        return origSwitchModel(input);
+      };
+
+      const switchPromise = handlers.setRoleModel({
+        role: "worker",
+        model: "openai/gpt-5.4#high",
+        sessionId: "sess_coord",
+      });
+      switchPromise.catch(() => {});
+      await Promise.race([
+        enteredSwitchPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("timed out waiting for gated ctx.session.switchModel")), 3000),
+        ),
+      ]);
+
+      await setBug27MemberStateRaw(dbPath, "killed");
+      releaseSwitch();
+      releaseSwitch = () => {};
+
+      const res = await switchPromise;
+      expect(res.ok).toBe(true);
+      expect(res.rerunMembers).toEqual([]);
+      expect(prompts.filter((p) => p.sessionID === w1Sess)).toHaveLength(promptsBefore);
+
+      const row = await readBug27MemberRow(dbPath);
+      expect(row.state).toBe("killed");
+    } finally {
+      releaseSwitch();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  const runBug27RerunFailureScenario = async (
+    slug: string,
+    promptErrorMessage: string,
+    expectedLastError: string,
+    expectedPausedQuota: number,
+  ) => {
+    const root = mkdtempSync(join(tmpdir(), slug));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const handlers = (ctx as any)._rpcHandlers;
+      const addRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "w1", brief: "Bug 27 rerun failure work" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addRes.ok).toBe(true);
+      const w1Sess = addRes.spawned[0].session_id as string;
+
+      const origPrompt = ctx.session.prompt;
+      ctx.session.prompt = async (input: any) => {
+        if (input.sessionID === w1Sess && String(input.text).includes("COLONY MODEL SWITCHED")) {
+          throw new Error(promptErrorMessage);
+        }
+        return origPrompt(input);
+      };
+
+      const rpcEvents = (ctx as any)._rpcEvents as Array<{ event: string; payload: any }>;
+      const eventsBefore = rpcEvents.length;
+
+      const res = await handlers.setRoleModel({
+        role: "worker",
+        model: "openai/gpt-5.4#high",
+        sessionId: "sess_coord",
+      });
+
+      // The caller receives the rerun prompt error even though the switch succeeded.
+      expect(res.ok).toBe(false);
+      expect(String(res.error)).toContain(promptErrorMessage);
+      expect((ctx as any)._switched.some((s: any) => s.sessionID === w1Sess && s.model.id === "gpt-5.4")).toBe(true);
+
+      const row = await readBug27MemberRow(dbPath);
+      expect(row.model_provider).toBe("openai");
+      expect(row.model_id).toBe("gpt-5.4");
+      expect(row.model_variant).toBe("high");
+      expect(row.state).toBe("waiting");
+      expect(row.last_error).toBe(expectedLastError);
+      expect(row.paused_quota).toBe(expectedPausedQuota);
+
+      expect(
+        rpcEvents.slice(eventsBefore).some((e) => e.payload?.reason === "member_model_changed" && e.payload?.handle === "w1"),
+      ).toBe(true);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  };
+
+  test("Bug 27: rerun prompt quota failure resets to waiting paused_quota=1, keeps switched model, and emits member_model_changed", async () => {
+    await runBug27RerunFailureScenario(
+      "colony-bug27-rerun-quota-",
+      "429 quota exceeded",
+      "Quota/rate limit reached",
+      1,
+    );
+  });
+
+  test("Bug 27: rerun prompt generic failure resets to waiting with last_error, keeps switched model, and emits member_model_changed", async () => {
+    await runBug27RerunFailureScenario(
+      "colony-bug27-rerun-generic-",
+      "provider exploded",
+      "provider exploded",
+      0,
+    );
+  });
 });

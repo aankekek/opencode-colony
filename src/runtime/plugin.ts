@@ -715,7 +715,13 @@ export const colonyRuntimePlugin = Plugin.define({
       variantInput?: string,
       opts?: { interruptAndRerunIfWorking?: boolean },
     ) {
-      const lockKey = `${colonyId}:${memberName}`;
+      let normalizedMemberKey: string;
+      try {
+        normalizedMemberKey = normalizeHandle(memberName);
+      } catch {
+        normalizedMemberKey = memberName.trim().toLowerCase();
+      }
+      const lockKey = `${colonyId}:${normalizedMemberKey}`;
       const prev = memberSwitchLocks.get(lockKey) ?? Promise.resolve();
       const next = prev
         .catch(() => {})
@@ -754,6 +760,9 @@ export const colonyRuntimePlugin = Plugin.define({
             };
           }
 
+          const fresh = db.getMemberById(target.id);
+          if (!fresh || fresh.state === "killed") throw new Error(`Cannot switch model of killed member "@${target.name}".`);
+
           if (wasWorking && opts?.interruptAndRerunIfWorking) {
             await ctx.session.interrupt({ sessionID: target.session_id }).catch(() => {});
           }
@@ -769,7 +778,14 @@ export const colonyRuntimePlugin = Plugin.define({
           cancelQuotaAutoResume(target.id, true);
           db.setMemberModel(target.id, resolved);
 
-          const shouldRerun = Boolean(opts?.interruptAndRerunIfWorking && (wasWorking || wasPausedQuota) && target.role !== "coordinator");
+          const latest = db.getMemberById(target.id);
+          const shouldRerun = Boolean(
+            opts?.interruptAndRerunIfWorking &&
+              (wasWorking || wasPausedQuota) &&
+              target.role !== "coordinator" &&
+              latest &&
+              latest.state !== "killed",
+          );
           if (shouldRerun) {
             const rerunPrompt = [
               `[COLONY MODEL SWITCHED for @${target.name} — Colony ${target.colony_id}]`,
@@ -779,11 +795,26 @@ export const colonyRuntimePlugin = Plugin.define({
               target.brief || "Continue your assigned colony task.",
             ].join("\n");
             db.setMemberState(target.id, "working");
-            await ctx.session.prompt({
-              sessionID: target.session_id,
-              text: rerunPrompt,
-              delivery: "queue",
-            });
+            try {
+              await ctx.session.prompt({
+                sessionID: target.session_id,
+                text: rerunPrompt,
+                delivery: "queue",
+              });
+            } catch (err) {
+              const isQuota = isQuotaOrRateLimitError(err);
+              db.setMemberState(target.id, "waiting", {
+                activity: null,
+                error: isQuota ? "Quota/rate limit reached" : err instanceof Error ? err.message : String(err),
+                pausedQuota: isQuota,
+              });
+              emitColonyChanged({
+                colonyId: target.colony_id,
+                reason: "member_model_changed",
+                handle: target.name,
+              });
+              throw err;
+            }
           }
 
           emitColonyChanged({
