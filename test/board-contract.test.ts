@@ -84,6 +84,31 @@ async function makeBoard() {
 }
 
 describe("board snapshot contract", () => {
+  test("board role helpers keep verifiers as members and classify observers", () => {
+    const appPath = join(dirname(fileURLToPath(import.meta.url)), "..", "assets", "colony_board", "app.js");
+    const appSource = readFileSync(appPath, "utf8");
+    const start = appSource.indexOf("  const ROLE_WORKER_RE =");
+    const end = appSource.indexOf("  const WATCHDOG_MS =", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+
+    const helpers = vm.runInNewContext(
+      `${appSource.slice(start, end)}\n({ roleOf, isRoleWorker });`,
+      { members: () => [] },
+      { filename: "app.js role helpers" },
+    ) as {
+      roleOf: (member: { name?: string; role?: string }) => string;
+      isRoleWorker: (member: string | { name?: string; role?: string }, roster?: any[]) => boolean;
+    };
+
+    expect(helpers.roleOf({ name: "verifier", role: "verifier" })).toBe("verifier");
+    expect(helpers.isRoleWorker({ name: "verifier", role: "verifier" })).toBe(false);
+    expect(helpers.isRoleWorker({ name: "monitor", role: "monitor" })).toBe(true);
+    expect(helpers.isRoleWorker({ name: "narrator", role: "narrator" })).toBe(true);
+    expect(helpers.isRoleWorker("monitor-1")).toBe(true);
+    expect(helpers.isRoleWorker("narrator-1")).toBe(true);
+  });
+
   test("progress reel frames use authenticated fetch blobs and keep tokens out of frame URLs", async () => {
     const hive = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "assets", "colony_board", "hive.js"), "utf8");
     expect(hive).toContain("window.fetch(url)");

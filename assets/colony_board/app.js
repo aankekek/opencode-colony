@@ -2115,9 +2115,8 @@
   }
 
   // ---------- overview (narrator) ----------
-  // Must match main.mjs ROLE_WORKER_RE: role workers are recognised
-  // generically by m.role (anything other than 'worker' and 'coordinator'),
-  // with a name regex fallback for older boards.
+  // Observer role workers are recognised by role or name, with a name regex
+  // fallback for older boards. Verifiers remain team members.
   const ROLE_WORKER_RE = /^(?:narrator|monitor)(?:-\d+)?$/;
   const roleOf = (m) => {
     if (!m || typeof m !== 'object') return '';
@@ -2133,7 +2132,7 @@
     if (!m || typeof m !== 'object') return false;
     return Boolean(
       m.roleWorker ||
-      (m.role && m.role !== 'worker' && m.role !== 'coordinator') ||
+      (m.role === 'monitor' || m.role === 'narrator') ||
       ROLE_WORKER_RE.test(String(m.name ?? ''))
     );
   };
