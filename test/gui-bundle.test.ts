@@ -2914,4 +2914,83 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       harness.disposing.Fire();
     }
   });
+
+  test("session switch invalidates an in-flight snapshot before Session B refreshes", async () => {
+    const initExport = loadGuiCommonJs(join(GUI_DIR, "init.js"), {
+      "@opencode/plugin": { defineWindow: (fn: (ctx: unknown) => void) => fn },
+      "@opencode/ui": createUiMock(),
+    }) as (ctx: unknown) => void;
+    let resolveSessionA!: (value: unknown) => void;
+    let deferA = true;
+    const harness = createMockWindowContext({
+      session: { id: "ses_a", directory: "/tmp/test-repo" },
+      rpcHandler: async (_pluginId, method, input) => {
+        if (method === "listColonies") return { ok: true, json: { output: { colonies: [{ id: "sw_a", title: "A", status: "running" }] } } };
+        if (method === "getColonySnapshot") {
+          if (input.sessionId === "ses_a" && deferA) {
+            deferA = false;
+            return await new Promise((resolve) => { resolveSessionA = resolve; });
+          }
+          return { ok: true, json: { output: { colony: null, boardUrl: "", members: [], board_posts: [], file_locks: [] } } };
+        }
+        return { ok: true, json: { output: {} } };
+      },
+    });
+    try {
+      initExport(harness.ctx);
+      await flushMicrotasks();
+      harness.setSession({ id: "ses_b", directory: "/tmp/test-repo" });
+      resolveSessionA({ ok: true, json: { output: {
+        colony: { id: "sw_a", title: "Session A Colony", status: "running" },
+        boardUrl: "http://127.0.0.1:43123/session-a", members: [], board_posts: [], file_locks: [],
+      } } });
+      await flushMicrotasks(40);
+
+      const panel = harness.panels.find((item) => item.id === "colony")!;
+      expect(panel.enabled()).toBe(false);
+      expect(JSON.stringify(panel.render({ Handler: (fn: (...args: unknown[]) => unknown) => fn }))).not.toContain("session-a");
+      expect(harness.titlebarItems[0]!.show()).toBeUndefined();
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("exit invalidates an in-flight running snapshot and keeps the session dismissed", async () => {
+    const initExport = loadGuiCommonJs(join(GUI_DIR, "init.js"), {
+      "@opencode/plugin": { defineWindow: (fn: (ctx: unknown) => void) => fn },
+      "@opencode/ui": createUiMock(),
+    }) as (ctx: unknown) => void;
+    let resolveSnapshot!: (value: unknown) => void;
+    let deferred = true;
+    const harness = createMockWindowContext({
+      session: { id: "ses_exit", directory: "/tmp/test-repo" },
+      rpcHandler: async (_pluginId, method) => {
+        if (method === "listColonies") return { ok: true, json: { output: { colonies: [{ id: "sw_exit", title: "Exit", status: "running" }] } } };
+        if (method === "getColonySnapshot" && deferred) {
+          deferred = false;
+          return await new Promise((resolve) => { resolveSnapshot = resolve; });
+        }
+        return { ok: true, json: { output: {} } };
+      },
+    });
+    try {
+      initExport(harness.ctx);
+      await flushMicrotasks();
+      const exitCommand = harness.commands.find((item) => item.id === "exit-session")!;
+      (exitCommand.run as () => void)();
+      await flushMicrotasks();
+      resolveSnapshot({ ok: true, json: { output: {
+        colony: { id: "sw_exit", title: "Exit Colony", status: "running" },
+        boardUrl: "http://127.0.0.1:43123/exited", members: [], board_posts: [], file_locks: [],
+      } } });
+      await flushMicrotasks(40);
+
+      const panel = harness.panels.find((item) => item.id === "colony")!;
+      expect(panel.enabled()).toBe(false);
+      expect(JSON.stringify(panel.render({ Handler: (fn: (...args: unknown[]) => unknown) => fn }))).not.toContain("exited");
+      expect(harness.titlebarItems[0]!.show()).toBeUndefined();
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
 });

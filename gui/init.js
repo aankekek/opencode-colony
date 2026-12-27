@@ -420,6 +420,7 @@ module.exports = plugin.defineWindow((ctx) => {
    * @param {string} [dismissedId]
    */
   function clearColonyUiForSession(sid, dismissedId) {
+    refreshSeq += 1;
     if (sid) {
       dismissedColonyBySession.set(sid, dismissedId || "*");
     }
@@ -706,7 +707,7 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     } finally {
       refreshInFlight = false;
-      if (refreshQueued && !disposed && !lastRefreshFailed) {
+      if (refreshQueued && !disposed && (!lastRefreshFailed || mySeq !== refreshSeq)) {
         refreshQueued = false;
         void refresh(false);
       } else {
@@ -725,6 +726,7 @@ module.exports = plugin.defineWindow((ctx) => {
       mountedDirectory = session.directory;
     }
     if (sid !== lastSessionId) {
+      refreshSeq += 1;
       lastSessionId = sid;
       clearPanelSyncTimer();
       userPinnedColonyId = null;
@@ -764,6 +766,9 @@ module.exports = plugin.defineWindow((ctx) => {
       return;
     }
     if (typeof overrideColonyId === "string" && overrideColonyId) {
+      if (userPinnedColonyId !== overrideColonyId || selectedColonyId !== overrideColonyId) {
+        refreshSeq += 1;
+      }
       userPinnedColonyId = overrideColonyId;
       selectedColonyId = overrideColonyId;
       changed.Fire();
@@ -1077,6 +1082,7 @@ module.exports = plugin.defineWindow((ctx) => {
       sessionId: currentSessionId() || undefined,
     }),
     onSelectColony: (/** @type {string} */ id) => {
+      refreshSeq += 1;
       userPinnedColonyId = id;
       selectedColonyId = id;
       changed.Fire();
