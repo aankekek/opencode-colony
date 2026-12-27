@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -434,6 +435,96 @@ describe("Colony Uninstall Checklist & Complete Removal", () => {
           rmSync(root, { recursive: true, force: true });
         } catch {}
       }
+    }
+  });
+
+  test("verifyUninstall board_server_dead: live-any-status fails without leaking token, omitted without runtimeData, passes once stopped", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-board-dead-"));
+    const homeDir = join(root, "home");
+    const tempDir = join(root, "temp");
+    const workspaceRoot = join(root, "workspace");
+    const pluginRoot = join(workspaceRoot, "tools", "opencode-colony");
+    mkdirSync(homeDir, { recursive: true });
+    mkdirSync(tempDir, { recursive: true });
+    mkdirSync(workspaceRoot, { recursive: true });
+    mkdirSync(pluginRoot, { recursive: true });
+
+    // Mimic the real board server: unauthenticated 200 on /preload.js,
+    // 401 (missing bearer) on /api/colony.
+    const server = createServer((req, res) => {
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      if (pathname === "/preload.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript" });
+        res.end("// preload\n");
+      } else if (pathname === "/api/colony") {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+      } else {
+        res.writeHead(404);
+        res.end("not found");
+      }
+    });
+    const closeServer = async () => {
+      if (!server.listening) return;
+      await new Promise<void>((resolvePromise) => {
+        server.close(() => resolvePromise());
+        server.closeAllConnections?.();
+      });
+    };
+
+    try {
+      await new Promise<void>((resolvePromise, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", () => resolvePromise());
+      });
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected ephemeral TCP address");
+      const origin = `http://127.0.0.1:${address.port}`;
+      const boardUrl = `${origin}/?token=super-secret-token`;
+      const env = {
+        homeDir,
+        tempDir,
+        workspaceRoot,
+        pluginRoot,
+        globalConfigDirs: [] as string[],
+        boardUrl,
+      };
+      const plan = buildUninstallPlan(env);
+
+      // Still running (401 on /api/colony, 200 on /preload.js) + token in
+      // boardUrl + runtimeData selected: must FAIL, detail carries only the
+      // origin and never the token.
+      const liveChecks = await verifyUninstall(plan, { runtimeData: true }, env);
+      const liveCheck = liveChecks.find((c) => c.id === "board_server_dead");
+      expect(liveCheck?.passed).toBe(false);
+      expect(liveCheck?.detail).toContain(origin);
+      expect(liveCheck?.detail).not.toContain("super-secret-token");
+
+      // Board server is only stopped as part of runtimeData removal, so
+      // without that selection the check must be omitted entirely.
+      const omittedChecks = await verifyUninstall(plan, { runtimeData: false }, env);
+      expect(omittedChecks.find((c) => c.id === "board_server_dead")).toBeUndefined();
+
+      // Malformed boardUrl must not crash verifyUninstall or leak a token.
+      const malformedChecks = await verifyUninstall(
+        plan,
+        { runtimeData: true },
+        { ...env, boardUrl: "not a url?token=super-secret-token" },
+      );
+      const malformedCheck = malformedChecks.find((c) => c.id === "board_server_dead");
+      expect(malformedCheck?.passed).toBe(true);
+      expect(malformedCheck?.detail).not.toContain("super-secret-token");
+
+      // Once the server is closed, the check passes.
+      await closeServer();
+      const deadChecks = await verifyUninstall(plan, { runtimeData: true }, env);
+      const deadCheck = deadChecks.find((c) => c.id === "board_server_dead");
+      expect(deadCheck?.passed).toBe(true);
+    } finally {
+      await closeServer();
+      try {
+        rmSync(root, { recursive: true, force: true });
+      } catch {}
     }
   });
 });

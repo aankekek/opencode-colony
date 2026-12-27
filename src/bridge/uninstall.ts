@@ -698,13 +698,20 @@ export async function verifyUninstall(
     });
   }
 
-  if (env?.boardUrl) {
+  if (selection.runtimeData && env?.boardUrl) {
     let alive = false;
+    let origin: string | undefined;
     try {
-      const res = await fetch(`${env.boardUrl.replace(/\/$/, "")}/api/colony`, {
+      const parsedUrl = new URL(env.boardUrl);
+      origin = parsedUrl.origin;
+      const probeUrl = new URL("/preload.js", parsedUrl.origin).toString();
+      const res = await fetch(probeUrl, {
         signal: AbortSignal.timeout(1500),
       });
-      alive = res.ok;
+      // Any HTTP response (200, 401, 404, ...) proves the server is still
+      // listening; only a thrown network/timeout error means it is gone.
+      alive = true;
+      await res.body?.cancel().catch(() => {});
     } catch {
       alive = false;
     }
@@ -712,7 +719,7 @@ export async function verifyUninstall(
       id: "board_server_dead",
       label: "Board server stopped",
       passed: !alive,
-      detail: !alive ? "Board server unreachable (stopped)" : `Board server still responding at ${env.boardUrl}`,
+      detail: !alive ? "Board server unreachable (stopped)" : `Board server still responding at ${origin}`,
     });
   }
 
