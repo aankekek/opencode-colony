@@ -292,7 +292,7 @@ export const colonyRuntimePlugin = Plugin.define({
     const waiters = new Map<string, WaiterEntry>();
     const spawningMembers = new Set<string>();
     const memberSwitchLocks = new Map<string, Promise<unknown>>();
-    const activeToolCounts = new Map<string, number>();
+    const activeToolCalls = new Map<string, { ids: Set<string>; anonymous: number }>();
     const quiesceResolvers = new Map<string, Array<() => void>>();
     const pendingKillCleanup = new Map<string, PendingKillCleanupEntry>();
 
@@ -326,52 +326,71 @@ export const colonyRuntimePlugin = Plugin.define({
       }
     }
 
-    function incrementActiveTool(sessionId: string) {
-      activeToolCounts.set(sessionId, (activeToolCounts.get(sessionId) ?? 0) + 1);
+    function hasActiveTools(sessionId: string): boolean {
+      const entry = activeToolCalls.get(sessionId);
+      return !!entry && (entry.ids.size > 0 || entry.anonymous > 0);
     }
 
-    function decrementActiveTool(sessionId: string) {
-      const cur = activeToolCounts.get(sessionId) ?? 0;
-      if (cur <= 1) {
-        activeToolCounts.delete(sessionId);
-        notifySessionQuiesced(sessionId);
+    function incrementActiveTool(sessionId: string, callId?: string) {
+      const entry = activeToolCalls.get(sessionId) ?? { ids: new Set<string>(), anonymous: 0 };
+      if (typeof callId === "string" && callId.length > 0) entry.ids.add(callId);
+      else entry.anonymous++;
+      activeToolCalls.set(sessionId, entry);
+    }
+
+    function decrementActiveTool(sessionId: string, callId?: string) {
+      const entry = activeToolCalls.get(sessionId);
+      if (!entry) return;
+      if (typeof callId === "string" && callId.length > 0) {
+        if (entry.ids.has(callId)) entry.ids.delete(callId);
+        else if (entry.ids.size > 0) return;
+        else if (entry.anonymous > 0) entry.anonymous--;
+        else return;
+      } else if (entry.anonymous > 0) {
+        entry.anonymous--;
+      } else if (entry.ids.size > 0) {
+        entry.ids.delete(entry.ids.values().next().value!);
       } else {
-        activeToolCounts.set(sessionId, cur - 1);
+        return;
+      }
+      if (entry.ids.size === 0 && entry.anonymous === 0) {
+        activeToolCalls.delete(sessionId);
+        notifySessionQuiesced(sessionId);
       }
     }
 
     function clearActiveTools(sessionId: string) {
-      // A kill is waiting for this session's tools to finish. `execution.*`
-      // events can arrive while tool parts are still running, so deleting the
-      // counts here is fine but must NOT fake quiescence: only the real
-      // `session.tool.success|failed` decrement may trigger deferred cleanup,
-      // otherwise we could rmSync a worktree under a still-running tool.
-      if (hasPendingKillForSession(sessionId)) {
-        activeToolCounts.delete(sessionId);
-        return;
-      }
-      if (activeToolCounts.has(sessionId) || quiesceResolvers.has(sessionId)) {
-        activeToolCounts.delete(sessionId);
+      // Execution lifecycle events can race tool completion, including while
+      // `ctx.session.interrupt()` is in flight before `waitForQuiesce()` runs.
+      // Preserve tracked calls whenever a kill or quiescence wait is pending.
+      const killedSession = !dbClosed && db.getLatestMemberBySession(sessionId)?.state === "killed";
+      if (hasPendingKillForSession(sessionId) || quiesceResolvers.has(sessionId) || killedSession) return;
+      if (activeToolCalls.has(sessionId)) {
+        activeToolCalls.delete(sessionId);
         notifySessionQuiesced(sessionId);
       }
     }
 
     function waitForQuiesce(sessionId: string, timeoutMs = 400): Promise<boolean> {
-      if ((activeToolCounts.get(sessionId) ?? 0) === 0) return Promise.resolve(true);
+      if (!hasActiveTools(sessionId)) return Promise.resolve(true);
       return new Promise<boolean>((resolveWait) => {
         let settled = false;
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          resolveWait((activeToolCounts.get(sessionId) ?? 0) === 0);
-        }, timeoutMs);
-        const list = quiesceResolvers.get(sessionId) ?? [];
-        list.push(() => {
+        const onQuiesced = () => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
           resolveWait(true);
-        });
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          const remaining = quiesceResolvers.get(sessionId)?.filter((fn) => fn !== onQuiesced);
+          if (remaining && remaining.length > 0) quiesceResolvers.set(sessionId, remaining);
+          else quiesceResolvers.delete(sessionId);
+          resolveWait(!hasActiveTools(sessionId));
+        }, timeoutMs);
+        const list = quiesceResolvers.get(sessionId) ?? [];
+        list.push(onQuiesced);
         quiesceResolvers.set(sessionId, list);
       });
     }
@@ -1461,7 +1480,7 @@ export const colonyRuntimePlugin = Plugin.define({
       abortAllWaiters();
       wake.clearState();
       spawningMembers.clear();
-      activeToolCounts.clear();
+      activeToolCalls.clear();
       quiesceResolvers.clear();
       exitedSessionColony.clear();
       for (const timer of quotaResumeTimers.values()) {

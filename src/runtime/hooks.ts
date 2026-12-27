@@ -36,7 +36,7 @@ export interface PolicyHooksDeps {
   logDebug: (filePath: string, record: Record<string, unknown>) => void;
   pendingCalls: Map<string, CachedCall>;
   cachePendingCall: (callId: string, entry: CachedCall) => void;
-  incrementActiveTool: (sessionId: string) => void;
+  incrementActiveTool: (sessionId: string, callId?: string) => void;
 }
 
 export async function registerPolicyHooks(
@@ -168,7 +168,7 @@ export async function registerPolicyHooks(
           }
         }
       }
-      if (isKnownWrite || isKnownShell) incrementActiveTool(event.sessionID);
+      if (isKnownWrite || isKnownShell) incrementActiveTool(event.sessionID, event.id);
       return;
     }
 
@@ -190,7 +190,7 @@ export async function registerPolicyHooks(
     if (verdict.decision === "deny") {
       throw new Error(verdict.reason ?? `[COLONY] Blocked '${toolName}' for @${member.name}.`);
     }
-    if (isKnownWrite || isKnownShell) incrementActiveTool(event.sessionID);
+    if (isKnownWrite || isKnownShell) incrementActiveTool(event.sessionID, event.id);
   }));
 
   // -----------------------------------------------------------------------
@@ -324,7 +324,7 @@ export interface EventStreamConsumerDeps {
   eventDebugLogPath: string;
   logDebug: (filePath: string, record: Record<string, unknown>) => void;
   pendingCalls: Map<string, CachedCall>;
-  decrementActiveTool: (sessionId: string) => void;
+  decrementActiveTool: (sessionId: string, callId?: string) => void;
   clearActiveTools: (sessionId: string) => void;
   cancelQuotaAutoResume: (memberId: string, resetAttempts?: boolean) => void;
   scheduleQuotaAutoResume: (member: MemberRow, rawError: unknown) => void;
@@ -401,7 +401,7 @@ export function startEventStreamConsumer(
             if (!sessionId) continue;
 
             if (eventType === "session.tool.success" || eventType === "session.tool.failed") {
-              decrementActiveTool(sessionId);
+              decrementActiveTool(sessionId, typeof data.id === "string" ? data.id : undefined);
             } else if (
               eventType === "session.idle" ||
               eventType === "session.execution.succeeded" ||

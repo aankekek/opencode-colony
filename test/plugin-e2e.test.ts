@@ -245,7 +245,6 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
     writeFileSync(join(repoDir, "README.md"), "# Test\n");
     execFileSync("git", ["-C", repoDir, "add", "."], { stdio: "ignore" });
     execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
-
     const harness = createMockContext(repoDir, dbPath, {
       overrideShellAllow: true,
       workerShellPolicy: "allow",
@@ -1288,6 +1287,113 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       try {
         rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       } catch {}
+    }
+  });
+
+  test("kill preserves two active write calls across interrupted and first completion", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-kill-multi-call-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.email", "test@local"], { stdio: "ignore" });
+    writeFileSync(join(repoDir, "README.md"), "# Test\n");
+    mkdirSync(join(repoDir, "src"));
+    writeFileSync(join(repoDir, "src", "a.ts"), "export {};\n");
+    execFileSync("git", ["-C", repoDir, "add", "."], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+    const stream = createEventStream();
+    const { ctx, tools, hooks, commands } = createMockContext(repoDir, dbPath, {}, () => stream);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let reader: ColonyBoardDB | undefined;
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({ sessionID: "sess_coord", prompt: "multi-call kill", delivery: "queue" });
+      const addRes = JSON.parse((await colonyTool.execute(
+        { action: "add", name: "w1", brief: "work", workspace: "share" }, { sessionID: "sess_coord" },
+      )).content);
+      const workerSession = addRes.spawned[0].session_id;
+      const workspace = JSON.parse((await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content)
+        .members.find((m: any) => m.name === "w1").workspace_dir;
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      const colonyId = reader.getActiveColonies()[0].id;
+      const worker = reader.getActiveMemberBySession(workerSession)!;
+      reader.claimLocksAtomic(colonyId, worker.id, worker.name, ["src/**/*.ts"]);
+      for (const id of ["call_shell_1", "call_shell_2"]) {
+        await hooks["tool.execute.before"]({ id, tool: "shell", input: { command: "echo busy" }, sessionID: workerSession });
+      }
+      ctx.session.interrupt = async ({ sessionID }: { sessionID: string }) => {
+        stream.push({ type: "session.execution.interrupted", data: { sessionID } });
+      };
+      const killRes = JSON.parse((await colonyTool.execute({ action: "kill", name: "w1" }, { sessionID: "sess_coord" })).content);
+      expect(killRes.ok).toBe(true);
+      expect(reader.listLocks(colonyId)).toHaveLength(1);
+      expect(existsSync(workspace)).toBe(true);
+      stream.push({ type: "session.tool.success", data: { sessionID: workerSession, id: "call_shell_1" } });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+      expect(reader.listLocks(colonyId)).toHaveLength(1);
+      expect(existsSync(workspace)).toBe(true);
+      stream.push({ type: "session.tool.success", data: { sessionID: workerSession, id: "call_shell_2" } });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+      expect(reader.listLocks(colonyId)).toHaveLength(0);
+      expect(existsSync(workspace)).toBe(false);
+      stream.end();
+    } finally {
+      reader?.close();
+      await cleanup();
+      try { rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch {}
+    }
+  });
+
+  test("untracked read completion does not quiesce an active shell during kill", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-kill-untracked-read-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.email", "test@local"], { stdio: "ignore" });
+    writeFileSync(join(repoDir, "README.md"), "# Test\n");
+    mkdirSync(join(repoDir, "src"));
+    writeFileSync(join(repoDir, "src", "a.ts"), "export {};\n");
+    execFileSync("git", ["-C", repoDir, "add", "."], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+    const stream = createEventStream();
+    const { ctx, tools, hooks, commands } = createMockContext(repoDir, dbPath, {}, () => stream);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let reader: ColonyBoardDB | undefined;
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({ sessionID: "sess_coord", prompt: "read plus shell kill", delivery: "queue" });
+      const addRes = JSON.parse((await colonyTool.execute(
+        { action: "add", name: "w1", brief: "work", workspace: "share" }, { sessionID: "sess_coord" },
+      )).content);
+      const workerSession = addRes.spawned[0].session_id;
+      const workspace = JSON.parse((await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content)
+        .members.find((m: any) => m.name === "w1").workspace_dir;
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      const colonyId = reader.getActiveColonies()[0].id;
+      const worker = reader.getActiveMemberBySession(workerSession)!;
+      reader.claimLocksAtomic(colonyId, worker.id, worker.name, ["src/**/*.ts"]);
+      await hooks["tool.execute.before"]({ id: "call_bash", tool: "shell", input: { command: "echo busy" }, sessionID: workerSession });
+      await hooks["tool.execute.before"]({ id: "call_read", tool: "read_file", input: { filePath: join(workspace, "README.md") }, sessionID: workerSession });
+      ctx.session.interrupt = async ({ sessionID }: { sessionID: string }) => {
+        stream.push({ type: "session.execution.interrupted", data: { sessionID } });
+      };
+      const killRes = JSON.parse((await colonyTool.execute({ action: "kill", name: "w1" }, { sessionID: "sess_coord" })).content);
+      expect(killRes.ok).toBe(true);
+      stream.push({ type: "session.tool.success", data: { sessionID: workerSession, id: "call_read" } });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+      expect(reader.listLocks(colonyId)).toHaveLength(1);
+      expect(existsSync(workspace)).toBe(true);
+      stream.push({ type: "session.tool.success", data: { sessionID: workerSession, id: "call_bash" } });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+      expect(reader.listLocks(colonyId)).toHaveLength(0);
+      expect(existsSync(workspace)).toBe(false);
+      stream.end();
+    } finally {
+      reader?.close();
+      await cleanup();
+      try { rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch {}
     }
   });
 
