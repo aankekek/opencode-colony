@@ -814,6 +814,128 @@ describe("synthesizeColonyPlan", () => {
       await board.close();
     }
   });
+
+  test("unassigned verification task is assigned while the verifier works, open while waiting or after FAIL, and done only on a fresh PASS", async () => {
+    const board = await makeBoard();
+    try {
+      const verifier = board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "verifier",
+        sessionId: "sess-contract-ver-working",
+        role: "verifier",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "Independent verification",
+        channels: ["main"],
+        state: "working",
+      });
+      // Bug #24 precondition: insertMember seeds a verifier's track_status as
+      // "done", so /api/colony must never read track_status as task completion.
+      expect(board.db.getMemberByName(board.colony.id, "verifier")?.track_status).toBe("done");
+
+      const tasks = board.db.createPlan(board.colony.id, [
+        "Build widget",
+        "Independent verification - Verify integration",
+      ]);
+      const getVerTask = async () => {
+        const snap = await board.get();
+        return snap.tasks.find((t: { id: number }) => t.id === tasks[1].id);
+      };
+
+      // Spawned and working, but no PASS posted yet: assigned, not done.
+      expect(await getVerTask()).toMatchObject({ status: "assigned", assignee: "verifier" });
+
+      // Waiting without a fresh PASS: open.
+      board.db.setMemberState(verifier.id, "waiting");
+      expect(await getVerTask()).toMatchObject({ status: "open", assignee: "verifier" });
+
+      // A FAIL verdict is not a PASS: still open.
+      board.db.addPost({
+        colonyId: board.colony.id,
+        channel: "main",
+        authorName: "verifier",
+        mentions: ["coordinator"],
+        channelMentions: [],
+        isAll: false,
+        body: "FAIL: integration smoke test is still broken",
+      });
+      expect(await getVerTask()).toMatchObject({ status: "open", assignee: "verifier" });
+
+      // A fresh PASS completes the verification task.
+      board.db.addPost({
+        colonyId: board.colony.id,
+        channel: "main",
+        authorName: "verifier",
+        mentions: ["coordinator"],
+        channelMentions: [],
+        isAll: false,
+        body: "PASS - integration verified",
+      });
+      expect(await getVerTask()).toMatchObject({ status: "done", assignee: "verifier" });
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("unassigned verification task reverts from done when a worker posts new work after PASS", async () => {
+    const board = await makeBoard();
+    try {
+      const verifier = board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "verifier",
+        sessionId: "sess-contract-ver-recheck",
+        role: "verifier",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "Independent verification",
+        channels: ["main"],
+        state: "waiting",
+      });
+
+      const tasks = board.db.createPlan(board.colony.id, [
+        "Build widget",
+        "Independent verification - Verify integration",
+      ]);
+      const getVerTask = async () => {
+        const snap = await board.get();
+        return snap.tasks.find((t: { id: number }) => t.id === tasks[1].id);
+      };
+
+      board.db.addPost({
+        colonyId: board.colony.id,
+        channel: "main",
+        authorName: "verifier",
+        mentions: ["coordinator"],
+        channelMentions: [],
+        isAll: false,
+        body: "PASS - integration verified",
+      });
+      expect(await getVerTask()).toMatchObject({ status: "done", assignee: "verifier" });
+
+      // Substantive new worker output after the PASS invalidates the fresh
+      // PASS, so the task is no longer done: assigned while the verifier is
+      // working again, then open once it is waiting without a new PASS.
+      board.db.addPost({
+        colonyId: board.colony.id,
+        channel: "main",
+        authorName: "w1",
+        mentions: ["coordinator"],
+        channelMentions: [],
+        isAll: false,
+        body: "Updated the integration wiring for the new case",
+      });
+
+      board.db.setMemberState(verifier.id, "working");
+      expect(await getVerTask()).toMatchObject({ status: "assigned", assignee: "verifier" });
+
+      board.db.setMemberState(verifier.id, "waiting");
+      expect(await getVerTask()).toMatchObject({ status: "open", assignee: "verifier" });
+    } finally {
+      await board.close();
+    }
+  });
 });
 
 describe("board token exchange", () => {

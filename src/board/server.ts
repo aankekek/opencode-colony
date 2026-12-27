@@ -18,6 +18,7 @@ import {
   type SynthesizedColonyPlan,
   type SynthesizePlanArgs,
 } from "./plan-synthesis.js";
+import { hasFreshVerifierPass } from "../runtime/monitor.js";
 import type { ColonyBoardDB } from "../storage/db.js";
 import { formatModelSpec, parseModelSpec, type AvailableModelEntry } from "../core/models.js";
 import type { BoardPostRow, MemberRole } from "../types.js";
@@ -556,6 +557,10 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
               !assignedTaskMemberNames.has(m.name),
           );
 
+        const verifierHasFreshPass = unassignedVerifier
+          ? hasFreshVerifierPass(deps.db, colony.id, members)
+          : false;
+
         const payload = {
           conversationId: conversationIdParam ?? "",
           member: convMember?.name ?? null,
@@ -575,7 +580,7 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
           tasks: dbTasks.map((t) => {
             if (unassignedVerifier && isUnassignedVerificationTask(t)) {
               const verStatus =
-                unassignedVerifier.track_status === "done" || colony.status === "completed"
+                colony.status === "completed" || verifierHasFreshPass
                   ? "done"
                   : unassignedVerifier.state === "working"
                     ? "assigned"
