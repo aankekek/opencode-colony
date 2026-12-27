@@ -524,21 +524,31 @@ export class ColonyBoardDB {
     if (!member) return;
     if (member.state === "killed" && state !== "killed") return;
     const now = Date.now();
+    // `undefined` preserves the stored value; explicit `null` clears it.
+    // Clearing `activity` also clears `activity_kind` unless the caller
+    // passed an explicit kind — a kind without its activity is stale.
+    const activity = opts?.activity === undefined ? member.activity : opts.activity;
+    const activityKind =
+      opts?.activityKind !== undefined
+        ? opts.activityKind
+        : opts?.activity === null
+          ? null
+          : member.activity_kind;
     this.db
       .prepare(
         `UPDATE members
          SET state = ?,
-             activity = COALESCE(?, activity),
-             activity_kind = COALESCE(?, activity_kind),
+             activity = ?,
+             activity_kind = ?,
              last_error = ?,
-             paused_quota = COALESCE(?, paused_quota),
+             paused_quota = ?,
              last_active_at = ?
          WHERE id = ?`,
       )
       .run(
         state,
-        opts?.activity === undefined ? member.activity : opts.activity,
-        opts?.activityKind === undefined ? member.activity_kind : opts.activityKind,
+        activity,
+        activityKind,
         opts?.error === undefined ? member.last_error : opts.error,
         opts?.pausedQuota === undefined ? member.paused_quota : opts.pausedQuota ? 1 : 0,
         now,
@@ -562,7 +572,7 @@ export class ColonyBoardDB {
 
   setMemberWait(memberId: string, wakeMode: WakeMode, waitSince: number) {
     this.db
-      .prepare(`UPDATE members SET wake_mode = ?, wait_since = ?, state = 'waiting', activity = NULL, last_active_at = ? WHERE id = ? AND state != 'killed'`)
+      .prepare(`UPDATE members SET wake_mode = ?, wait_since = ?, state = 'waiting', activity = NULL, activity_kind = NULL, last_active_at = ? WHERE id = ? AND state != 'killed'`)
       .run(wakeMode, waitSince, Date.now(), memberId);
     const member = this.getMemberById(memberId);
     if (member) this.syncMembersJson(member.colony_id);

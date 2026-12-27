@@ -1347,4 +1347,70 @@ describe("Colony unit plan", () => {
       } catch {}
     }
   });
+
+  test("setMemberState clears activity/activity_kind on explicit null but preserves on omitted (Bug #23)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-activity-"));
+    const dbPath = join(dir, "board.db");
+    try {
+      const sqlite = await openSqliteDatabase(dbPath);
+      const db = new ColonyBoardDB(sqlite, dir);
+      const { colony } = db.createColonyWithCoordinator({
+        title: "Activity Colony",
+        objective: "Verify activity clearing",
+        coordinatorSessionId: "sess_activity_coord",
+        workspaceDir: dir,
+      });
+
+      const w1 = db.insertMember({
+        colonyId: colony.id,
+        name: "w1",
+        sessionId: "s_activity_w1",
+        role: "worker",
+        addedBy: "coordinator",
+        groupPrefix: null,
+        model: undefined,
+        workspaceMode: "inherit",
+        workspaceDir: dir,
+        workspaceBranch: null,
+        brief: "work",
+        state: "working",
+        lastReadSeq: 0,
+        channels: ["main"],
+      });
+
+      const activityOf = () => {
+        const m = db.getMemberById(w1.id);
+        return { activity: m?.activity ?? null, activityKind: m?.activity_kind ?? null };
+      };
+
+      // Seed activity + kind
+      db.setMemberState(w1.id, "working", { activity: "Running bun test", activityKind: "shell" });
+      expect(activityOf()).toEqual({ activity: "Running bun test", activityKind: "shell" });
+
+      // Omitting activity/activityKind preserves both
+      db.setMemberState(w1.id, "working");
+      expect(activityOf()).toEqual({ activity: "Running bun test", activityKind: "shell" });
+
+      // Explicit nulls clear both columns (regression: COALESCE made these silent no-ops)
+      db.setMemberState(w1.id, "waiting", { activity: null, activityKind: null });
+      expect(db.getMemberById(w1.id)?.state).toBe("waiting");
+      expect(activityOf()).toEqual({ activity: null, activityKind: null });
+
+      // Clearing activity alone also clears its kind (idle/error callers pass only { activity: null })
+      db.setMemberState(w1.id, "working", { activity: "Running bun test", activityKind: "shell" });
+      db.setMemberState(w1.id, "waiting", { activity: null });
+      expect(activityOf()).toEqual({ activity: null, activityKind: null });
+
+      // An explicitly passed kind wins over the paired clear
+      db.setMemberState(w1.id, "working", { activity: "Running bun test", activityKind: "tool" });
+      db.setMemberState(w1.id, "waiting", { activity: null, activityKind: "shell" });
+      expect(activityOf()).toEqual({ activity: null, activityKind: "shell" });
+
+      db.close();
+    } finally {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
 });
