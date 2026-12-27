@@ -304,3 +304,246 @@ describe("verification requests are serialized per colony", () => {
     expect(recordedMentions).toEqual([["coordinator", "css-dev"]]);
   });
 });
+
+describe("Bug #30 monitor stall wake targeting", () => {
+  function makeMonitorWakeFixture(
+    opts: {
+      workerTrack?: "open" | "done";
+      autoSpawnVerifier?: boolean;
+      initialPosts?: BoardPostRow[];
+    } = {},
+  ) {
+    const coord = makeMember({
+      id: "m_coord",
+      name: "coordinator",
+      role: "coordinator",
+      session_id: "sess_coord",
+      state: "waiting",
+      wake_mode: "mentions",
+      last_read_seq: 0,
+      track_status: "open",
+    });
+    const worker = makeMember({
+      id: "m_worker",
+      name: "worker1",
+      role: "worker",
+      session_id: "sess_worker1",
+      state: "waiting",
+      wake_mode: "mentions",
+      track_status: opts.workerTrack ?? "open",
+    });
+    const verifier = makeMember({
+      id: "m_ver",
+      name: "verifier",
+      role: "verifier",
+      session_id: "sess_ver",
+      state: "waiting",
+      wake_mode: "mentions",
+      track_status: "open",
+    });
+    const members = [coord, worker, verifier];
+    const storedPosts: BoardPostRow[] = [...(opts.initialPosts ?? [])];
+    const addedPosts: BoardPostRow[] = [];
+    const promptCalls: Array<{ sessionID: string; text: string }> = [];
+    const spawnCalls: unknown[] = [];
+    const stateChanges: Array<{ id: string; state: string }> = [];
+    const findMember = (id: string) => members.find((m) => m.id === id);
+
+    const dbStub = {
+      getColony: () => ({ id: "sw1", status: "running" }),
+      getMemberById: (id: string) => findMember(id),
+      getMemberByName: (_colonyId: string, name: string) => members.find((m) => m.name === name),
+      getMemberChannels: () => ["main"],
+      getChannel: () => ({ id: "ch_main", colony_id: "sw1", name: "main", archived: 0 }),
+      listMembers: () => [...members],
+      getLatestPost: () => storedPosts[storedPosts.length - 1] ?? null,
+      getLatestPostsWindow: () => ({ posts: [...storedPosts], hasMore: false }),
+      getPostsBefore: () => ({ posts: [], hasMore: false }),
+      getTaskCounts: () => ({ total: 0, open: 0, assigned: 0, done: 0 }),
+      getPostsPage: (_colonyId: string, afterSeq: number) => ({
+        posts: storedPosts.filter((p) => p.colony_seq > afterSeq),
+        hasMore: false,
+      }),
+      setMemberState: (id: string, state: string) => {
+        stateChanges.push({ id, state });
+        const member = findMember(id);
+        if (member) member.state = state as MemberRow["state"];
+      },
+      advanceReadCursor: (id: string, seq: number) => {
+        const member = findMember(id);
+        if (member) member.last_read_seq = Math.max(member.last_read_seq, seq);
+      },
+      addPost: (args: {
+        authorName: string;
+        channel?: string;
+        body: string;
+        mentions?: string[];
+        channelMentions?: string[];
+        isAll?: boolean;
+      }) => {
+        const nextSeq = (storedPosts[storedPosts.length - 1]?.colony_seq ?? 0) + 1;
+        const post = makePost({
+          seq: nextSeq,
+          colony_seq: nextSeq,
+          author_name: args.authorName,
+          channel: args.channel ?? "main",
+          body: args.body,
+          mentions_json: JSON.stringify(args.mentions ?? []),
+          channel_mentions_json: JSON.stringify(args.channelMentions ?? []),
+          is_all: args.isAll ? 1 : 0,
+        });
+        storedPosts.push(post);
+        addedPosts.push(post);
+        return post;
+      },
+    };
+
+    const waiters = new Map<string, WaiterEntry>();
+    const controller = createWakeController({
+      db: dbStub as unknown as ColonyBoardDB,
+      getAutoSpawnVerifier: () => opts.autoSpawnVerifier ?? false,
+      waiters,
+      promptSession: async (args) => {
+        promptCalls.push({ sessionID: args.sessionID, text: args.text });
+      },
+      emitColonyChanged: () => {},
+      spawnVerifier: async (args) => {
+        spawnCalls.push(args);
+      },
+    });
+
+    return { controller, waiters, coord, worker, verifier, storedPosts, addedPosts, promptCalls, spawnCalls, stateChanges };
+  }
+
+  test("maybeWakeIdleCoordinator does not wake @coordinator for a tick-1 monitor re-ping of a worker", async () => {
+    const trigger = makePost({
+      seq: 10,
+      colony_seq: 10,
+      author_name: "monitor",
+      body: "@worker1 [stall] #3 is waiting on your reply (last_post_seq=0). Please respond or post [blocked] to the coordinator.",
+      mentions_json: JSON.stringify(["worker1"]),
+      is_all: 0,
+    });
+    const fx = makeMonitorWakeFixture({ workerTrack: "open", initialPosts: [trigger] });
+    const resolved = parkWaiter(fx.waiters, fx.coord.id, 0, true);
+
+    await fx.controller.maybeWakeIdleCoordinator("sw1", trigger);
+
+    expect(resolved).toHaveLength(0);
+    expect(fx.waiters.has(fx.coord.id)).toBe(true);
+    expect(fx.promptCalls).toHaveLength(0);
+    expect(fx.stateChanges.filter((c) => c.id === fx.coord.id)).toHaveLength(0);
+    expect(fx.coord.state).toBe("waiting");
+  });
+
+  test("maybeWakeIdleCoordinator does not wake @coordinator for a direct monitor ping to @verifier when tracks are done", async () => {
+    const trigger = makePost({
+      seq: 10,
+      colony_seq: 10,
+      author_name: "monitor",
+      body: "@verifier [stall] All worker tracks are done; please verify pending work or post PASS to the coordinator.",
+      mentions_json: JSON.stringify(["verifier"]),
+      is_all: 0,
+    });
+    const fx = makeMonitorWakeFixture({ workerTrack: "done", autoSpawnVerifier: true, initialPosts: [trigger] });
+    const resolved = parkWaiter(fx.waiters, fx.coord.id, 0, true);
+
+    await fx.controller.maybeWakeIdleCoordinator("sw1", trigger);
+
+    expect(resolved).toHaveLength(0);
+    expect(fx.waiters.has(fx.coord.id)).toBe(true);
+    expect(fx.promptCalls).toHaveLength(0);
+    expect(fx.coord.state).toBe("waiting");
+    // Any monitor post must also suppress auto-verifier re-entry.
+    expect(fx.spawnCalls).toHaveLength(0);
+    expect(fx.addedPosts).toHaveLength(0);
+  });
+
+  test("maybeWakeIdleCoordinator wakes @coordinator on tick-2 escalation, without re-triggering [verify]", async () => {
+    const trigger = makePost({
+      seq: 10,
+      colony_seq: 10,
+      author_name: "monitor",
+      body: "@coordinator [stall] @worker1 has not answered #3 even after a direct re-ping. It may be stuck.",
+      mentions_json: JSON.stringify(["coordinator", "worker1"]),
+      is_all: 0,
+    });
+    const fx = makeMonitorWakeFixture({ workerTrack: "done", autoSpawnVerifier: true, initialPosts: [trigger] });
+    const resolved = parkWaiter(fx.waiters, fx.coord.id, 0, true);
+
+    await fx.controller.maybeWakeIdleCoordinator("sw1", trigger);
+
+    expect(resolved).toHaveLength(1);
+    expect(resolved[0].handoff).toBeDefined();
+    expect(fx.waiters.has(fx.coord.id)).toBe(false);
+    expect(fx.spawnCalls).toHaveLength(0);
+    expect(fx.addedPosts).toHaveLength(0);
+  });
+
+  test("maybeWakeIdleCoordinator wakes @coordinator on a monitor @all stall", async () => {
+    const trigger = makePost({
+      seq: 10,
+      colony_seq: 10,
+      author_name: "monitor",
+      body: "@all [stall] Colony is idle.",
+      mentions_json: "[]",
+      is_all: 1,
+    });
+    const fx = makeMonitorWakeFixture({ workerTrack: "done", initialPosts: [trigger] });
+
+    await fx.controller.maybeWakeIdleCoordinator("sw1", trigger);
+
+    expect(fx.promptCalls.map((c) => c.sessionID)).toEqual(["sess_coord"]);
+  });
+
+  test("postToBoard tick-1 direct re-ping wakes only the worker, not @coordinator", async () => {
+    const fx = makeMonitorWakeFixture({ workerTrack: "open" });
+    const coordResolved = parkWaiter(fx.waiters, fx.coord.id, 0, true);
+
+    const post = await fx.controller.postToBoard(
+      "sw1",
+      "monitor",
+      "main",
+      "@worker1 [stall] #3 is waiting on your reply (last_post_seq=2). Please respond or post [blocked] to the coordinator.",
+    );
+
+    expect(JSON.parse(post.mentions_json)).toEqual(["worker1"]);
+    expect(coordResolved).toHaveLength(0);
+    expect(fx.waiters.has(fx.coord.id)).toBe(true);
+    expect(fx.promptCalls.map((c) => c.sessionID)).toEqual(["sess_worker1"]);
+  });
+
+  test("postToBoard direct monitor ping to @verifier wakes only the verifier, not @coordinator", async () => {
+    const fx = makeMonitorWakeFixture({ workerTrack: "done" });
+    const coordResolved = parkWaiter(fx.waiters, fx.coord.id, 0, true);
+
+    const post = await fx.controller.postToBoard(
+      "sw1",
+      "monitor",
+      "main",
+      "@verifier [stall] All worker tracks are done; please verify pending work or post PASS to the coordinator.",
+    );
+
+    expect(JSON.parse(post.mentions_json)).toEqual(["verifier"]);
+    expect(coordResolved).toHaveLength(0);
+    expect(fx.waiters.has(fx.coord.id)).toBe(true);
+    expect(fx.promptCalls.map((c) => c.sessionID)).toEqual(["sess_ver"]);
+  });
+
+  test("postToBoard tick-2 escalation wakes @coordinator", async () => {
+    const fx = makeMonitorWakeFixture({ workerTrack: "open" });
+    const coordResolved = parkWaiter(fx.waiters, fx.coord.id, 0, true);
+
+    const post = await fx.controller.postToBoard(
+      "sw1",
+      "monitor",
+      "main",
+      "@coordinator [stall] @worker1 has not answered #3 even after a direct re-ping. It may be stuck or out of quota.",
+    );
+
+    expect(JSON.parse(post.mentions_json)).toEqual(["coordinator", "worker1"]);
+    expect(coordResolved).toHaveLength(1);
+    expect(coordResolved[0].posts[0].colony_seq).toBe(post.colony_seq);
+    expect(fx.waiters.has(fx.coord.id)).toBe(false);
+  });
+});

@@ -310,7 +310,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     const isVerifierReport = Boolean(
       latestPost && isVerifierAuthorFlag && parseVerifierVerdict(latestPost.body) !== undefined,
     );
-    const isMonitorStall = latestPost?.author_name === "monitor";
+    const isMonitorPost = latestPost?.author_name === "monitor";
     const hasFreshPass = hasFreshVerifierPass(db, colonyId, members);
     if (hasFreshPass) {
       // A PASS closes the verification cycle: allow a later work cycle to auto-verify again.
@@ -333,7 +333,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       allWorkDone &&
       !anyWorking &&
       !isVerifierReport &&
-      !isMonitorStall &&
+      !isMonitorPost &&
       !hasFreshPass
     ) {
       const verifyTargetPost =
@@ -354,7 +354,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       doneWorkers.length > 0 &&
       openWorkers.length > 0 &&
       !isVerifierReport &&
-      !isMonitorStall &&
+      !isMonitorPost &&
       !hasFreshPass
     ) {
       const donePost = findLatestDoneWorkerPost();
@@ -390,9 +390,11 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       (/\[done\]|\[blocked\]|\[question\]/i.test(latestPost.body) ||
         parseVerifierVerdict(latestPost.body) !== undefined);
 
+    const isMonitorCoordinatorStall = isMonitorPost && (mentionsCoord || latestPost?.is_all === 1);
+
     const shouldWake =
-      (!anyWorking && (allWorkersDone || isVerifierReport)) ||
-      isMonitorStall ||
+      (!isMonitorPost && !anyWorking && (allWorkersDone || isVerifierReport)) ||
+      isMonitorCoordinatorStall ||
       (!anyWorking && isExplicitHandoff);
     if (!shouldWake) return;
 

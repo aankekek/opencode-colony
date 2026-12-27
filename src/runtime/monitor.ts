@@ -329,7 +329,7 @@ export function startStallMonitor(
                 memberName: actionableUnanswered.member.name,
                 mentionSeq: actionableUnanswered.mentionPost.colony_seq,
               });
-              nudgeMessage = `@${actionableUnanswered.member.name} [stall] #${actionableUnanswered.mentionPost.colony_seq} is waiting on your reply (last_post_seq=${actionableUnanswered.member.last_post_seq}). Please respond or post [blocked] to @coordinator.`;
+              nudgeMessage = `@${actionableUnanswered.member.name} [stall] #${actionableUnanswered.mentionPost.colony_seq} is waiting on your reply (last_post_seq=${actionableUnanswered.member.last_post_seq}). Please respond or post [blocked] to the coordinator.`;
             }
           } else if (channelStall) {
             nudgeMessage = `@coordinator [stall] Channel #${channelStall.channel} stalled: #${channelStall.post.colony_seq} (from @${channelStall.post.author_name}) is unread by waiting subscriber(s) (${channelStall.waitingSubscribers.map((n) => "@" + n).join(", ")}).`;
@@ -339,7 +339,7 @@ export function startStallMonitor(
               .join(", ");
             nudgeMessage = `@coordinator [stall] All members idle >${Math.round(config.stallTimeoutMs / 1000)}s with open tracks: ${summary}.`;
           } else if (verifier && verifier.state === "waiting" && !hasPass) {
-            nudgeMessage = `@${verifier.name} [stall] All worker tracks are done; please verify pending work or post PASS to @coordinator.`;
+            nudgeMessage = `@${verifier.name} [stall] All worker tracks are done; please verify pending work or post PASS to the coordinator.`;
           } else if (!hasPass) {
             nudgeMessage = buildVerificationIncompleteNudge(colony.id, verifier);
           } else {

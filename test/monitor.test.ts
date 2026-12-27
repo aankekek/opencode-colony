@@ -11,6 +11,7 @@ import {
   startStallMonitor,
 } from "../src/runtime/monitor.js";
 import { parseVerifierVerdict } from "../src/core/verdict.js";
+import { parseMentionsFromText } from "../src/core/mentions.js";
 import type { BoardPostRow, MemberRow, ColonyRow } from "../src/types.js";
 
 function makeColony(overrides: Partial<ColonyRow> = {}): ColonyRow {
@@ -688,6 +689,165 @@ describe("monitor stall targeting regressions", () => {
       expect(await waitUntil(() => nudges.length >= 2, 1000)).toBe(true);
       expect(nudges[0]).toContain("@qa [stall] #3 is waiting on your reply");
       expect(nudges[1]).toContain("@coordinator [stall] @qa has not answered #3 even after a direct re-ping");
+    } finally {
+      stop();
+    }
+  });
+});
+
+describe("Bug #30 direct stall re-ping targeting", () => {
+  test("tick-1 re-ping mentions only the unanswered worker; tick-2 escalation mentions @coordinator", async () => {
+    const staleAt = Date.now() - 60_000;
+    const coord = makeMember({
+      id: "m_coord",
+      name: "coordinator",
+      role: "coordinator",
+      state: "waiting",
+      last_read_seq: 5,
+      last_active_at: staleAt,
+    });
+    const worker = makeMember({
+      id: "m_worker",
+      name: "worker-1",
+      role: "worker",
+      session_id: "sess_worker",
+      state: "waiting",
+      last_post_seq: 2,
+      last_active_at: staleAt,
+    });
+    const mentionPost: BoardPostRow = {
+      seq: 3,
+      colony_id: "sw_monitor",
+      colony_seq: 3,
+      channel: "main",
+      author_name: "coordinator",
+      body: "@worker-1 please finish the track",
+      mentions_json: JSON.stringify(["worker-1"]),
+      channel_mentions_json: "[]",
+      is_all: 0,
+      created_at: staleAt,
+    };
+
+    const nudges: string[] = [];
+    const colony = makeColony({ status: "running" });
+    const db = {
+      getActiveColonies: () => [colony],
+      listMembers: () => [coord, worker],
+      getLatestPost: () => mentionPost,
+      getLatestPostsWindow: () => ({ posts: [mentionPost], hasMore: false }),
+      getPostsBefore: () => ({ posts: [], hasMore: false }),
+      getTaskCounts: () => ({ total: 0, open: 0, assigned: 0, done: 0 }),
+      updateMonitorNudge: (_id: string, seq: number, count: number) => {
+        colony.last_monitor_nudge_seq = seq;
+        colony.monitor_nudge_count = count;
+      },
+    } as unknown as ColonyBoardDB;
+
+    const stop = startStallMonitor(
+      db,
+      { stallTimeoutMs: 1000, monitorIntervalMs: 25 },
+      async (_c, _a, _ch, text) => {
+        nudges.push(text);
+        return {
+          ...mentionPost,
+          seq: 3 + nudges.length,
+          colony_seq: 3 + nudges.length,
+          author_name: "monitor",
+          body: text,
+        };
+      },
+    );
+    try {
+      expect(await waitUntil(() => nudges.length >= 2, 1000)).toBe(true);
+      // Tick 1: direct re-ping must not embed a literal @coordinator mention.
+      expect(nudges[0]).toContain("@worker-1 [stall] #3 is waiting on your reply");
+      expect(nudges[0]).toContain("to the coordinator.");
+      expect(nudges[0]).not.toContain("@coordinator");
+      expect(parseMentionsFromText(nudges[0]).memberMentions).toEqual(["worker-1"]);
+      expect(parseMentionsFromText(nudges[0]).isAll).toBe(false);
+      // Tick 2: escalation does address @coordinator.
+      expect(nudges[1]).toContain("@coordinator [stall] @worker-1 has not answered #3 even after a direct re-ping");
+      expect(parseMentionsFromText(nudges[1]).memberMentions).toEqual(["coordinator", "worker-1"]);
+    } finally {
+      stop();
+    }
+  });
+
+  test("direct ping to waiting @verifier mentions only the verifier", async () => {
+    const staleAt = Date.now() - 60_000;
+    const coord = makeMember({
+      id: "m_coord",
+      name: "coordinator",
+      role: "coordinator",
+      state: "waiting",
+      last_read_seq: 10,
+      last_active_at: staleAt,
+    });
+    const worker = makeMember({
+      id: "m_worker",
+      name: "worker-1",
+      role: "worker",
+      session_id: "sess_worker",
+      state: "waiting",
+      last_post_seq: 2,
+      track_status: "done",
+      last_active_at: staleAt,
+    });
+    const verifier = makeMember({
+      id: "m_verifier",
+      name: "verifier",
+      role: "verifier",
+      session_id: "sess_verifier",
+      state: "waiting",
+      last_active_at: staleAt,
+    });
+    const donePost = makePost({
+      seq: 2,
+      colony_seq: 2,
+      author_name: "worker-1",
+      mentions_json: "[]",
+      is_all: 0,
+      body: "[done] finished the track",
+      created_at: staleAt,
+    });
+
+    const nudges: string[] = [];
+    const colony = makeColony({ status: "running" });
+    const db = {
+      getActiveColonies: () => [colony],
+      listMembers: () => [coord, worker, verifier],
+      getLatestPost: () => donePost,
+      getLatestPostsWindow: () => ({ posts: [donePost], hasMore: false }),
+      getPostsBefore: () => ({ posts: [], hasMore: false }),
+      getTaskCounts: () => ({ total: 0, open: 0, assigned: 0, done: 0 }),
+      updateMonitorNudge: (_id: string, seq: number, count: number) => {
+        colony.last_monitor_nudge_seq = seq;
+        colony.monitor_nudge_count = count;
+      },
+    } as unknown as ColonyBoardDB;
+
+    const stop = startStallMonitor(
+      db,
+      { stallTimeoutMs: 1000, monitorIntervalMs: 25 },
+      async (_c, _a, _ch, text) => {
+        nudges.push(text);
+        return makePost({
+          seq: 2 + nudges.length,
+          colony_seq: 2 + nudges.length,
+          author_name: "monitor",
+          body: text,
+          created_at: Date.now(),
+        });
+      },
+    );
+    try {
+      expect(await waitUntil(() => nudges.length >= 1, 1000)).toBe(true);
+      expect(nudges[0]).toBe(
+        "@verifier [stall] All worker tracks are done; please verify pending work or post PASS to the coordinator.",
+      );
+      expect(nudges[0]).not.toContain("@coordinator");
+      expect(parseMentionsFromText(nudges[0]).memberMentions).toEqual(["verifier"]);
+      expect(parseMentionsFromText(nudges[0]).isAll).toBe(false);
     } finally {
       stop();
     }
