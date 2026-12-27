@@ -420,6 +420,7 @@ export function startEventStreamConsumer(
             if (eventType === "session.status") {
               const statusObj = data.status as { type?: string; message?: string } | undefined;
               if (statusObj?.type === "idle") {
+                if (member.paused_quota === 1 || member.state === "stopped") continue;
                 cancelQuotaAutoResume(member.id, true);
                 db.setMemberState(member.id, "waiting", { activity: null, pausedQuota: false });
                 emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
@@ -446,7 +447,16 @@ export function startEventStreamConsumer(
               cancelQuotaAutoResume(member.id, false);
               db.setMemberState(member.id, "working", { pausedQuota: false });
               emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
-            } else if (eventType === "session.idle" || eventType === "session.execution.succeeded") {
+            } else if (eventType === "session.execution.succeeded") {
+              cancelQuotaAutoResume(member.id, true);
+              db.setMemberState(member.id, "waiting", { activity: null, pausedQuota: false });
+              emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+              const rewoke = await maybeWakePendingMember(member.id);
+              if (!rewoke) {
+                await maybeWakeIdleCoordinator(member.colony_id);
+              }
+            } else if (eventType === "session.idle") {
+              if (member.paused_quota === 1 || member.state === "stopped") continue;
               cancelQuotaAutoResume(member.id, true);
               db.setMemberState(member.id, "waiting", { activity: null, pausedQuota: false });
               emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
@@ -460,9 +470,20 @@ export function startEventStreamConsumer(
               emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
             } else if (eventType === "session.execution.failed") {
               const isQuota = isQuotaOrRateLimitError(data.error ?? data);
+              const rawError = data.error;
+              const errorMessage = typeof rawError === "string"
+                ? rawError
+                : rawError && typeof rawError === "object"
+                  ? String(
+                      (rawError as { message?: unknown; data?: { message?: unknown }; name?: unknown }).message ??
+                      (rawError as { data?: { message?: unknown } }).data?.message ??
+                      (rawError as { name?: unknown }).name ??
+                      JSON.stringify(rawError),
+                    )
+                  : String(rawError ?? "Execution failed");
               db.setMemberState(member.id, "waiting", {
                 activity: null,
-                error: isQuota ? "Quota/rate limit reached" : String(data.error ?? "Execution failed"),
+                error: isQuota ? "Quota/rate limit reached" : errorMessage,
                 pausedQuota: isQuota,
               });
               emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });

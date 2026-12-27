@@ -2015,6 +2015,86 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
     }
   });
 
+  test("quota and interrupted states survive idle events, and structured errors are readable", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-idle-quota-reg-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, prompts, pushEvent } = createHarness(repoDir, dbPath);
+    ctx.options.quotaResumeDelayMs = 120;
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const handlers = (ctx as any)._rpcHandlers;
+      const addW = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w1", brief: "Work 1" }, { sessionID: "sess_coord" })).content,
+      );
+      const w1Sess = addW.spawned[0].session_id as string;
+
+      pushEvent({
+        type: "session.execution.failed",
+        data: { sessionID: w1Sess, error: { name: "APIError", data: { statusCode: 429, message: "rate limit exceeded" } } },
+      });
+      pushEvent({ type: "session.status", data: { sessionID: w1Sess, status: { type: "idle" } } });
+      pushEvent({ type: "session.idle", data: { sessionID: w1Sess } });
+      await new Promise((r) => setTimeout(r, 20));
+      let snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap.members.find((m: any) => m.name === "w1").paused_quota).toBe(true);
+      await new Promise((r) => setTimeout(r, 160));
+      snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap.members.find((m: any) => m.name === "w1").paused_quota).toBe(false);
+      expect(prompts.some((p) => p.sessionID === w1Sess && p.text.includes("[COLONY QUOTA RESUME"))).toBe(true);
+
+      pushEvent({
+        type: "session.execution.failed",
+        data: { sessionID: w1Sess, error: "429 quota exceeded" },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      pushEvent({ type: "session.execution.succeeded", data: { sessionID: w1Sess } });
+      await new Promise((r) => setTimeout(r, 10));
+      snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap.members.find((m: any) => m.name === "w1").paused_quota).toBe(false);
+
+      pushEvent({ type: "session.execution.started", data: { sessionID: w1Sess } });
+      await new Promise((r) => setTimeout(r, 10));
+      await postTool.execute({ text: "@w1 unread mention while working" }, { sessionID: "sess_coord" });
+      pushEvent({ type: "session.execution.interrupted", data: { sessionID: w1Sess } });
+      await new Promise((r) => setTimeout(r, 25));
+      snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap.members.find((m: any) => m.name === "w1").state).toBe("stopped");
+      const promptCount = prompts.filter((p) => p.sessionID === w1Sess).length;
+      pushEvent({ type: "session.status", data: { sessionID: w1Sess, status: { type: "idle" } } });
+      pushEvent({ type: "session.idle", data: { sessionID: w1Sess } });
+      await new Promise((r) => setTimeout(r, 20));
+      snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap.members.find((m: any) => m.name === "w1").state).toBe("stopped");
+      expect(prompts.filter((p) => p.sessionID === w1Sess).length).toBe(promptCount);
+
+      pushEvent({
+        type: "session.execution.failed",
+        data: { sessionID: w1Sess, error: { name: "ProviderError", message: "context window exceeded" } },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      const memberId = snap.members.find((m: any) => m.name === "w1").id;
+      const db = await openSqliteDatabase(dbPath);
+      try {
+        const member = db.prepare("SELECT last_error FROM members WHERE id = ?").get(memberId) as { last_error: string };
+        expect(member.last_error).toContain("context window exceeded");
+        expect(member.last_error).not.toContain("[object Object]");
+      } finally {
+        db.close();
+      }
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
   test("W2: bounded quota auto-resume exhausts after 3 failed attempts and parseQuotaRetryDelayMs parses retry hints", async () => {
     expect(parseQuotaRetryDelayMs("rate limit, retry in 45s")).toBe(45_000);
     expect(parseQuotaRetryDelayMs("quota reached, try again in 2 minutes")).toBe(120_000);
