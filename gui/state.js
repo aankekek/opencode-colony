@@ -109,6 +109,8 @@
  * @property {() => boolean} isDismissed
  * @property {() => void} dismiss
  * @property {() => void} reset
+ * @property {() => number} token
+ * @property {(token: number) => boolean} isStale
  */
 
 const COLONY_SETTINGS_PAGE_ID = "colony-board";
@@ -271,15 +273,28 @@ function applyIfCurrent(requestSeq, currentSeq, fn) {
  */
 function createDismissGuard() {
   let dismissed = false;
+  let gen = 0;
   return {
     isDismissed() {
       return dismissed;
     },
     dismiss() {
       dismissed = true;
+      gen++;
     },
     reset() {
       dismissed = false;
+      gen++;
+    },
+    token() {
+      return gen;
+    },
+    /**
+     * @param {number} token
+     * @returns {boolean}
+     */
+    isStale(token) {
+      return dismissed || token !== gen;
     },
   };
 }

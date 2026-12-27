@@ -114,13 +114,14 @@ function registerOnboardingDialog(opts) {
    * @returns {Promise<void>}
    */
   async function applyAndFinish(chosen) {
+    const tok = guard.token();
     if (saving) return;
     saving = true;
     errorMsg = null;
     redraw();
     try {
       const res = await onApplyModels(chosen);
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       if (!res || !res.ok) {
         const msg =
           (res && Array.isArray(res.errors) && res.errors.join("; ")) ||
@@ -141,10 +142,10 @@ function registerOnboardingDialog(opts) {
       modelPicker.close();
       onComplete();
     } catch (err) {
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      if (!guard.isDismissed()) {
+      if (!guard.isStale(tok)) {
         saving = false;
         redraw();
       }
@@ -155,18 +156,19 @@ function registerOnboardingDialog(opts) {
    * @returns {Promise<void>}
    */
   async function loadInitialConfig() {
+    const tok = guard.token();
     try {
       const cfg = await loadRoleConfig();
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       const models = cfg && Array.isArray(cfg.models) ? cfg.models : [];
       catalog = models;
       roleModelsFallback = cfg && cfg.roleModels ? cfg.roleModels : undefined;
       selections = resolveRecommendedRoleModels(models, roleModelsFallback);
     } catch (err) {
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      if (!guard.isDismissed()) {
+      if (!guard.isStale(tok)) {
         loading = false;
         redraw();
       }

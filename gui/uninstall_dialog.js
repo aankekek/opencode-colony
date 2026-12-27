@@ -115,9 +115,10 @@ function registerUninstallDialog(opts) {
    * @returns {Promise<void>}
    */
   async function fetchPlan() {
+    const tok = guard.token();
     try {
       const p = await loadPlan();
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       plan = p;
       if (p && Array.isArray(p.categories)) {
         const next = { ...selected };
@@ -127,10 +128,10 @@ function registerUninstallDialog(opts) {
         selected = next;
       }
     } catch (err) {
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      if (!guard.isDismissed()) {
+      if (!guard.isStale(tok)) {
         loading = false;
         redraw();
       }
@@ -141,13 +142,14 @@ function registerUninstallDialog(opts) {
    * @returns {Promise<void>}
    */
   async function handleConfirm() {
+    const tok = guard.token();
     if (running) return;
     running = true;
     errorMsg = null;
     redraw();
     try {
       const res = await onExecute({ ...selected }, plan ? plan.confirmationNonce : "");
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       if (resetGuiStore) {
         onResetGuiStore();
       }
@@ -166,10 +168,10 @@ function registerUninstallDialog(opts) {
         });
       }
     } catch (err) {
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      if (!guard.isDismissed()) {
+      if (!guard.isStale(tok)) {
         running = false;
         redraw();
       }

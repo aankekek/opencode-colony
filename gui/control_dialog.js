@@ -284,19 +284,20 @@ function registerControlDialog(deps) {
    * @returns {Promise<void>}
    */
   async function fetchConfig() {
+    const tok = guard.token();
     loading = true;
     errorMsg = null;
     changed.Fire();
     try {
       const res = await loadRoleConfig();
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       config = res;
       draftModels = {};
     } catch (err) {
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      if (!guard.isDismissed()) {
+      if (!guard.isStale(tok)) {
         loading = false;
         changed.Fire();
       }
@@ -317,13 +318,14 @@ function registerControlDialog(deps) {
    * @returns {Promise<void>}
    */
   async function handleCompleteColony(colonyId) {
+    const tok = guard.token();
     if (!onCompleteColony || completing || !colonyId) return;
     completing = true;
     errorMsg = null;
     changed.Fire();
     try {
       await onCompleteColony(colonyId);
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       Toast.Show({
         title: "Colony completed",
         description: "Workspace locks have been released.",
@@ -331,10 +333,10 @@ function registerControlDialog(deps) {
       });
       Dialog.Close();
     } catch (err) {
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      if (!guard.isDismissed()) {
+      if (!guard.isStale(tok)) {
         completing = false;
         changed.Fire();
       }
@@ -345,18 +347,19 @@ function registerControlDialog(deps) {
    * @returns {Promise<void>}
    */
   async function handleExitColony() {
+    const tok = guard.token();
     if (!onExitColonyMode || exiting) return;
     exiting = true;
     changed.Fire();
     try {
       await onExitColonyMode();
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       Dialog.Close();
     } catch (err) {
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      if (!guard.isDismissed()) {
+      if (!guard.isStale(tok)) {
         exiting = false;
         changed.Fire();
       }
@@ -367,6 +370,7 @@ function registerControlDialog(deps) {
    * @returns {Promise<void>}
    */
   async function handleApply() {
+    const tok = guard.token();
     const changes = getChangedRoles();
     if (changes.length === 0 || saving) return;
     saving = true;
@@ -388,7 +392,7 @@ function registerControlDialog(deps) {
       for (const item of changes) {
         const nextSpec = draftModelFor(item.role);
         const res = await onSetRoleModel(item.role, nextSpec);
-        if (guard.isDismissed()) return;
+        if (guard.isStale(tok)) return;
         if (!res || !res.ok) {
           errors.push(`${item.title}: ${(res && res.error) || "failed"}`);
           continue;
@@ -431,7 +435,7 @@ function registerControlDialog(deps) {
         });
       }
     } catch (err) {
-      if (guard.isDismissed()) return;
+      if (guard.isStale(tok)) return;
       const msg = err instanceof Error ? err.message : String(err);
       errorMsg = msg;
       Toast.Show({
@@ -440,7 +444,7 @@ function registerControlDialog(deps) {
         variant: "error",
       });
     } finally {
-      if (!guard.isDismissed()) {
+      if (!guard.isStale(tok)) {
         saving = false;
         changed.Fire();
       }
