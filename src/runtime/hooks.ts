@@ -516,7 +516,7 @@ export function startEventStreamConsumer(
                 scheduleQuotaAutoResume(member, data.error ?? data);
               }
             } else if (eventType === "session.step.started") {
-              db.incrementMemberSteps(member.id, "Thinking...");
+              db.incrementMemberSteps(member.id, "Thinking...", "thinking");
             } else if (eventType === "session.tool.called") {
               const toolLabel = pendingCalls.get(String(data.id))?.tool ?? String(data.tool ?? "tool");
               db.incrementMemberSteps(member.id, `Running ${toolLabel}`, "tool");

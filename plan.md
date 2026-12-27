@@ -100,7 +100,7 @@
     - **Details:** `/api/colony` caps `messages` at the latest 500 posts (`hasMore: true`). Clicking a citation like `#1` in a 500+ post colony exits immediately at `if (!s.messages?.some((m) => m.seq === seq)) return;` without paging `/api/colony/messages?beforeSeq=...` or notifying the user.
     - **Fix:** Automatically page older messages (or fetch around `seq`) when `seq` precedes the loaded window and `s.hasMore` is true, showing a toast if unreachable.
 
-17. **Dead `"thinking"` shimmer and wake-preview metadata due to missing `activityKind` / `wait_since` in `/api/colony` and omitted `"thinking"` kind on `session.step.started`**
+17. [x] **Dead `"thinking"` shimmer and wake-preview metadata due to missing `activityKind` / `wait_since` in `/api/colony` and omitted `"thinking"` kind on `session.step.started`**
     - **Location:** [src/board/server.ts](src/board/server.ts#L696-L727), [src/runtime/hooks.ts](src/runtime/hooks.ts#L527), [src/storage/db.ts](src/storage/db.ts#L585), [assets/colony_board/hive.js](assets/colony_board/hive.js#L947).
     - **Details:** `hive.js` reads `m.activityKind` and `m.wait_since`, neither of which is serialized by `/api/colony`. Furthermore, `hooks.ts` calls `db.incrementMemberSteps(member.id, "Thinking...")` without `"thinking"`, so `COALESCE(?, activity_kind)` retains `"tool"` from the previous tool call.
     - **Fix:** Pass `"thinking"` in `session.step.started` and serialize `activityKind: m.activity_kind` and `wait_since: m.wait_since` in `/api/colony`.

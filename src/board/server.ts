@@ -715,6 +715,8 @@ export async function startBoardServer(deps: BoardServerDeps, port = 0): Promise
             steps: m.steps,
             posts: postCounts.get(m.name) ?? 0,
             activity: m.activity,
+            activityKind: m.activity_kind,
+            wait_since: m.wait_since,
             brief: m.brief,
             assignedTasks: dbTasks.filter((t) => t.assignee_member_id === m.id).map((t) => t.label),
             unread: Math.max(0, head - m.last_read_seq),

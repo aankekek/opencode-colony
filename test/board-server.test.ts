@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { startBoardServer, type BoardServerDeps } from "../src/board/server.js";
 import { createRpcHandlers, type RpcHandlerDeps } from "../src/bridge/rpc-handlers.js";
+import { startEventStreamConsumer } from "../src/runtime/hooks.js";
 import { openSqliteDatabase, ColonyBoardDB } from "../src/storage/db.js";
 
 async function createTestDeps(rootDir: string) {
@@ -1300,5 +1301,92 @@ describe("board-server", () => {
     expect(missingCase.requests.length).toBe(1);
     expect(missingCase.scrolled).toEqual([]);
     expect(missingCase.toasts).toEqual(["Post #150 isn't available."]);
+  });
+
+  test("serializes activityKind and wait_since in /api/colony and transitions activity_kind from tool to thinking on session.step.started (Bug #17)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-activity-"));
+    const { db, sqlite, deps } = await createTestDeps(dir);
+    const { colony } = db.createColonyWithCoordinator({
+      title: "Activity Colony",
+      objective: "Verify activityKind and wait_since",
+      coordinatorSessionId: "sess-coord",
+      workspaceDir: dir,
+    });
+    const worker = db.insertMember({
+      colonyId: colony.id,
+      name: "worker-1",
+      sessionId: "sess-w1",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "test activity transitions",
+      channels: ["main"],
+    });
+    db.setMemberWait(worker.id, "mentions", 42);
+
+    // Emit session.tool.called followed by session.step.started through hooks consumer.
+    let doneResolve!: () => void;
+    const done = new Promise<void>((resolve) => {
+      doneResolve = resolve;
+    });
+    const ctx = {
+      event: {
+        subscribe: () =>
+          (async function* () {
+            yield { type: "session.tool.called", data: { sessionID: worker.session_id, id: "c1", tool: "read" } };
+            yield { type: "session.step.started", data: { sessionID: worker.session_id } };
+            doneResolve();
+          })(),
+      },
+    } as never;
+
+    const consumer = startEventStreamConsumer(ctx, {
+      db,
+      debugEvents: false,
+      eventDebugLogPath: "",
+      logDebug: () => {},
+      pendingCalls: new Map(),
+      decrementActiveTool: () => {},
+      clearActiveTools: () => {},
+      cancelQuotaAutoResume: () => {},
+      scheduleQuotaAutoResume: () => {},
+      isQuotaOrRateLimitError: () => false,
+      emitColonyChanged: () => {},
+      maybeWakePendingMember: async () => false,
+      maybeWakeIdleCoordinator: async () => {},
+      resolveWaiterAborted: () => {},
+    });
+
+    const handle = await startBoardServer(deps, 0);
+    try {
+      await done;
+      // Allow the event loop to process the yielded step.started event.
+      await new Promise((r) => setTimeout(r, 25));
+      consumer.abortController.abort();
+
+      const updated = db.getMemberById(worker.id)!;
+      expect(updated.activity).toBe("Thinking...");
+      expect(updated.activity_kind).toBe("thinking");
+      expect(updated.wait_since).toBe(42);
+
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/colony`, {
+        headers: { Authorization: `Bearer ${handle.token}` },
+      });
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as {
+        members: Array<{ name: string; activity: string | null; activityKind: string | null; wait_since: number }>;
+      };
+      const w = data.members.find((m) => m.name === "worker-1");
+      expect(w).toBeDefined();
+      expect(w?.activity).toBe("Thinking...");
+      expect(w?.activityKind).toBe("thinking");
+      expect(w?.wait_since).toBe(42);
+    } finally {
+      consumer.abortController.abort();
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
