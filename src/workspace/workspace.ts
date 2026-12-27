@@ -237,7 +237,7 @@ export function provisionMemberWorkspace(args: {
   // resolved top-level instead.
   const gitRoot = getGitTopLevel(args.repoRoot) ?? args.repoRoot;
   try {
-    runGit(["clone", "--dissociate", "--no-checkout", gitRoot, dir], args.repoRoot);
+    runGit(["clone", "--dissociate", gitRoot, dir], args.repoRoot);
     runGit(["checkout", "-b", branch!], dir);
   } catch (err) {
     // Roll back a partial clone (e.g. `checkout -b` failing on an

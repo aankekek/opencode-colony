@@ -16,7 +16,7 @@
 
 ### Critical (`P0`)
 
-1. **`workspace: "branch"` in Git repositories produces an empty working directory with every tracked file staged as deleted (`D`)**
+1. [x] **`workspace: "branch"` in Git repositories produces an empty working directory with every tracked file staged as deleted (`D`)**
    - **Location:** [src/workspace/workspace.ts](src/workspace/workspace.ts#L234-L235), masked by [test/workspace.test.ts](test/workspace.test.ts#L66-L69).
    - **Details:** `provisionMemberWorkspace` runs `git clone --dissociate --no-checkout <gitRoot> <dir>` followed by `git checkout -b colony/<id>/<name>`. Because `--no-checkout` sets `HEAD` to the source commit while leaving the index and working tree empty, `git checkout -b` (without `-f`) transitions from `HEAD` to the same commit without materializing files on disk — leaving only `.git` in `dir` and staging every repo file as deleted (`D`). `test/workspace.test.ts` masked this by asserting `git show HEAD:README.md` instead of checking files on disk.
    - **Fix:** Remove `--no-checkout` (or run `git checkout -f -B <branch> HEAD`) and assert real file materialization plus a clean `git status --porcelain` in `test/workspace.test.ts`.
