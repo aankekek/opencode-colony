@@ -429,6 +429,40 @@ export const colonyRuntimePlugin = Plugin.define({
     }
 
     const exitedSessionColony = new Map<string, string>();
+    const preColonySessionModels = new Map<string, { previous: ModelSelection; applied: ModelSelection }>();
+
+    function sameModelSelection(a: ModelSelection, b: ModelSelection): boolean {
+      return (
+        a.providerID === b.providerID &&
+        a.id === b.id &&
+        (a.variant ?? undefined) === (b.variant ?? undefined)
+      );
+    }
+
+    async function restoreCoordinatorSessionModel(sessionId: string): Promise<void> {
+      const saved = preColonySessionModels.get(sessionId);
+      if (!saved) return;
+      preColonySessionModels.delete(sessionId);
+      const current = await getSessionModel(sessionId);
+      // Do not clobber the session model if the user manually switched to a third model mid-colony.
+      if (current && !sameModelSelection(current, saved.applied)) {
+        return;
+      }
+      try {
+        await ctx.session.switchModel({
+          sessionID: sessionId,
+          model: {
+            providerID: saved.previous.providerID,
+            id: saved.previous.id,
+            ...(saved.previous.variant ? { variant: saved.previous.variant } : {}),
+          },
+        });
+      } catch (err) {
+        console.warn(
+          `[opencode-colony] Could not restore coordinator model to ${saved.previous.providerID}/${saved.previous.id}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
     const quotaResumeBaseMs =
       typeof options.quotaResumeDelayMs === "number" && options.quotaResumeDelayMs > 0
         ? options.quotaResumeDelayMs
@@ -602,9 +636,7 @@ export const colonyRuntimePlugin = Plugin.define({
         const changedModel =
           !!model &&
           !!sessionModel &&
-          (sessionModel.providerID !== model.providerID ||
-            sessionModel.id !== model.id ||
-            (sessionModel.variant ?? undefined) !== (model.variant ?? undefined));
+          !sameModelSelection(sessionModel, model);
         if (model && (changedModel || !sessionModel)) {
           try {
             await ctx.session.switchModel({
@@ -615,6 +647,12 @@ export const colonyRuntimePlugin = Plugin.define({
                 ...(model.variant ? { variant: model.variant } : {}),
               },
             });
+            if (changedModel && sessionModel && !preColonySessionModels.has(sessionId)) {
+              preColonySessionModels.set(sessionId, {
+                previous: sessionModel,
+                applied: model,
+              });
+            }
           } catch (err) {
             console.warn(
               `[opencode-colony] Could not switch coordinator model to ${model.providerID}/${model.id}: ${err instanceof Error ? err.message : String(err)}`,
@@ -1239,6 +1277,7 @@ export const colonyRuntimePlugin = Plugin.define({
         waitForQuiesce,
         pendingKillCleanup,
         switchMemberModelInPlace,
+        restoreCoordinatorSessionModel,
         markSessionColonyExited: (sid, swId) => {
           exitedSessionColony.set(sid, swId || "*");
         },
@@ -1400,6 +1439,7 @@ export const colonyRuntimePlugin = Plugin.define({
       emitColonyChanged,
       colonyAddLocks,
       ensureCoordinator,
+      restoreCoordinatorSessionModel,
       spawnSingleMember,
       switchMemberModelInPlace,
       postToBoard,
@@ -1420,6 +1460,7 @@ export const colonyRuntimePlugin = Plugin.define({
       exitedSessionColony,
       getRpcHandlers: () => rpcHandlersRef,
       ensureCoordinator,
+      restoreCoordinatorSessionModel,
       emitColonyChanged,
     });
 
@@ -1544,6 +1585,7 @@ export const colonyRuntimePlugin = Plugin.define({
       activeToolCalls.clear();
       quiesceResolvers.clear();
       exitedSessionColony.clear();
+      preColonySessionModels.clear();
       inFlightCoordinatorInits.clear();
       for (const timer of quotaResumeTimers.values()) {
         clearTimeout(timer);

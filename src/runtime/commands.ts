@@ -13,6 +13,7 @@ export interface ColonyCommandsDeps {
   exitedSessionColony: Map<string, string>;
   getRpcHandlers: () => Record<string, (args?: Record<string, unknown>) => Promise<unknown>> | undefined;
   ensureCoordinator: (sessionId: string, title?: string, objective?: string) => Promise<{ colonyId: string; coordinator: MemberRow }>;
+  restoreCoordinatorSessionModel?: (sessionId: string) => Promise<void>;
   emitColonyChanged: (event: ColonyChangedEvent) => void;
 }
 
@@ -138,6 +139,11 @@ export async function registerColonyCommands(ctx: Context, deps: ColonyCommandsD
         await ctx.session.update({ sessionID, permissions: [] });
       } catch {
         // Ignore
+      }
+      try {
+        await deps.restoreCoordinatorSessionModel?.(sessionID);
+      } catch {
+        // Best-effort model restore
       }
       emitColonyChanged({ colonyId: "", reason: "session_exited", handle: sessionID, summary: "Exited Colony mode" });
     }

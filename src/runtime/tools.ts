@@ -47,6 +47,7 @@ export interface ColonyToolsDeps {
   emitColonyChanged: (event: ColonyChangedEvent) => void;
   colonyAddLocks: Map<string, Promise<unknown>>;
   ensureCoordinator: (sessionId: string, title?: string) => Promise<{ colonyId: string; coordinator: MemberRow }>;
+  restoreCoordinatorSessionModel?: (sessionId: string) => Promise<void>;
   spawnSingleMember: (args: {
     colonyId: string;
     caller: MemberRow;
@@ -1001,6 +1002,11 @@ export async function registerColonyTools(
               });
             } catch {
               // Ignore if session update unsupported
+            }
+            try {
+              await deps.restoreCoordinatorSessionModel?.(caller.session_id);
+            } catch {
+              // Best-effort model restore
             }
           }
 

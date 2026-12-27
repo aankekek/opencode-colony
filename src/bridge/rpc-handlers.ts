@@ -68,6 +68,7 @@ export interface RpcHandlerDeps {
     rerun: boolean;
   }>;
   beforeUninstallRuntimeDataDelete: () => Promise<void>;
+  restoreCoordinatorSessionModel?: (sessionId: string) => Promise<void>;
   markSessionColonyExited?: (sessionId: string, colonyId: string) => void;
   isSessionColonyExited?: (sessionId: string, colonyId: string) => boolean;
 }
@@ -246,6 +247,11 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           } catch {
             // Ignore if session update unsupported
           }
+          try {
+            await deps.restoreCoordinatorSessionModel?.(sessionId);
+          } catch {
+            // Best-effort model restore
+          }
           deps.emitColonyChanged({ colonyId: "", reason: "session_exited", handle: sessionId, summary });
           return { ok: true, status: "exited" };
         }
@@ -266,6 +272,11 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
             await ctx.session.update({ sessionID: coordSessionId, permissions: [] });
           } catch {
             // Ignore if session update unsupported
+          }
+          try {
+            await deps.restoreCoordinatorSessionModel?.(coordSessionId);
+          } catch {
+            // Best-effort model restore
           }
         }
         deps.emitColonyChanged({
@@ -382,6 +393,11 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
             await ctx.session.update({ sessionID: coordSessionId, permissions: [] });
           } catch {
             // Ignore if session update unsupported
+          }
+          try {
+            await deps.restoreCoordinatorSessionModel?.(coordSessionId);
+          } catch {
+            // Best-effort model restore
           }
         }
         if (exitSession && sessionId) {

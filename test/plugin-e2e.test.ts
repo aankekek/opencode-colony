@@ -2642,4 +2642,149 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       } catch {}
     }
   });
+
+  test("restores pre-colony coordinator session model on colony complete", async () => {
+    const root = mkdtempSync(join(tmpdir(), "opencode-colony-restore-model-complete-"));
+    const dbPath = join(root, ".opencode-colony", "board.db");
+    const { ctx, tools, commands, sessions, switchModelCalls } = createMockContext(root, dbPath, {
+      boardServer: false,
+      roleModels: { coordinator: "openai/gpt-5.4#high" },
+    });
+    const origSwitchModel = ctx.session.switchModel;
+    ctx.session.switchModel = async (input: any) => {
+      await origSwitchModel(input);
+      const sess = sessions.get(input.sessionID);
+      if (sess) sess.model = { ...input.model };
+    };
+
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Restore model on complete",
+        delivery: "queue",
+      });
+
+      expect(sessions.get("sess_coord").model).toEqual({
+        providerID: "openai",
+        id: "gpt-5.4",
+        variant: "high",
+      });
+      expect(switchModelCalls).toHaveLength(1);
+
+      const completeRes = JSON.parse(
+        (await tools.get("colony").execute({ action: "complete" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(completeRes.ok).toBe(true);
+      expect(sessions.get("sess_coord").model).toEqual({
+        providerID: "anthropic",
+        id: "claude-sonnet-4-6",
+        variant: "low",
+      });
+      expect(switchModelCalls).toHaveLength(2);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("restores pre-colony coordinator session model on /colony stop", async () => {
+    const root = mkdtempSync(join(tmpdir(), "opencode-colony-restore-model-stop-"));
+    const dbPath = join(root, ".opencode-colony", "board.db");
+    const { ctx, commands, sessions, switchModelCalls } = createMockContext(root, dbPath, {
+      boardServer: false,
+      roleModels: { coordinator: "openai/gpt-5.4#high" },
+    });
+    const origSwitchModel = ctx.session.switchModel;
+    ctx.session.switchModel = async (input: any) => {
+      await origSwitchModel(input);
+      const sess = sessions.get(input.sessionID);
+      if (sess) sess.model = { ...input.model };
+    };
+
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Restore model on stop",
+        delivery: "queue",
+      });
+
+      expect(sessions.get("sess_coord").model).toEqual({
+        providerID: "openai",
+        id: "gpt-5.4",
+        variant: "high",
+      });
+
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "stop",
+        delivery: "queue",
+      });
+
+      expect(sessions.get("sess_coord").model).toEqual({
+        providerID: "anthropic",
+        id: "claude-sonnet-4-6",
+        variant: "low",
+      });
+      expect(switchModelCalls).toHaveLength(2);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("does not overwrite coordinator session model on complete if user changed it mid-colony", async () => {
+    const root = mkdtempSync(join(tmpdir(), "opencode-colony-restore-model-manual-"));
+    const dbPath = join(root, ".opencode-colony", "board.db");
+    const { ctx, tools, commands, sessions, switchModelCalls } = createMockContext(root, dbPath, {
+      boardServer: false,
+      roleModels: { coordinator: "openai/gpt-5.4#high" },
+    });
+    const origSwitchModel = ctx.session.switchModel;
+    ctx.session.switchModel = async (input: any) => {
+      await origSwitchModel(input);
+      const sess = sessions.get(input.sessionID);
+      if (sess) sess.model = { ...input.model };
+    };
+
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Manual mid-colony model change",
+        delivery: "queue",
+      });
+
+      expect(sessions.get("sess_coord").model).toEqual({
+        providerID: "openai",
+        id: "gpt-5.4",
+        variant: "high",
+      });
+
+      // Simulate user manually switching the session to a third model/variant mid-colony.
+      const manualChoice = {
+        providerID: "anthropic",
+        id: "claude-sonnet-4-6",
+        variant: "high",
+      };
+      sessions.get("sess_coord").model = { ...manualChoice };
+
+      const completeRes = JSON.parse(
+        (await tools.get("colony").execute({ action: "complete" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(completeRes.ok).toBe(true);
+      expect(sessions.get("sess_coord").model).toEqual(manualChoice);
+      expect(switchModelCalls).toHaveLength(1);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
 });
