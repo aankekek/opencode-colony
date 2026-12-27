@@ -332,7 +332,7 @@ function registerColonyPanel(deps) {
         // Proceed if engine status check is unavailable
       }
     }
-    if (!embedId && !creating) {
+    if (!embedId && !creating && !embedError) {
       if (Browser && typeof Browser.Prepare === "function") {
         try {
           Browser.Prepare(15);
@@ -385,6 +385,11 @@ function registerColonyPanel(deps) {
               syncThemeToEmbed();
             } else if (st && (st.status === "error" || st.status === "unavailable")) {
               embedError = st.error || "Embedded web engine is unavailable";
+            } else if (st && st.status === "closed") {
+              clearColdStartTimer();
+              embedId = null;
+              lastNavUrl = "";
+              embedError = st.error || "Embedded web view closed.";
             } else {
               scheduleColdStartWatchdog(resolvedId);
             }
@@ -432,6 +437,12 @@ function registerColonyPanel(deps) {
       if (st && (st.status === "error" || st.status === "unavailable")) {
         clearColdStartTimer();
         embedError = st.error || "Embedded web engine is unavailable";
+      }
+      if (st && st.status === "closed") {
+        clearColdStartTimer();
+        embedId = null;
+        lastNavUrl = "";
+        embedError = st.error || "Embedded web view closed.";
       }
       notifyPanelChanged();
     });
@@ -824,6 +835,12 @@ function registerColonyPanel(deps) {
             fallbackReason = null;
           } else if (est && (est.status === "error" || est.status === "unavailable")) {
             fallbackReason = est.error || "Embedded web engine is unavailable";
+          } else if (est && est.status === "closed") {
+            clearColdStartTimer();
+            embedId = null;
+            lastNavUrl = "";
+            embedError = est.error || "Embedded web view closed.";
+            fallbackReason = embedError;
           }
         } catch {
           embedReady = false;

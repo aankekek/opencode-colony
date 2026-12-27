@@ -179,7 +179,7 @@ function createMockWindowContext(options: {
   const routeChanged = createSignal<[unknown]>();
   const tabsChanged = createSignal<[]>();
   const themeChanged = createSignal<[]>();
-  const embedsChanged = createSignal<[]>();
+  const embedsChanged = createSignal<[string?]>();
   const timelineChanged = createSignal<[]>();
   const disposing = createSignal<[]>();
 
@@ -208,6 +208,7 @@ function createMockWindowContext(options: {
   const embedCloseCalls: unknown[] = [];
   const embedNavigateCalls: Array<unknown[]> = [];
   const embedReloadCalls: Array<unknown[]> = [];
+  const embedStateById = new Map<string, Record<string, unknown>>();
   const browserPrepareCalls: number[] = [];
 
   const services: Record<string, unknown> = {
@@ -337,14 +338,15 @@ function createMockWindowContext(options: {
       Close: (id: unknown) => {
         embedCloseCalls.push(id);
       },
-      State: () => ({
-        status: "ready",
-        url: "http://127.0.0.1:43123/",
-        title: "Colony Board",
-        loading: false,
-        canGoBack: false,
-        canGoForward: false,
-      }),
+      State: (id: unknown) =>
+        embedStateById.get(String(id)) ?? {
+          status: "ready",
+          url: "http://127.0.0.1:43123/",
+          title: "Colony Board",
+          loading: false,
+          canGoBack: false,
+          canGoForward: false,
+        },
       Message: createSignal<[unknown]>(),
     },
     Browser: {
@@ -500,6 +502,12 @@ function createMockWindowContext(options: {
     setSideWidth(width: number) {
       sideWidth = width;
     },
+    setEmbedState(id: string, state: Record<string, unknown>) {
+      embedStateById.set(id, state);
+    },
+    fireEmbedsChanged(id: string) {
+      embedsChanged.Fire(id);
+    },
   };
 }
 
@@ -586,6 +594,93 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       pending[3]!.resolve("embed_d");
       await flushMicrotasks();
       expect(harness.embedCloseCalls).not.toContain("embed_d");
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("panel recovers from a host-closed embed via Retry Web View without looping CreateAsync", async () => {
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    let createCount = 0;
+    const harness = createMockWindowContext({
+      session: { id: "ses_closed", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => `embed_${++createCount}`,
+    });
+    const state = {
+      activeForThisSession: true, sidebarShow: true,
+      snapshot: { colonyId: "sw_closed", title: "Closed Embed", status: "running", boardUrl: "http://127.0.0.1:43123/a", members: [], posts: [], locks: [] },
+      colonies: [{ id: "sw_closed", title: "Closed Embed", status: "running" }], selectedColonyId: "sw_closed",
+      boardUrl: "http://127.0.0.1:43123/a", sessionId: "ses_closed", serverId: "local",
+    };
+    registerColonyPanel({
+      ctx: harness.ctx, Embeds: harness.ctx.GetService("Embeds"), Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"), Tabs: harness.ctx.GetService("Tabs"), Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"), Dialog: harness.ctx.GetService("Dialog"), Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(), getState: () => state, onSelectColony: () => {}, onRefresh: () => {},
+      onCompleteColony: async () => {}, onExitColonyMode: async () => {}, onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+
+      // Initially the embed becomes ready and renders the embedded board.
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      const readyTree = panel.render(view);
+      expect(
+        findUiNode(readyTree, (node, props) => node.type === "embed" && props.key === "colony-board-embed"),
+      ).toBeDefined();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+
+      // The host closes the embed and fires Embeds.Changed for it.
+      harness.setEmbedState("embed_1", {
+        status: "closed",
+        url: "http://127.0.0.1:43123/a",
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_1");
+
+      // The panel falls back to the native board with the closed notice and a Retry button.
+      const closedTree = panel.render(view);
+      expect(JSON.stringify(closedTree)).toContain("Embedded web view closed.");
+      expect(
+        findUiNode(closedTree, (node, props) => node.type === "embed" && props.key === "colony-board-embed"),
+      ).toBeUndefined();
+      const retryBtn = findUiNode(
+        closedTree,
+        (node, props) => node.type === "button" && props.key === "colony-retry-embed",
+      );
+      expect(retryBtn).toBeDefined();
+      expect(getNodeProps(retryBtn!).text).toBe("Retry Web View");
+
+      // Repeated renders must not loop Embeds.CreateAsync on the closed embed.
+      panel.render(view);
+      panel.render(view);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+
+      // Clicking Retry Web View cleanly creates a fresh embed.
+      (getNodeProps(retryBtn!).onPress as () => void)();
+      panel.render(view);
+      expect(harness.embedCreateCalls).toHaveLength(2);
+      await flushMicrotasks();
+      const retriedTree = panel.render(view);
+      expect(
+        findUiNode(retriedTree, (node, props) => node.type === "embed" && props.key === "colony-board-embed"),
+      ).toBeDefined();
+      expect(
+        findUiNode(retriedTree, (node, props) => node.type === "button" && props.key === "colony-retry-embed"),
+      ).toBeUndefined();
+      expect(harness.embedCreateCalls).toHaveLength(2);
     } finally {
       harness.disposing.Fire();
     }
