@@ -3908,4 +3908,65 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       0,
     );
   });
+
+  test("Bug 7: non-parked coordinator wakes for earlier unread [blocked] handoff once sibling finishes without @coordinator, without double-waking", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug7-unread-handoff-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, prompts, pushEvent } = createHarness(repoDir, dbPath);
+    (ctx as any).options.autoSpawnVerifier = false;
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const handlers = (ctx as any)._rpcHandlers;
+
+      const addW1 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "worker-1", brief: "Schema work" }, { sessionID: "sess_coord" })).content,
+      );
+      const addW2 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "worker-2", brief: "UI work" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(addW1.ok).toBe(true);
+      expect(addW2.ok).toBe(true);
+      const w1Sess = addW1.spawned[0].session_id as string;
+      const w2Sess = addW2.spawned[0].session_id as string;
+
+      // Put @coordinator in waiting (non-parked idle) state.
+      pushEvent({ type: "session.status", data: { sessionID: "sess_coord", status: { type: "idle" } } });
+      await new Promise((r) => setTimeout(r, 25));
+
+      // @worker-1 posts @coordinator [blocked] while @worker-2 is still working.
+      await postTool.execute({ text: "@coordinator [blocked] need schema decision" }, { sessionID: w1Sess });
+      // Transition @worker-1 to idle while track remains open.
+      pushEvent({ type: "session.status", data: { sessionID: w1Sess, status: { type: "idle" } } });
+      await new Promise((r) => setTimeout(r, 25));
+
+      let snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap.members.find((m: any) => m.name === "worker-1").track_status).toBe("open");
+      expect(snap.members.find((m: any) => m.name === "worker-2").state).toBe("working");
+      expect(prompts.filter((p) => p.sessionID === "sess_coord").length).toBe(0);
+
+      // @worker-2 finishes without mentioning @coordinator -> anyWorking becomes false, allWorkersDone is still false.
+      await postTool.execute({ text: "[done] finished UI" }, { sessionID: w2Sess });
+      await new Promise((r) => setTimeout(r, 25));
+
+      const coordPrompts = prompts.filter((p) => p.sessionID === "sess_coord");
+      expect(coordPrompts.length).toBe(1);
+      expect(coordPrompts[0].text).toContain("Colony handoff ready on board");
+
+      // Subsequent idle events must not double-wake @coordinator.
+      pushEvent({ type: "session.idle", data: { sessionID: "sess_coord" } });
+      pushEvent({ type: "session.idle", data: { sessionID: w2Sess } });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(prompts.filter((p) => p.sessionID === "sess_coord").length).toBe(1);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
 });
