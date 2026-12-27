@@ -42,71 +42,171 @@
   const ORDER = {needs_you: 0, working: 1, waiting_on: 2, stopped: 3, parked: 4};
 
   /* ---------- pixel bees ---------- */
-  const HUE = {coordinator:46};
-  function hsl2hex(h,s,l){ h=((h%360)+360)%360; s/=100; l/=100; const k=n=>(n+h/30)%12; const a=s*Math.min(l,1-l); const f=n=>l-a*Math.max(-1,Math.min(k(n)-3,Math.min(9-k(n),1))); return '#'+[f(0),f(8),f(4)].map(x=>Math.round(x*255).toString(16).padStart(2,'0')).join(''); }
-  const shiftHue=(h,target,amt)=>{ const d=((target-h+540)%360)-180; return h+d*amt; };
-  function ramp(n){ const h=hueOf(n); return {
-    spec: hsl2hex(shiftHue(h,55,0.28), 96, 90), hi: hsl2hex(shiftHue(h,55,0.18), 90, 74), mid: hsl2hex(h, 78, 60),
-    sh: hsl2hex(shiftHue(h,265,0.22), 58, 44), ol: hsl2hex(shiftHue(h,265,0.35), 42, 19),
-    skh: hsl2hex(shiftHue(h,265,0.15), 20, 30), sk: hsl2hex(shiftHue(h,265,0.3), 24, 18), skd: hsl2hex(shiftHue(h,265,0.45), 32, 10) }; }
-  const tcol = n => hsl2hex(hueOf(n), 78, 60);
-  const hueOf = n => HUE[n] ?? [12,150,262,330,196,228,96,28,290,175,350,60][hash(String(n))%12];
-  const hash = s => [...s].reduce((a,c)=>(a*31+c.charCodeAt(0))>>>0, 7);
-  const HEXD = (s => encodeURIComponent(s).replace(/'/g, '%27'))(`<svg xmlns='http://www.w3.org/2000/svg' width='28' height='24.25' viewBox='0 0 28 24.25'><path d='M14 0l12.12 7v14l-12.12 7L1.88 21V7z' fill='none' stroke='rgba(255,255,255,0.08)' stroke-width='1.2'/></svg>`);
-  // Tiles tint the host card color so they work in light and dark themes.
-  const tileTint = n => `color-mix(in srgb, ${tcol(n)} 22%, var(--sw-card, #fff))`;
-  const hexBG = n => n==='coordinator' ? `background:#1C1B22 url('data:image/svg+xml,${HEXD}')` : `background:${tileTint(n)}`;
+  // Each name keeps its hue across views. Within a palette, pixels run from
+  // the brightest glint (w) to the deepest shade (d). A stopped bee is muted.
+  const BEE_COLORS = {
+    gold: ['#fffbd7', '#ffe47d', '#ffc139', '#f18726', '#ac4b29', '#65313c'],
+    mint: ['#edfff1', '#a1ffd2', '#42e8b1', '#13b497', '#147486', '#21405a'],
+    iris: ['#fff0ff', '#e3bdff', '#ba87ff', '#9557e9', '#603db8', '#432d6a'],
+    rose: ['#fff0f4', '#ffbed7', '#ff7dab', '#ec4985', '#ac2d67', '#682744'],
+    sky: ['#edfdff', '#a4efff', '#61c8ff', '#428eef', '#4356bf', '#293966'],
+    amber: ['#fff5d9', '#ffcd8f', '#ff985e', '#ee5b3f', '#b1364b', '#6a2740'],
+    slate: ['#f1f6ff', '#c5d6f0', '#8ea5ca', '#6982af', '#46577b', '#303554'],
+    blue: ['#eef2ff', '#b9d2ff', '#799cff', '#5861ef', '#3e40aa', '#2c2b65'],
+    lime: ['#faffd5', '#dbfc8f', '#a6df51', '#61b64c', '#398363', '#224557'],
+    orchid: ['#fff0ff', '#f2b6ff', '#dd80fb', '#b84ee4', '#8034ac', '#532561'],
+    cyan: ['#efffff', '#a0fff9', '#38e9e4', '#20b3cb', '#246da3', '#274266'],
+    red: ['#fff5ed', '#ffb0b3', '#ff7076', '#ef475d', '#ad384d', '#712941'],
+    lemon: ['#fffde6', '#fff399', '#fce656', '#ffb437', '#bf6424', '#703833']
+  };
+  const WORKER_COLORS = ['amber', 'mint', 'iris', 'rose', 'sky', 'blue', 'lime', 'gold', 'orchid', 'cyan', 'red', 'lemon'];
+  const hash = s => [...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
+  const beeTone = (name, state) => state === 'stopped' ? 'slate' : name === 'coordinator'
+    ? 'gold' : WORKER_COLORS[hash(String(name)) % WORKER_COLORS.length];
+  const tcol = (name, state) => BEE_COLORS[beeTone(name, state)][2];
+  const tileStyle = (name, state) => {
+    const tint = name === 'coordinator' && state !== 'stopped' ? '#ffad47' : tcol(name, state);
+    return `background:color-mix(in srgb, ${tint} 21%, var(--sw-card, #fff))`;
+  };
 
-  function drawBee(cv, name, state, frame){
-    const W=22,H=18; cv.width=W; cv.height=H; const c=cv.getContext('2d'); c.imageSmoothingEnabled=false; c.clearRect(0,0,W,H);
-    const R=ramp(name), queen=name==='coordinator', landed=(state==='parked'||state==='landed'||state==='stopped'), asleep=state==='parked';
-    const P=(x,y,col)=>{ if(x<0||y<0||x>=W||y>=H) return; c.fillStyle=col; c.fillRect(x,y,1,1); };
-    const cx=11, cy=10.5, rx=7.3, ry=4.8;
-    const inside=(x,y)=>{ const nx=(x+0.5-cx)/rx, ny=(y+0.5-cy)/ry; return nx*nx+ny*ny<=1; };
-    let L=[-0.42,-0.62,0.66]; const Ln=Math.hypot(...L); L=L.map(v=>v/Ln);
-    const N4=[[1,0],[-1,0],[0,1],[0,-1]];
-    const rows=(spec)=>{ const pts=[]; spec.forEach(([y,x0,x1])=>{ for(let x=x0;x<=x1;x++) pts.push([x,y]); }); return pts; };
-    const drawWing=(pts, glint)=>{ const set=new Set(pts.map(p=>p.join(','))); pts.forEach(([x,y])=>{ const edge=N4.some(([dx,dy])=>!set.has((x+dx)+','+(y+dy))); P(x,y, edge?'rgba(140,160,192,0.9)':'rgba(255,255,255,0.72)'); });
-      if(glint){ const tl=pts.filter(([x,y])=>!N4.some(([dx,dy])=>!set.has((x+dx)+','+(y+dy)))).sort((a,b)=>(a[1]-b[1])||(a[0]-b[0])); if(tl[0]) P(tl[0][0],tl[0][1],'#FFFFFF'); } };
-    let back=null, front;
-    if(landed){ front=rows([[5,14,17],[6,13,18]]); }
-    else if(frame===0){ back=rows([[1,16,17],[2,16,18],[3,15,18],[4,15,17],[5,15,16]]); front=rows([[0,13,14],[1,12,15],[2,11,15],[3,11,14],[4,11,13],[5,11,12]]); }
-    else { back=rows([[3,16,18],[4,15,19],[5,16,18]]); front=rows([[3,13,16],[4,12,17],[5,12,17],[6,13,15]]); }
-    if(back) drawWing(back,false);
-    const stripe=(x,y)=>{ const ny=(y+0.5-cy)/ry; const u=x+0.5+1.15*ny*ny; return (u>10.6&&u<12.5)||(u>14.3&&u<16.1)||(u>17.9); };
-    for(let y=0;y<H;y++) for(let x=0;x<W;x++){
-      if(!inside(x,y)) continue;
-      const nx=(x+0.5-cx)/rx, ny=(y+0.5-cy)/ry, rr=Math.min(1,nx*nx+ny*ny), nz=Math.sqrt(1-rr);
-      const I=nx*L[0]+ny*L[1]+nz*L[2];
-      P(x,y, stripe(x,y) ? (I>0.80?R.skh : I>0.30?R.sk : R.skd) : (I>0.965?R.spec : I>0.78?R.hi : I>0.26?R.mid : R.sh));
-    }
-    for(let y=0;y<H;y++) for(let x=0;x<W;x++){
-      if(inside(x,y)) continue;
-      const nbs=N4.filter(([dx,dy])=>inside(x+dx,y+dy)); if(!nbs.length) continue;
-      const nx=(x+0.5-cx)/rx, ny=(y+0.5-cy)/ry, n=Math.hypot(nx,ny); const d=(nx/n)*L[0]+(ny/n)*L[1];
-      const nextToStripe=nbs.some(([dx,dy])=>stripe(x+dx,y+dy));
-      P(x,y, (d>0.5 && !nextToStripe) ? R.sh : R.ol);
-    }
-    // stinger
-    P(19,10,R.ol); P(20,10,R.ol);
-    // face
-    if(asleep){ P(6,10,R.ol); P(7,10,R.ol); }
-    else { P(6,9,'#FFFFFF'); P(7,9,R.skd); P(6,10,R.skd); P(7,10,R.skd); }
-    P(5,11,'rgba(255,128,150,0.55)'); P(4,11,'rgba(255,128,150,0.35)');
-    // antennae or crown
-    if(queen){ const g1='#F7CE5B', g2='#FFE9A6', g3='#C98A2B'; [[5,5],[6,5],[7,5],[8,5],[9,5]].forEach(([x,y])=>P(x,y,g1)); P(5,4,g2); P(7,4,g2); P(9,4,g2); P(7,3,g2); P(5,5,g3); P(9,5,g3); P(7,5,'#E4566A'); }
-    else { [[7,5],[6,4],[5,3]].forEach(([x,y])=>P(x,y,R.ol)); P(4,3,R.sk); [[9,5],[9,4],[9,3]].forEach(([x,y])=>P(x,y,R.ol)); P(8,2,R.sk); }
-    drawWing(front,true);
-    if(asleep){ const z='#8C90A6'; [[0,0],[1,0],[2,0],[3,0],[2,1],[1,2],[0,3],[1,3],[2,3],[3,3]].forEach(([x,y])=>P(x,y,z)); }
+  // Body colors are per worker. All bees share the outlines, cheeks, crown and wings.
+  function beeInk(tone) {
+    const [w, h, y, m, s, d] = BEE_COLORS[tone];
+    return {
+      w, h, y, m, s, d,
+      o: '#1b192f', b: '#30253e', k: '#463750', K: '#655676', i: '#0f1125', W: '#ffffff',
+      r: '#ff7685', p: '#ffabb0', e: '#953253', g: '#ffb234', a: '#fff4ae', j: '#ffdf54', f: '#b85324',
+      l: '#f0fcff', u: '#bcecff', v: '#77bce9', t: '#507cb9', n: '#3b4777',
+    };
   }
-  const spriteTag = (n, state) => `<span class="beebox" data-state="${esc(state||'working')}"><span class="beewrap" data-bee="${esc(n)}" data-state="${esc(state||'working')}"><canvas></canvas><canvas></canvas></span><i class="gsh"></i></span>`;
-  function paintSprites(el){ el.querySelectorAll('.beewrap').forEach(w=>{ const [a,b]=w.querySelectorAll('canvas'); drawBee(a, w.dataset.bee, w.dataset.state, 0); drawBee(b, w.dataset.bee, w.dataset.state, 1); }); }
 
-  // Board avatars: one still (landed) bee per name, drawn once and reused as an <img>.
-  const beeImgs = new Map();
-  function beeImg(n){
-    if(!beeImgs.has(n)){ const cv=document.createElement('canvas'); drawBee(cv, n, 'landed', 0); beeImgs.set(n, cv.toDataURL()); }
-    return beeImgs.get(n);
+  const BEE_WIDTH = 22, BEE_HEIGHT = 18;
+  function drawBee(ctx, ink, queen, state, wing, blink, frame, light) {
+    // A dot leaves the underlying layer untouched. Resting bees sit a pixel lower.
+    const sleep = state === 'parked', stop = state === 'stopped', wait = state === 'waiting_on';
+    const landed = state === 'landed', alert = state === 'needs_you';
+    const atRest = sleep || stop || landed;
+    function put(x, y, rows) {
+      rows.forEach((row, dy) => {
+        for (let dx = 0; dx < row.length; dx++) {
+          if (row[dx] === '.') continue;
+          ctx.fillStyle = ink[row[dx]];
+          ctx.fillRect(x + dx, y + dy, 1, 1);
+        }
+      });
+    }
+    const draw = (x, y, rows) => put(x, y + (atRest || wait ? 1 : 0), rows);
+
+    // Abdomen, head, feet and crown or antennae.
+    draw(7, 5, [
+      '...oooooooo',
+      '.ooyyKKyhhKoo',
+      'oyyykKhyhhkyo',
+      'oyymkkyyhKkyyo',
+      'oyymbbhyybbymo',
+      'oymmbbyyybbmooo',
+      'oymmbbmymbbmo',
+      'omssbbmmmbso',
+      '.ossbbsssbo',
+      '..oooooooo',
+    ]);
+    draw(1, 5, [
+      '....oooooo',
+      '..oowhhhhyo',
+      '.owwhhyyyymo',
+      '.ohhyyyyyymo',
+      'ohhyyyyyyyymo',
+      'ohyyyyyyyyymo',
+      'oyyyyyyyyyymo',
+      '.oyyyyyyyymso',
+      '.omyyyyyymso',
+      '..osmmmmmso',
+      '....oooooo',
+    ]);
+    if (!sleep) draw(5, 15, atRest ? ['oooooo....oo', 'oo..oo....oo'] : ['oooooo..oo', '.o..o....']);
+    if (queen) draw(2, 0, ['...ojo...', 'oo.oao.oo', 'oaojjjoao', 'ojjjajjjo', '.oggrggo.', '.offeffo.']);
+    else draw(3, 2, ['oo....oo', 'oh...oho', '..K..K..', '..oooo..']);
+
+    if (atRest) {
+      draw(12, 5, ['..nnnnn..', '.nWlluun.', 'nluuuvvun', '.nttvvvtn', '...nnnnn.']);
+    } else if (wing === 0) {
+      draw(10, 0, ['..nnn..', '.nllvn.', '.nlWuvn', '.nluuvn', '..nvutn', '...ntvn', '....nnn']);
+      draw(13, 1, ['...nnnn.', '..nlWlun', '.nlWluln', 'nlluuuvn', 'nuuvvtn.', 'nvttnn..', '.nnn....']);
+    } else if (wing === 1) {
+      draw(11, 1, ['..nnn...', '.nlWuno.', '.nlluvn.', '.nluvtn.', '..nvvn..', '...nn...']);
+      draw(13, 3, ['...nnnn.', '.nnlWlun', 'nlWluuvn', 'nuuuvtn.', 'nvttnn..', '.nnn....']);
+    } else {
+      draw(12, 3, ['..nnnn.', '.nluuvn', 'nluuvtn', 'nvttnn.', '.nnn...']);
+      draw(13, 5, ['..nnnnnn.', 'nnlWlluvn', 'nluuuvvtn', 'nvtttnnn.', '.nnnn....']);
+    }
+
+    if (sleep || blink) draw(3, 10, ['i.......i', '.ii...ii.']);
+    else if (stop) draw(3, 9, ['i.i...i.i', '.i.....i.', 'i.i...i.i']);
+    else if (landed) draw(3, 9, ['.i.....i.', 'i.i...i.i']);
+    else if (wait) draw(4, 8, ['ii...ii', 'iW...iW', 'ii...ii']);
+    else draw(4, 9, ['Wi...Wi', 'ii...ii', 'ii...ii']);
+    draw(3, 12, ['pr.....rp']);
+    if (alert) draw(7, 12, ['i', 'e']);
+    else if (stop || sleep) draw(7, 12, ['b']);
+    else if (wait) draw(7, 11, ['i']);
+    else draw(6, 12, ['i.i', '.i.']);
+
+    // Keep the marks legible against both light and dark tiles.
+    if (wait && !queen) {
+      const litDot = Math.floor(frame * 210 / 360) % 4; // 210 ms wing frames, 360 ms per dot
+      for (let i = 0; i < 3; i++) {
+        const active = litDot === i;
+        put(3 * i, 0, light ? (active ? ['ss', 'dd'] : ['yy', 'mm']) : (active ? ['wh', 'hy'] : ['ym', 'ms']));
+      }
+    }
+    if (alert) put(0, 0, light ? ['ff', 'mm', 'mm', 'ff', '..', 'ff'] : ['gg', 'aj', 'jj', 'gg', '..', 'gg']);
+    if (sleep) put(15, frame, light ? ['ntttt', '...t.', '..t..', '.t...', 'ttttn'] : ['ullll', '...l.', '..l..', '.l...', 'llllu']);
+    if (stop) put(15, 0, light ? ['mm.mm', 'ms.ms', 'ss.ss', 'dd.dd'] : ['hy.hy', 'yy.yy', 'mm.mm', 'ms.ms']);
+  }
+
+  // One sheet per appearance, shared across names and renders. Columns are wing
+  // poses (or a drifting Z). Flying bees have a second row for the blink.
+  const beeSheets = new Map();
+  function beeSheet(name, state) {
+    const tone = beeTone(name, state), queen = name === 'coordinator';
+    const light = document.documentElement.dataset.theme !== 'dark' && state !== 'landed' && state !== 'working';
+    const key = [tone, queen, state, light].join(':');
+    if (beeSheets.has(key)) return beeSheets.get(key);
+    const flying = state === 'working' || state === 'needs_you' || state === 'waiting_on';
+    const wings = state === 'waiting_on' ? [2, 2, 2, 2, 1, 0, 1, 2] :
+      flying ? [0, 1, 2, 1] : state === 'parked' ? [0, 0] : [0];
+    const canvas = document.createElement('canvas');
+    canvas.width = BEE_WIDTH * wings.length;
+    canvas.height = BEE_HEIGHT * (flying ? 2 : 1);
+    const ctx = canvas.getContext('2d'), ink = beeInk(tone);
+    wings.forEach((wing, frame) => {
+      for (let row = 0; row < (flying ? 2 : 1); row++) {
+        ctx.setTransform(1, 0, 0, 1, frame * BEE_WIDTH, row * BEE_HEIGHT);
+        drawBee(ctx, ink, queen, state, wing, row === 1, frame, light);
+      }
+    });
+    const sheet = {src: canvas.toDataURL(), frames: wings.length, rows: flying ? 2 : 1};
+    beeSheets.set(key, sheet);
+    return sheet;
+  }
+
+  const beeImg = name => beeSheet(name, 'landed').src;
+  function spriteTag(name, state) {
+    return `<span class="beebox${name === 'coordinator' ? ' queen' : ''}" data-bee="${esc(name)}" data-state="${esc(state || 'working')}" aria-hidden="true"><img alt=""></span>`;
+  }
+  function paintSprites(el) {
+    el.querySelectorAll('.beebox').forEach(box => {
+      const {bee, state} = box.dataset;
+      const sheet = beeSheet(bee, state);
+      box.style.setProperty('--frames', sheet.frames);
+      box.style.setProperty('--rows', sheet.rows);
+      box.style.setProperty('--phase', `-${(hash(bee) * 439) % 4060}ms`);
+      box.firstElementChild.src = sheet.src;
+    });
+  }
+  // Host themes can change without a new board snapshot.
+  if (window.MutationObserver) {
+    new MutationObserver(() => paintSprites(document)).observe(document.documentElement, {attributeFilter: ['data-theme']});
   }
 
   // Nudge each bee onto the device pixel grid so the sprites stay crisp. Reads
@@ -163,7 +263,7 @@
     const extra = Math.max(0, (owners||[]).length - list.length);
     return `<span class="o2-wchips">${list.map(n=>{
       const m = sc && sc.members && sc.members[n];
-      const st = (sc && !sc.finished && m && !m.killed && m.status==='working') ? 'working' : 'landed';
+      const st = m && !sc.finished && !m.killed ? m.status : 'landed';
       return `<span class="o2-wchip bee" title="@${esc(n)}">${spriteTag(n, st)}<span>${esc(n)}</span></span>`;
     }).join('')}${extra>0?`<span class="o2-wchip more">+${extra}</span>`:''}</span>`;
   }
@@ -528,7 +628,7 @@
     const leftBeeTile = (n, x) => {
       const st = sc.finished || x.killed ? '' : x.status;
       const dot = (st==='working' || st==='needs_you' || st==='waiting_on' || st==='stopped') ? `<i class="o2-mavd ${st}" aria-hidden="true"></i>` : '';
-      return `<span class="o2-mav bee" style="${hexBG(n)}" aria-hidden="true">${spriteTag(n, x.killed?'landed':(sc.finished?'landed':x.status))}${dot}</span>`;
+      return `<span class="o2-mav bee" style="${tileStyle(n, st)}" aria-hidden="true">${spriteTag(n, st || 'landed')}${dot}</span>`;
     };
 
     const showCompletedTeam = sc.finished && liveWorkers.length === 0 && retiredWorkers.length > 0;
@@ -636,8 +736,8 @@
     const Y = [30, 78, 126];
     const path = (y,i) => `<path id="o2-onb-p${i}" d="M84 78 C150 78 160 ${y} 226 ${y}"/>`;
     const dot = (i, fill, back, begin) => `<circle r="3" fill="${fill}" opacity="0"><animateMotion dur="2.4s" begin="${begin}s" repeatCount="indefinite" keyPoints="${back?'1;0':'0;1'}" keyTimes="0;1" calcMode="linear"><mpath href="#o2-onb-p${i}"/></animateMotion><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="2.4s" begin="${begin}s" repeatCount="indefinite"/></circle>`;
-    const bee = (n, cls, style) => `<span class="o2-mav bee ${cls}" style="${hexBG(n)};${style}">${spriteTag(n,'working')}</span>`;
-    const icon = n => `<span class="o2-onb-i" style="${hexBG(n)}"><img src="${beeImg(n)}" alt="" width="22" height="18"></span>`;
+    const bee = (n, cls, style) => `<span class="o2-mav bee ${cls}" style="${tileStyle(n)};${style}">${spriteTag(n,'working')}</span>`;
+    const icon = n => `<span class="o2-onb-i" style="${tileStyle(n)}"><img src="${beeImg(n)}" alt="" width="22" height="18"></span>`;
     return `<section class="o2-onb" data-testid="colony-onboarding">
       <div class="o2-onb-stage" aria-hidden="true">
         <svg class="o2-onb-paths" viewBox="0 0 320 156" width="320" height="156">
@@ -678,8 +778,10 @@
     const running=G('running');
 
     const M = n => sc.members[n] || {status:'parked', now:''};
-    const art = (n) => { const x=M(n); return spriteTag(n, x.killed ? 'landed' : (sc.finished?'landed':x.status)); };
-    const tile = (n, cls) => `<span class="o2-tile ${cls||''} bees" style="${hexBG(n)}">${art(n)}</span>`;
+    const tile = (n, cls) => {
+      const x = M(n), st = x.killed || sc.finished ? 'landed' : x.status;
+      return `<span class="o2-tile ${cls||''} bees" style="${tileStyle(n, st)}">${spriteTag(n, st)}</span>`;
+    };
 
     // The team (Bees only, no style picker)
     const lead = M('coordinator');
@@ -1259,6 +1361,16 @@
     return {st: out, done: n => out[n] && (out[n].st === 'retired' || (fin[n] != null && fin[n] <= i)), beam: i >= 0 ? P[i] : null};
   }
 
+  function hiveBeeState(status, member, finished, seq) {
+    if (status === 'needs') return 'needs_you';
+    if (status === 'wait') return 'waiting_on';
+    if (status === 'working') return 'working';
+    // A live interruption should not change an earlier frame of a replay.
+    if (seq == null && !finished && !member.killed && member.status === 'stopped') return 'stopped';
+    if (status === 'idle' && (!finished || seq != null)) return 'parked';
+    return 'landed';
+  }
+
   // The cells around the coordinator: one per thread (plus Other for workers
   // outside every thread), or one per state when the colony has no threads.
   function hiveCells(sc, hs) {
@@ -1388,9 +1500,13 @@
       lines.forEach((l, j) => { textSvg += `<text class="hv-t" x="${x.toFixed(1)}" y="${(ty + j * 14).toFixed(1)}">${esc(l)}</text>`; });
       textSvg += `<text class="hv-n" x="${x.toFixed(1)}" y="${(ty + lines.length * 14).toFixed(1)}">${c.count ?? `${c.done}/${c.total}`}</text>`;
       const per = Math.max(2, Math.min(3, Math.floor(1.6 * R / 50))), cap = per * 2, show = born.length > cap ? born.slice(0, cap - 1) : born;
-      const sw = Math.min(58, 1.66 * R / per), rows = show.length > per ? [show.slice(0, per), show.slice(per)] : [show], rg = names ? 54 : 40;
-      const top = ty + lines.length * 14 + 8, bot = y + K * R - (names ? 16 : 6), y0 = (top + bot) / 2 - (rows.length - 1) * rg / 2 - (names ? 6 : 0);
-      rows.forEach((rw, ri) => rw.forEach((n, j) => { pos[n] = {x: x + (j - (rw.length - 1) / 2) * sw, y: y0 + ri * rg, size: 'm'}; }));
+      const sw = Math.min(58, 1.66 * R / per), rows = show.length > per ? [show.slice(0, per), show.slice(per)] : [show];
+      // Leave room for antennae and status marks below the count in narrow cells.
+      const top = ty + lines.length * 14 + 8, bot = y + K * R - (names ? 16 : 6);
+      const compact = rows.length > 1 && bot - top < (names ? 90 : 76);
+      const rg = compact ? (names ? 34 : 24) : (names ? 54 : 40);
+      const y0 = (top + bot) / 2 - (rows.length - 1) * rg / 2 - (names && !compact ? 6 : 0);
+      rows.forEach((rw, ri) => rw.forEach((n, j) => { pos[n] = {x: x + (j - (rw.length - 1) / 2) * sw, y: y0 + ri * rg, size: compact ? 'xs' : 'm'}; }));
       if (show.length < born.length) { const lr = rows[rows.length - 1], px = x + ((lr.length + 1) / 2) * sw - sw / 2 + 4, py = y0 + (rows.length - 1) * rg;
         textSvg += `<text class="hv-n" x="${px.toFixed(1)}" y="${(py + 4).toFixed(1)}">+${born.length - show.length}</text>`;
         born.slice(show.length).forEach(n => { pos[n] = {x: px, y: py, size: 'xs'}; tucked.add(n); }); } });
@@ -1455,8 +1571,13 @@
       if (!b) { b = document.createElement('button'); b.type = 'button'; b.className = 'hv-bee'; b.dataset.n = n;
         b.innerHTML = `${spriteTag(n, 'landed')}<i class="hv-dot"></i><span class="hv-nm">${esc(n)}</span>`; layer.appendChild(b); }
       have.delete(n);
-      const queen = n === 'coordinator', art = s.st === 'working' ? 'working' : s.st === 'wait' ? 'waiting_on' : 'landed', size = pos[n].size;
-      if (b.dataset.art !== art) { b.dataset.art = art; b.querySelectorAll('.beebox, .beewrap').forEach(e => { e.dataset.state = art; }); paintSprites(b); }
+      const queen = n === 'coordinator', size = pos[n].size;
+      const art = hiveBeeState(s.st, x, sc.finished, seq);
+      if (b.dataset.art !== art) {
+        b.dataset.art = art;
+        b.querySelector('.beebox').dataset.state = art;
+        paintSprites(b);
+      }
       b.className = `hv-bee ${s.st} sz-${size}${queen ? ' q' : ''}${hl && n === hl ? ' match' : ''}`;
       b.tabIndex = s.st === 'unborn' ? -1 : 0; b.setAttribute('aria-hidden', String(s.st === 'unborn'));
       const [w, h] = {q: [66, 54], m: [44, 36], xs: [22, 18]}[size];
@@ -1550,7 +1671,7 @@
     // Board avatar: the member's bee on its tile color (the coordinator wears the crown).
     avatarHtml(name) {
       const n = name === (window.ColonyHive.leadName || 'coordinator') ? 'coordinator' : String(name || '?');
-      return `<span class="msg-av bee" style="${hexBG(n)}" aria-hidden="true"><img src="${beeImg(n)}" alt="" width="22" height="18"></span>`;
+      return `<span class="msg-av bee" style="${tileStyle(n)}" aria-hidden="true"><img src="${beeImg(n)}" alt="" width="22" height="18"></span>`;
     },
     // The member's still bee as an image URL, for the mention graph's nodes.
     beeSrc(name) { return beeImg(name === (window.ColonyHive.leadName || 'coordinator') ? 'coordinator' : String(name || '?')); },

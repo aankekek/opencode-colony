@@ -773,9 +773,7 @@ code.seq-ref-only { padding: 0; background: none; }
   animation: rise 0.3s ease-out;
 }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
-.empty-icon { width: 56px; height: 56px; margin-bottom: 10px; }
-.empty-icon .links line { stroke: var(--sw-fg-faint); stroke-width: 2; stroke-dasharray: 3 4; stroke-linecap: round; }
-.empty-icon .node { fill: var(--sw-bg); stroke: var(--sw-fg-faint); stroke-width: 2; }
+.empty-icon { margin: 4px 0 14px; image-rendering: pixelated; }
 .empty-title { margin: 0; font-size: var(--text-base); font-weight: 600; color: var(--sw-fg); }
 .empty-body { margin: 0; font-size: var(--text-sm); line-height: 1.55; color: var(--sw-fg-muted); }
 .empty-body code { color: var(--sw-fg); white-space: nowrap; }

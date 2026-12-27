@@ -333,6 +333,69 @@ describe("board snapshot contract", () => {
     }
   });
 
+  test("pixel bees share sprite sheets, adapt their marks to the theme and keep feed avatars still", () => {
+    const hive = readFileSync(new URL("../assets/colony_board/hive.js", import.meta.url), "utf8");
+    const states = ["working", "waiting_on", "needs_you", "parked", "stopped", "landed"];
+    const boxes = states.map((state) => ({
+      dataset: { bee: "worker-a", state },
+      style: { setProperty() {} },
+      firstElementChild: { src: "" },
+    }));
+    const root = { dataset: { theme: "light" } };
+    let repaint!: () => void;
+    class ThemeObserver {
+      constructor(callback: () => void) { repaint = callback; }
+      observe() {}
+    }
+    // Record the actual pixels for each sheet without requiring a canvas dependency.
+    const sheets: Array<{ width: number; height: number; pixels: string[] }> = [];
+    function makeCanvas() {
+      let left = 0, top = 0;
+      const pixels: string[] = [];
+      const canvas = {
+        width: 0, height: 0,
+        getContext: () => ({
+          fillStyle: "",
+          setTransform(_a: number, _b: number, _c: number, _d: number, x: number, y: number) {
+            left = x;
+            top = y;
+          },
+          fillRect(x: number, y: number) {
+            if (x < 0 || x >= 22 || y < 0 || y >= 18) throw new Error("Pixel outside its bee frame");
+            pixels[(top + y) * canvas.width + left + x] = this.fillStyle;
+          },
+        }),
+        toDataURL() {
+          return String(sheets.push({ width: canvas.width, height: canvas.height, pixels }) - 1);
+        },
+      };
+      return canvas;
+    }
+    const host: any = { addEventListener() {}, MutationObserver: ThemeObserver };
+    vm.runInNewContext(hive, {
+      window: host,
+      document: { documentElement: root, createElement: makeCanvas, querySelectorAll: () => boxes },
+      MutationObserver: ThemeObserver,
+      ResizeObserver: class {},
+    });
+    repaint();
+    const rendered = () => boxes.map((box) => sheets[Number(box.firstElementChild.src)]);
+    const light = rendered();
+    expect(light.map(({ width, height }) => [width, height])).toEqual([
+      [88, 36], [176, 36], [88, 36], [44, 18], [22, 18], [22, 18],
+    ]);
+    expect(sheets[Number(host.ColonyHive.beeSrc("worker-a"))]).toBe(light[5]);
+    host.ColonyHive.leadName = "lead";
+    expect(host.ColonyHive.beeSrc("lead")).toBe(host.ColonyHive.beeSrc("coordinator"));
+    expect(host.ColonyHive.beeSrc("lead")).not.toBe(host.ColonyHive.beeSrc("worker-a"));
+    root.dataset.theme = "dark";
+    repaint();
+    const dark = rendered();
+    expect(dark[0]).toBe(light[0]);
+    expect(dark[5]).toBe(light[5]);
+    for (const i of [1, 2, 3, 4]) expect(dark[i].pixels).not.toEqual(light[i].pixels);
+  });
+
   test("progress reel frames use authenticated fetch blobs and keep tokens out of frame URLs", async () => {
     const hive = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "assets", "colony_board", "hive.js"), "utf8");
     expect(hive).toContain("window.fetch(url)");

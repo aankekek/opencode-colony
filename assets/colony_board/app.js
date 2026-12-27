@@ -654,6 +654,8 @@
       snap.raw = state.rawCache;
     }
     state.snap = snap;
+    // The feed can render before Overview or Members has resolved a custom coordinator name.
+    if (window.ColonyHive) window.ColonyHive.leadName = (snap.members || []).find(m => m.role === 'coordinator')?.name || 'coordinator';
     setLive(true);
     // Seqs this conversation's member does not see (channels only).
     state.unseen = Array.isArray(snap.unseen) ? new Set(snap.unseen) : null;

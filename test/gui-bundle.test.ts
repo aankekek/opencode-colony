@@ -933,7 +933,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       };
       const titlebarItem = harness.titlebarItems[0]!;
 
-      // The titlebar keeps the honeycomb while the composer reflects live activity.
+      // The titlebar uses the hive while the composer reflects live activity.
       const titlebar = titlebarItem.show();
       expect(titlebar).toBeDefined();
       expect(titlebar.icon).toBe("colony");

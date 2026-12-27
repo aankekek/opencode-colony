@@ -291,6 +291,7 @@ describe("board-server", () => {
         ["/styles.css", "text/css"],
         ["/hive.css", "text/css"],
         ["/hive.js", "application/javascript"],
+        ["/colony.svg", "image/svg+xml"],
         ["/app.js", "application/javascript"],
         ["/gif.js", "application/javascript"],
       ]) {
