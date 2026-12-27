@@ -295,7 +295,8 @@ function listColonyWorktrees(workspaceRoot: string, runtimeDataDir: string): Arr
       continue;
     }
     if (line.startsWith("worktree ")) {
-      curPath = line.slice("worktree ".length).trim();
+      // Git for Windows reports forward-slash paths; normalize to native form.
+      curPath = resolve(line.slice("worktree ".length).trim());
     } else if (line.startsWith("branch ")) {
       curBranch = line.slice("branch ".length).trim();
     }

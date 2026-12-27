@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   buildUninstallPlan,
@@ -222,8 +222,10 @@ describe("Colony Uninstall Checklist & Complete Removal", () => {
 
       const plan = buildUninstallPlan({ workspaceRoot, homeDir, pluginRoot: workspaceRoot, tempDir: root, globalConfigDirs: [] });
       const initialHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: workspaceRoot, encoding: "utf8" }).trim();
+      // Windows may hand us an 8.3 short temp root; git stores the long path.
+      const expectedColonyWorktree = resolve(realpathSync.native(colonyWorktree));
       const gitItems = plan.categories.find((c) => c.id === "gitWorktreesAndBranches")!.items;
-      expect(gitItems.filter((i) => i.kind === "git-worktree").map((i) => i.path)).toEqual([colonyWorktree]);
+      expect(gitItems.filter((i) => i.kind === "git-worktree").map((i) => i.path)).toEqual([expectedColonyWorktree]);
       const result = await executeUninstallPlan(plan, { gitWorktreesAndBranches: true });
       expect(existsSync(colonyWorktree)).toBe(false);
       expect(existsSync(workspaceRoot)).toBe(true);
@@ -231,7 +233,7 @@ describe("Colony Uninstall Checklist & Complete Removal", () => {
       expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: workspaceRoot, encoding: "utf8" }).trim()).toBe(initialHead);
       expect(existsSync(externalWorktree)).toBe(true);
       expect(readFileSync(join(externalWorktree, "keep.txt"), "utf8")).toBe("preserve\n");
-      expect(result.removed).toContain(colonyWorktree);
+      expect(result.removed).toContain(expectedColonyWorktree);
     } finally {
       rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     }
