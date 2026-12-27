@@ -2489,6 +2489,75 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
     }
   });
 
+  test("channel references with # normalize for subscription, posting, reading, and archive", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-channel-normalize-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "board.db");
+    mkdirSync(repoDir, { recursive: true });
+    const { ctx, tools } = createHarness(repoDir, dbPath);
+    const cleanup = await colonyRuntimePlugin.setup(ctx);
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const readTool = tools.get("read_board");
+      await colonyTool.execute({ action: "add", name: "bootstrap", brief: "start colony" }, { sessionID: "sess_coord" });
+      const created = JSON.parse(
+        (await colonyTool.execute({ action: "channel", op: "create", channel: "#Backend" }, { sessionID: "sess_coord" })).content,
+      );
+      if (!created.ok) throw new Error(JSON.stringify(created));
+      expect(created.channel.name).toBe("backend");
+
+      const added = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "channel-worker", brief: "work", channels: ["#backend"] }, { sessionID: "sess_coord" })).content,
+      );
+      expect(added.ok).toBe(true);
+      const workerSession = added.spawned[0].session_id as string;
+
+      const subscribed = JSON.parse(
+        (await colonyTool.execute({ action: "channel", op: "subscribe", channel: "#Backend", name: "channel-worker" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(subscribed.channels).toContain("backend");
+      const unsubscribed = JSON.parse(
+        (await colonyTool.execute({ action: "channel", op: "unsubscribe", channel: "#BACKEND", name: "channel-worker" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(unsubscribed.channels).not.toContain("backend");
+      await colonyTool.execute({ action: "channel", op: "subscribe", channel: "#backend", name: "channel-worker" }, { sessionID: "sess_coord" });
+
+      const coordinatorPost = JSON.parse(
+        (await postTool.execute({ channel: "#backend", text: "coordinator backend post" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(coordinatorPost.channel).toBe("backend");
+      const workerPost = JSON.parse(
+        (await postTool.execute({ channel: "#Backend", text: "worker backend post" }, { sessionID: workerSession })).content,
+      );
+      expect(workerPost.channel).toBe("backend");
+
+      const workerRead = JSON.parse((await readTool.execute({ channel: "#backend", since: 0 }, { sessionID: workerSession })).content);
+      const backendTexts = workerRead.posts.filter((post: any) => post.channel === "backend").map((post: any) => post.text);
+      expect(backendTexts).toContain("coordinator backend post");
+      expect(backendTexts).toContain("worker backend post");
+      const invalidRead = JSON.parse((await readTool.execute({ channel: "#" }, { sessionID: "sess_coord" })).content);
+      expect(invalidRead.ok).toBe(false);
+      expect(invalidRead.error).toContain("Invalid channel name");
+
+      const archived = JSON.parse(
+        (await colonyTool.execute({ action: "channel", op: "archive", channel: "#Backend" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(archived.ok).toBe(true);
+      expect(archived.archived).toBe("backend");
+      const rejectedPost = JSON.parse(
+        (await postTool.execute({ channel: "#backend", text: "after archive" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(rejectedPost.ok).toBe(false);
+      expect(rejectedPost.error).toContain("archived");
+    } finally {
+      await cleanup?.();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
   test("Z3: post_message returns warnings for unknown and archived @#channel mentions", async () => {
     const root = mkdtempSync(join(tmpdir(), "colony-chanwarn-"));
     const repoDir = join(root, "repo");

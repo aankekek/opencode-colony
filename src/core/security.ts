@@ -55,6 +55,15 @@ export function validateChannelName(raw: string): string {
   return cleaned;
 }
 
+/** Normalize a channel reference without applying channel creation rules. */
+export function normalizeChannelName(raw: string): string {
+  const cleaned = raw.trim().replace(/^#+/, "").toLowerCase();
+  if (!cleaned) {
+    throw new Error(`Invalid channel name: "${raw}"`);
+  }
+  return cleaned;
+}
+
 export function normalizeHandle(raw: string): string {
   const cleaned = raw
     .trim()

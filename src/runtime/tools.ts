@@ -5,7 +5,7 @@ import { formatModelSpec, isModelSpecInCatalog, listAvailableModels } from "../c
 import { hasFreshVerifierPass } from "./monitor.js";
 import { parseVerifierVerdict } from "../core/verdict.js";
 import type { ColonyChangedEvent } from "../bridge/rpc.js";
-import { normalizeHandle, validateMemberName } from "../core/security.js";
+import { normalizeChannelName, normalizeHandle, validateMemberName } from "../core/security.js";
 import type {
   BoardPostRow,
   MemberRole,
@@ -346,7 +346,7 @@ export async function registerColonyTools(
               for (const rawCh of input.channels as unknown[]) {
                 let cleanCh: string;
                 try {
-                  cleanCh = normalizeHandle(String(rawCh));
+                  cleanCh = normalizeChannelName(String(rawCh));
                 } catch {
                   return toolJson({ ok: false, error: `Invalid channel "${String(rawCh)}".` });
                 }
@@ -362,6 +362,13 @@ export async function registerColonyTools(
             }
             if (effectiveWorkspace === undefined) {
               effectiveWorkspace = caller.workspace_mode;
+            }
+          }
+          if (effectiveChannels !== undefined) {
+            try {
+              effectiveChannels = effectiveChannels.map((channel) => normalizeChannelName(String(channel)));
+            } catch (err) {
+              return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
             }
           }
           if (input.n !== undefined && (typeof input.n !== "number" || !Number.isInteger(input.n) || input.n < 1)) {
@@ -798,23 +805,25 @@ export async function registerColonyTools(
               if (caller.role !== "coordinator") {
                 return toolJson({ ok: false, error: "Only @coordinator may archive channels." });
               }
-              db.archiveChannel(caller.colony_id, chName);
-              return toolJson({ ok: true, archived: chName });
+              const canonicalChannelName = normalizeChannelName(chName);
+              db.archiveChannel(caller.colony_id, canonicalChannelName);
+              return toolJson({ ok: true, archived: canonicalChannelName });
             }
             if (op === "subscribe" || op === "unsubscribe") {
               const targetName = String(input.name ?? caller.name);
               const target = db.getMemberByName(caller.colony_id, targetName);
               if (!target) return toolJson({ ok: false, error: `Member "${targetName}" not found.` });
+              const canonicalChannelName = normalizeChannelName(chName);
               if (op === "subscribe") {
                 if (caller.role !== "coordinator") {
                   return toolJson({ ok: false, error: "Only @coordinator may subscribe members to channels." });
                 }
-                db.subscribeMemberToChannel(caller.colony_id, chName, target.id);
+                db.subscribeMemberToChannel(caller.colony_id, canonicalChannelName, target.id);
               } else {
                 if (caller.role !== "coordinator" && target.id !== caller.id) {
                   return toolJson({ ok: false, error: `Only @coordinator or @${target.name} may unsubscribe @${target.name}.` });
                 }
-                db.unsubscribeMemberFromChannel(caller.colony_id, chName, target.id);
+                db.unsubscribeMemberFromChannel(caller.colony_id, canonicalChannelName, target.id);
               }
               return toolJson({ ok: true, member: target.name, channels: db.getMemberChannels(caller.colony_id, target.id) });
             }
@@ -1127,20 +1136,24 @@ export async function registerColonyTools(
 
         // Medium 6: Channel isolation on read_board
         let filter: string[] | "*";
-        if (isGlobal) {
-          filter = input.channel === "*" || !input.channel ? "*" : [normalizeHandle(input.channel)];
-        } else {
-          if (input.channel === "*") {
-            filter = myChannels;
-          } else if (input.channel) {
-            const reqChan = normalizeHandle(input.channel);
-            if (!myChannels.includes(reqChan)) {
-              return toolJson({ ok: false, error: `Member @${caller.name} is not subscribed to channel "#${reqChan}".` });
-            }
-            filter = [reqChan];
+        try {
+          if (isGlobal) {
+            filter = input.channel === "*" || !input.channel ? "*" : [normalizeChannelName(input.channel)];
           } else {
-            filter = myChannels;
+            if (input.channel === "*") {
+              filter = myChannels;
+            } else if (input.channel) {
+              const reqChan = normalizeChannelName(input.channel);
+              if (!myChannels.includes(reqChan)) {
+                return toolJson({ ok: false, error: `Member @${caller.name} is not subscribed to channel "#${reqChan}".` });
+              }
+              filter = [reqChan];
+            } else {
+              filter = myChannels;
+            }
           }
+        } catch (err) {
+          return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
         }
 
         if (input.seqs !== undefined) {

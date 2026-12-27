@@ -18,6 +18,7 @@ import type {
 } from "../types.js";
 import {
   globsPotentiallyOverlap,
+  normalizeChannelName,
   normalizeHandle,
   validateAndNormalizeGlob,
   validateChannelName,
@@ -343,6 +344,7 @@ export class ColonyBoardDB {
 
   getChannel(colonyId: string, name: string): ChannelRow | undefined {
     const lookup = name.trim().replace(/^#+/, "").toLowerCase();
+    if (!lookup) return undefined;
     return this.db
       .prepare(`SELECT * FROM channels WHERE colony_id = ? AND name = ?`)
       .get(colonyId, lookup) as ChannelRow | undefined;
@@ -362,13 +364,13 @@ export class ColonyBoardDB {
   }
 
   archiveChannel(colonyId: string, name: string) {
-    const clean = normalizeHandle(name);
+    const clean = normalizeChannelName(name);
     if (clean === "main") throw new Error(`Cannot archive 'main' channel.`);
     this.db.prepare(`UPDATE channels SET archived = 1 WHERE colony_id = ? AND name = ?`).run(colonyId, clean);
   }
 
   subscribeMemberToChannel(colonyId: string, channelName: string, memberId: string) {
-    const clean = normalizeHandle(channelName);
+    const clean = normalizeChannelName(channelName);
     const ch = this.getChannel(colonyId, clean);
     if (!ch) throw new Error(`Channel "#${clean}" does not exist.`);
     if (ch.archived) throw new Error(`Cannot subscribe to archived channel "#${clean}".`);
@@ -378,7 +380,7 @@ export class ColonyBoardDB {
   }
 
   unsubscribeMemberFromChannel(colonyId: string, channelName: string, memberId: string) {
-    const clean = normalizeHandle(channelName);
+    const clean = normalizeChannelName(channelName);
     if (clean === "main") throw new Error(`Cannot unsubscribe from 'main'.`);
     this.db
       .prepare(`DELETE FROM channel_members WHERE colony_id = ? AND channel_name = ? AND member_id = ?`)
@@ -396,7 +398,7 @@ export class ColonyBoardDB {
   getChannelSubscriberIds(colonyId: string, channelName: string): string[] {
     const rows = this.db
       .prepare(`SELECT member_id FROM channel_members WHERE colony_id = ? AND channel_name = ?`)
-      .all(colonyId, normalizeHandle(channelName)) as Array<{ member_id: string }>;
+      .all(colonyId, normalizeChannelName(channelName)) as Array<{ member_id: string }>;
     return rows.map((r) => r.member_id);
   }
 
@@ -454,7 +456,7 @@ export class ColonyBoardDB {
         );
 
       for (const ch of args.channels ?? []) {
-        const clean = normalizeHandle(ch);
+        const clean = normalizeChannelName(ch);
         if (clean !== "main") {
           this.subscribeMemberToChannel(args.colonyId, clean, id);
         }

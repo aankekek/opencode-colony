@@ -8,6 +8,7 @@ import {
   extractTargetPaths,
   globsPotentiallyOverlap,
   pathMatchesGlob,
+  normalizeChannelName,
   resolveSafeWorkspacePath,
   tightenEffect,
   validateAndNormalizeGlob,
@@ -41,6 +42,12 @@ const symlinkSupport = (() => {
 
 
 describe("security & path/glob validation", () => {
+  test("normalizeChannelName strips channel markers and rejects empty names", () => {
+    expect(normalizeChannelName("#Backend")).toBe("backend");
+    expect(normalizeChannelName("###ops-1")).toBe("ops-1");
+    expect(() => normalizeChannelName("#")).toThrow('Invalid channel name: "#"');
+  });
+
   test("validateMemberName enforces Antigravity rules", () => {
     expect(validateMemberName("@Parser")).toBe("parser");
     expect(validateMemberName("worker_1-a")).toBe("worker_1-a");

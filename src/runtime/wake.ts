@@ -461,14 +461,15 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     const ch = db.getChannel(colonyId, channel);
     if (!ch) throw new Error(`Unknown channel "#${channel}".`);
     if (ch.archived) throw new Error(`Channel "#${channel}" is archived.`);
+    const canonicalChannel = ch.name;
 
     // Medium 6: Channel isolation check on postToBoard
     const author = db.getMemberByName(colonyId, authorName);
     if (author) {
       const isGlobal = author.role === "coordinator" || author.role === "monitor" || author.role === "narrator";
-      if (!isGlobal && channel !== "main") {
+      if (!isGlobal && canonicalChannel !== "main") {
         const authorChannels = db.getMemberChannels(colonyId, author.id);
-        if (!authorChannels.includes(channel)) {
+        if (!authorChannels.includes(canonicalChannel)) {
           throw new Error(`Member @${authorName} is not subscribed to channel "#${channel}".`);
         }
       }
@@ -484,7 +485,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     const post = db.addPost({
       colonyId,
       authorName,
-      channel,
+      channel: canonicalChannel,
       mentions: resolvedMentions,
       channelMentions: parsed.channelMentions,
       isAll: parsed.isAll,
@@ -497,7 +498,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       handle: authorName,
     });
 
-    const targets = resolveWakeTargets(db, colonyId, authorName, channel, parsed);
+    const targets = resolveWakeTargets(db, colonyId, authorName, canonicalChannel, parsed);
     const isMonitorAuthor = authorName === "monitor";
     for (const target of targets) {
       if (excludeMemberIds?.has(target.id)) continue;
