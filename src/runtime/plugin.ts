@@ -139,6 +139,13 @@ export const colonyRuntimePlugin = Plugin.define({
       }
     }
     mkdirSync(dataDir, { recursive: true });
+    if (!options.dbPath) {
+      try {
+        writeFileSync(join(dataDir, "repo-root.txt"), `${canonicalWorkspaceRoot}\n`, "utf8");
+      } catch {
+        // Non-fatal: used for multi-repo worktree pruning on global uninstall
+      }
+    }
 
     const roleModelsPath = options.dbPath
       ? join(dataDir, "role-models.json")

@@ -142,7 +142,7 @@
     - **Details:** `PRELOAD_JS` reads `input.url` (valid for `Request`, undefined for `URL`, which uses `.href`). Separately, `filePath.startsWith(ASSETS_DIR)` lacks a trailing path separator (`ASSETS_DIR + sep`).
     - **Fix:** Handle `input instanceof URL ? input.href : ...` in `PRELOAD_JS` and check `filePath.startsWith(ASSETS_DIR + sep)`.
 
-25. **Install/uninstall strips `.jsonc` comments without backup, prunes worktrees only in the current workspace on global uninstall, and shows a PowerShell hint on Linux/macOS**
+25. [x] **Install/uninstall strips `.jsonc` comments without backup, prunes worktrees only in the current workspace on global uninstall, and shows a PowerShell hint on Linux/macOS**
     - **Location:** [scripts/install.ts](scripts/install.ts#L212), [src/bridge/uninstall.ts](src/bridge/uninstall.ts#L471), [src/bridge/uninstall.ts](src/bridge/uninstall.ts#L768), [src/bridge/uninstall.ts](src/bridge/uninstall.ts#L819).
     - **Details:** Rewriting `opencode.jsonc` via `JSON.stringify` destroys user comments without creating a `.bak`; `runtimeData` deletion wipes `~/.opencode-colony` across all repos while only running `git worktree prune` in the current `workspaceRoot`; and locked-file remediation prints Windows `Remove-Item -Recurse -Force` on POSIX platforms.
     - **Fix:** Preserve comments (or write `.bak` before modifying `.jsonc`), record repo roots per `<repoHash>` so uninstall prunes worktrees across all affected repos, and branch remediation hints on `process.platform`.
