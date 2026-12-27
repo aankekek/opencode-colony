@@ -37,6 +37,7 @@ export interface PolicyHooksDeps {
   pendingCalls: Map<string, CachedCall>;
   cachePendingCall: (callId: string, entry: CachedCall) => void;
   incrementActiveTool: (sessionId: string, callId?: string) => void;
+  isDbClosed?: () => boolean;
 }
 
 export async function registerPolicyHooks(
@@ -53,12 +54,14 @@ export async function registerPolicyHooks(
     pendingCalls,
     cachePendingCall,
     incrementActiveTool,
+    isDbClosed = () => false,
   } = deps;
 
   // -----------------------------------------------------------------------
   // 3. Tool Execute Hook (Call-ID Cache + Defense-in-Depth)
   // -----------------------------------------------------------------------
   await serve((c) => c.tool.hook("execute.before", async (event) => {
+    if (isDbClosed()) return;
     const toolName = String(event.tool ?? "").toLowerCase();
     if (event.id) {
       cachePendingCall(event.id, {
@@ -197,6 +200,7 @@ export async function registerPolicyHooks(
   // 4. Permission Evaluate Hook (In-Place Mutation)
   // -----------------------------------------------------------------------
   await serve((c) => c.permission.hook("evaluate", async (event) => {
+    if (isDbClosed()) return;
     const action = String(event.action ?? "").toLowerCase();
     if (action !== "edit" && action !== "shell" && action !== "external_directory") return;
 
@@ -300,6 +304,7 @@ export async function registerPolicyHooks(
   // 5. Compaction Hook
   // -----------------------------------------------------------------------
   await serve((c) => c.session.hook("compaction", async (event) => {
+    if (isDbClosed()) return;
     const member = db.getActiveMemberBySession(event.sessionID);
     if (!member) return;
     const locks = db
@@ -333,6 +338,7 @@ export interface EventStreamConsumerDeps {
   maybeWakePendingMember: (memberId: string) => Promise<boolean>;
   maybeWakeIdleCoordinator: (colonyId: string) => Promise<void>;
   resolveWaiterAborted: (memberId: string) => void;
+  isDbClosed?: () => boolean;
 }
 
 // -----------------------------------------------------------------------
@@ -357,6 +363,7 @@ export function startEventStreamConsumer(
     maybeWakePendingMember,
     maybeWakeIdleCoordinator,
     resolveWaiterAborted,
+    isDbClosed = () => false,
   } = deps;
 
   const abortController = new AbortController();
@@ -379,12 +386,12 @@ export function startEventStreamConsumer(
         }, ms);
         abortController.signal.addEventListener("abort", onAbort, { once: true });
       });
-    while (!abortController.signal.aborted) {
+    while (!abortController.signal.aborted && !isDbClosed()) {
       let receivedEvent = false;
       try {
         const stream = ctx.event.subscribe({ signal: abortController.signal });
         for await (const rawEvent of stream) {
-          if (abortController.signal.aborted) break;
+          if (abortController.signal.aborted || isDbClosed()) break;
           if (!receivedEvent) {
             receivedEvent = true;
             // Reset only once the subscription proves healthy; a host that
@@ -513,7 +520,7 @@ export function startEventStreamConsumer(
         await sleepAbortable(backoffMs);
         if (!receivedEvent) backoffMs = Math.min(backoffMs * 2, 5000);
       } catch (err) {
-        if (abortController.signal.aborted) break;
+        if (abortController.signal.aborted || isDbClosed()) break;
         console.warn("[opencode-colony] Event stream error, resubscribing:", err);
         await sleepAbortable(backoffMs);
         backoffMs = Math.min(backoffMs * 2, 5000);

@@ -1200,6 +1200,10 @@ export const colonyRuntimePlugin = Plugin.define({
           stopMonitor?.();
           eventStreamAbortController?.abort();
           pendingCalls.clear();
+          for (const entry of pendingKillCleanup.values()) {
+            if (entry.timer) clearTimeout(entry.timer);
+          }
+          pendingKillCleanup.clear();
           abortAllWaiters();
           wake.clearCoordinatorWakeSeq();
           if (!dbClosed) {
@@ -1381,6 +1385,7 @@ export const colonyRuntimePlugin = Plugin.define({
       pendingCalls,
       cachePendingCall,
       incrementActiveTool,
+      isDbClosed: () => dbClosed,
     });
 
     // -----------------------------------------------------------------------
@@ -1401,6 +1406,7 @@ export const colonyRuntimePlugin = Plugin.define({
       maybeWakePendingMember: wake.maybeWakePendingMember,
       maybeWakeIdleCoordinator,
       resolveWaiterAborted,
+      isDbClosed: () => dbClosed,
     });
     eventStreamAbortController = abortController;
 

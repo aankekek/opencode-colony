@@ -235,6 +235,41 @@ function createMockContext(
 }
 
 describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
+  test("policy hooks return safely after the plugin database closes", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-closed-db-hooks-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    mkdirSync(repoDir, { recursive: true });
+    const harness = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(harness.ctx)) as () => Promise<void>;
+
+    try {
+      await cleanup();
+
+      await expect(harness.hooks["tool.execute.before"]({
+        tool: "edit", id: "after-close", sessionID: "sess_coord", input: { filePath: "x" },
+      })).resolves.toBeUndefined();
+
+      const permissionEvent: any = {
+        action: "edit",
+        sessionID: "sess_coord",
+        resources: ["x"],
+        effect: "ask",
+      };
+      await expect(harness.hooks["permission.evaluate"](permissionEvent)).resolves.toBeUndefined();
+      expect(permissionEvent.effect).toBe("ask");
+
+      const compactionEvent: any = { sessionID: "sess_coord", system: [] };
+      await expect(harness.hooks["session.compaction"](compactionEvent)).resolves.toBeUndefined();
+      expect(compactionEvent.system).toEqual([]);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
   test("static worker shell allow does not widen verifier or coordinator until runtime Turbo is enabled", async () => {
     const root = mkdtempSync(join(tmpdir(), "colony-static-shell-policy-"));
     const repoDir = join(root, "repo");
