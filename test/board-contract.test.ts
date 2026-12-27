@@ -1718,3 +1718,148 @@ describe("board pane async races (Bug #33)", () => {
     expect(seqs33(state.snap.messages)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
   });
 });
+
+describe("board pane 0x0 reveal wake (Bug #34)", () => {
+  const appPath34 = join(dirname(fileURLToPath(import.meta.url)), "..", "assets", "colony_board", "app.js");
+  const appSource34 = readFileSync(appPath34, "utf8");
+
+  function sliceBetween34(startMarker: string, endMarker: string): string {
+    const start = appSource34.indexOf(startMarker);
+    const end = appSource34.indexOf(endMarker, start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    return appSource34.slice(start, end);
+  }
+
+  async function flush34() {
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+  }
+
+  function makeHarness34() {
+    const rect = { width: 0, height: 0 };
+    const holder: any = { fetchCount: 0, warnings: [] as any[], clearedTimers: [] as any[] };
+    const timers = new Map<number, { fn: any; delay: any }>();
+    let nextTimerId = 1;
+    let rafQueue: Array<() => void> = [];
+    const listeners = new Map<string, any>();
+
+    const constantsSlice = sliceBetween34("  const POLL_MS = 1500;", "\n  const $ = (id) =>");
+    const pollSlice = sliceBetween34("  async function poll() {", "\n  async function loadRawIfNeeded() {");
+    const resizeSlice = sliceBetween34("  let resizeRaf = 0;", "\n  // URL params:");
+
+    const ctx: any = {
+      document: { hidden: false, documentElement: { getBoundingClientRect: () => rect } },
+      window: { addEventListener: (type: string, fn: any) => listeners.set(type, fn) },
+      currentConv: () => "conv-1",
+      params: new URLSearchParams(""),
+      getJson: async () => {
+        holder.fetchCount++;
+        return { colony: "colony-1", unchanged: true, etag: "e1", member: null };
+      },
+      resetColony: () => {},
+      showEmpty: () => {},
+      ingest: () => {},
+      loadRawIfNeeded: async () => {},
+      showView: () => {},
+      setLive: () => {},
+      renderGraph: () => {},
+      measureClamps: () => {},
+      keepPinned: () => {},
+      console: {
+        warn: (...args: any[]) => {
+          holder.warnings.push(args);
+        },
+        log: () => {},
+        error: () => {},
+      },
+      setTimeout: (fn: any, delay: any) => {
+        const id = nextTimerId++;
+        timers.set(id, { fn, delay });
+        return id;
+      },
+      clearTimeout: (id: any) => {
+        holder.clearedTimers.push(id);
+        if (typeof id === "number") timers.delete(id);
+      },
+      requestAnimationFrame: (cb: () => void) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      },
+      cancelAnimationFrame: () => {
+        rafQueue = [];
+      },
+      URLSearchParams,
+    };
+
+    const code = `
+      ${constantsSlice}
+      const state = { conv: "conv-1", colony: "colony-1", etag: "e1", tab: "feed", snap: null, me: null, lastOk: 0 };
+      ${pollSlice}
+      ${resizeSlice}
+      ({ state, poll, isPaneHidden, getLastScheduledDelay: () => lastScheduledDelay, getPollTimer: () => pollTimer });
+    `;
+    const api = vm.runInNewContext(code, ctx, { filename: "app.js resize harness" }) as any;
+    const runRafs = () => {
+      const queued = rafQueue;
+      rafQueue = [];
+      for (const cb of queued) cb();
+    };
+    return { api, holder, rect, timers, listeners, runRafs, resizeSlice };
+  }
+
+  test("resize handler wakes the hidden-backoff poll before the snap guard", () => {
+    const { resizeSlice } = makeHarness34();
+    const wakeIdx = resizeSlice.indexOf("lastScheduledDelay === HIDDEN_POLL_MS");
+    const snapGuardIdx = resizeSlice.indexOf("if (!state.snap) return;");
+    expect(wakeIdx).toBeGreaterThan(-1);
+    expect(snapGuardIdx).toBeGreaterThan(wakeIdx);
+    expect(resizeSlice).toContain("!isPaneHidden()");
+    expect(resizeSlice).toContain("!pollInFlight");
+    expect(resizeSlice).toContain("void poll()");
+  });
+
+  test("revealing a 0x0 pre-warmed pane via resize cancels the 60s timer and polls immediately, even with snap null", async () => {
+    const { api, holder, rect, timers, listeners, runRafs } = makeHarness34();
+    const resize = listeners.get("resize");
+    expect(typeof resize).toBe("function");
+
+    // Poll while still 0x0: the finally block backs off to HIDDEN_POLL_MS.
+    await api.poll();
+    await flush34();
+    expect(holder.fetchCount).toBe(1);
+    expect(api.isPaneHidden()).toBe(true);
+    expect(api.getLastScheduledDelay()).toBe(60000);
+    expect(api.state.snap).toBeNull();
+    expect([...timers.values()].map((t) => t.delay)).toEqual([60000]);
+    const hiddenTimerId = [...timers.keys()][0];
+
+    // Reveal (0x0 -> real size): `visibilitychange` does not fire for this,
+    // only `resize`. The wake is synchronous in the handler, so the next
+    // fetch has already started (and the 60s timer is already cleared)
+    // before any RAF callback runs — despite state.snap still being null.
+    rect.width = 800;
+    rect.height = 600;
+    resize();
+    expect(holder.fetchCount).toBe(2);
+    expect(holder.clearedTimers).toContain(hiddenTimerId);
+    expect(timers.has(hiddenTimerId)).toBe(false);
+
+    // The queued RAF callback hits the `!state.snap` early return and must
+    // not double-poll; the completed wake poll reschedules at POLL_MS.
+    runRafs();
+    await flush34();
+    expect(holder.fetchCount).toBe(2);
+    expect(api.getLastScheduledDelay()).toBe(1500);
+    expect([...timers.values()].map((t) => t.delay)).toEqual([1500]);
+
+    // Resizing while already visible at POLL_MS must not trigger an extra poll.
+    resize();
+    expect(holder.fetchCount).toBe(2);
+    runRafs();
+    await flush34();
+    expect(holder.fetchCount).toBe(2);
+    expect(holder.warnings).toEqual([]);
+  });
+});

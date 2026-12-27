@@ -382,19 +382,28 @@ const PRELOAD_JS = `(() => {
       return origFetch(input, init);
     };
   }
-  window.sidecar = window.sidecar || {
-    ui: {
-      toggleConversation(sessionID, name) {
-        if (!sessionID) return;
-        const payload = { type: 'colony:open_session', sessionID, name: name || sessionID };
-        if (window.opencode && typeof window.opencode.postMessage === 'function') {
-          window.opencode.postMessage(payload);
-        } else if (window.parent && window.parent !== window) {
-          window.parent.postMessage(payload, '*');
-        }
+  // Only install the sidecar shim when a host bridge actually exists, so a
+  // standalone browser tab (no window.opencode, top-level window) does not
+  // advertise a working toggleConversation that silently no-ops.
+  const hasHostBridge = Boolean(
+    (window.opencode && typeof window.opencode.postMessage === 'function') ||
+    (window.parent && window.parent !== window),
+  );
+  if (!window.sidecar && hasHostBridge) {
+    window.sidecar = {
+      ui: {
+        toggleConversation(sessionID, name) {
+          if (!sessionID) return;
+          const payload = { type: 'colony:open_session', sessionID, name: name || sessionID };
+          if (window.opencode && typeof window.opencode.postMessage === 'function') {
+            window.opencode.postMessage(payload);
+          } else if (window.parent && window.parent !== window) {
+            window.parent.postMessage(payload, '*');
+          }
+        },
       },
-    },
-  };
+    };
+  }
 })();
 `;
 

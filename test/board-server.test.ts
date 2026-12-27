@@ -416,6 +416,71 @@ describe("board-server", () => {
     }
   });
 
+  test("preload.js only installs window.sidecar when a host bridge exists (Bug #34)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-preload-bridge-"));
+    const { sqlite, deps } = await createTestDeps(dir);
+    const handle = await startBoardServer(deps, 0);
+    try {
+      const source = await (await fetch(`http://127.0.0.1:${handle.port}/preload.js`)).text();
+
+      const evaluate = (setup: (win: Record<string, any>) => void) => {
+        const win: Record<string, any> = {
+          opener: null,
+          location: { search: "", origin: "http://127.0.0.1" },
+          addEventListener: () => {},
+        };
+        setup(win);
+        const doc = {
+          documentElement: {
+            dataset: {} as Record<string, string>,
+            style: { colorScheme: "", setProperty: () => {} },
+          },
+        };
+        runInNewContext(source, { window: win, document: doc, URLSearchParams, Headers });
+        return win;
+      };
+
+      // Standalone top-level tab: no window.opencode and window.parent === window,
+      // so no host exists and the shim must NOT define window.sidecar.
+      const standalone = evaluate((win) => {
+        win.parent = win;
+      });
+      expect(standalone.sidecar).toBeUndefined();
+
+      // window.opencode.postMessage bridge alone (even top-level) installs it.
+      const opencodePosts: unknown[] = [];
+      const withOpencode = evaluate((win) => {
+        win.parent = win;
+        win.opencode = { postMessage: (payload: unknown) => opencodePosts.push(payload) };
+      });
+      const ocSidecar = withOpencode.sidecar as { ui: { toggleConversation: (id: string, name?: string) => void } };
+      expect(typeof ocSidecar.ui.toggleConversation).toBe("function");
+      ocSidecar.ui.toggleConversation("ses_9", "worker-9");
+      expect(opencodePosts).toEqual([{ type: "colony:open_session", sessionID: "ses_9", name: "worker-9" }]);
+
+      // window.parent !== window alone (legacy iframe bridge) installs it too.
+      const parentPosts: Array<{ payload: unknown; targetOrigin: string }> = [];
+      const parent = {
+        postMessage: (payload: unknown, targetOrigin: string) => {
+          parentPosts.push({ payload, targetOrigin });
+        },
+      };
+      const withParent = evaluate((win) => {
+        win.parent = parent;
+      });
+      const parentSidecar = withParent.sidecar as { ui: { toggleConversation: (id: string, name?: string) => void } };
+      expect(typeof parentSidecar.ui.toggleConversation).toBe("function");
+      parentSidecar.ui.toggleConversation("ses_10");
+      expect(parentPosts).toEqual([
+        { payload: { type: "colony:open_session", sessionID: "ses_10", name: "ses_10" }, targetOrigin: "*" },
+      ]);
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("sets Referrer-Policy: no-referrer on JSON and auth failures, and validates role-model writes", async () => {
     const dir = mkdtempSync(join(tmpdir(), "colony-board-refpol-"));
     const { sqlite, deps } = await createTestDeps(dir);

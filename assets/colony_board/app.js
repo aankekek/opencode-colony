@@ -3130,6 +3130,15 @@
   });
   let resizeRaf = 0;
   window.addEventListener('resize', () => {
+    // A pre-warmed 0x0 iframe revealed by resizing never fires
+    // `visibilitychange` (only `resize`), so wake the hidden-backoff poll
+    // here — synchronously, before the RAF below, whose `!state.snap`
+    // early return would otherwise leave the board frozen for up to 60s.
+    if (!isPaneHidden() && lastScheduledDelay === HIDDEN_POLL_MS && !pollInFlight) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+      void poll();
+    }
     cancelAnimationFrame(resizeRaf);
     resizeRaf = requestAnimationFrame(() => {
       if (!state.snap) return;
