@@ -122,11 +122,23 @@ function samePath(a: string, b: string): boolean {
   return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
 }
 
+function stripExtendedPathPrefix(p: string): string {
+  if (p.startsWith("\\\\?\\UNC\\")) return `\\\\${p.slice(8)}`;
+  if (p.startsWith("\\\\?\\")) return p.slice(4);
+  return p;
+}
+
 function canonicalPath(path: string): string {
+  // Bun's realpathSync preserves Windows 8.3 short names (e.g. RUNNER~1),
+  // while realpathSync.native expands them to the long path git reports.
   try {
-    return realpathSync(path);
+    return resolve(stripExtendedPathPrefix(realpathSync.native(path)));
   } catch {
-    return resolve(path);
+    try {
+      return resolve(stripExtendedPathPrefix(realpathSync(path)));
+    } catch {
+      return resolve(path);
+    }
   }
 }
 
