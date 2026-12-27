@@ -116,6 +116,43 @@ describe("security & path/glob validation", () => {
     }
   });
 
+  test("resolveSafeWorkspacePath follows intermediate links in dangling symlink targets", () => {
+    if (!symlinkSupport) {
+      console.warn("[skipped] dangling symlink target tests: symlinks unavailable");
+      return;
+    }
+    const root = mkdtempSync(join(tmpdir(), "colony-dangling-hop-root-"));
+    const outside = mkdtempSync(join(tmpdir(), "colony-dangling-hop-outside-"));
+    try {
+      mkdirSync(join(root, ".git", "hooks"), { recursive: true });
+      expect(createDirLink(outside, join(root, "ext"))).toBe(true);
+      symlinkSync("ext/newfile.txt", join(root, "pwn"));
+      symlinkSync("ext/../newfile.txt", join(root, "pwn2"));
+      expect(() => resolveSafeWorkspacePath(root, "pwn")).toThrow(/escapes workspace root/);
+      expect(() => resolveSafeWorkspacePath(root, "pwn2")).toThrow(/escapes workspace root/);
+
+      expect(createDirLink(join(root, ".git", "hooks"), join(root, "g"))).toBe(true);
+      symlinkSync("g/pre-commit", join(root, "pwn3"));
+      expect(() => resolveSafeWorkspacePath(root, "pwn3")).toThrow(/Protected repository path/);
+
+      symlinkSync("b", join(root, "a"));
+      symlinkSync("a", join(root, "b"));
+      expect(() => resolveSafeWorkspacePath(root, "a")).toThrow(/Excessive symlink depth or symlink loop/);
+
+      mkdirSync(join(root, "src"));
+      expect(createDirLink(join(root, "src"), join(root, "sub"))).toBe(true);
+      symlinkSync("sub/newfile.ts", join(root, "ok"));
+      expect(resolveSafeWorkspacePath(root, "ok")).toBe("src/newfile.ts");
+    } catch (err: any) {
+      // Skip when Windows disallows creation of file symlinks.
+      if (err?.code !== "EPERM" && err?.code !== "EACCES") throw err;
+      console.warn("[skipped] dangling symlink target tests: file symlinks unavailable");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   test("resolveSafeWorkspacePath resolves symlinks before applying '..' (vendor/../escape.txt)", () => {
     if (!symlinkSupport) {
       console.warn("[skipped] resolveSafeWorkspacePath symlink '..' escape tests: symlinks unavailable");

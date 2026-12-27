@@ -91,7 +91,11 @@ function pathComponents(value: string): string[] {
  * lexically: with `vendor -> C:\Windows\System32`, `vendor/../escape.txt`
  * collapses to `<root>/escape.txt`, while the OS lands in `C:\Windows\escape.txt`.
  */
-function resolveOsFaithfulPath(canonicalRoot: string, input: string): string {
+function resolveOsFaithfulPath(
+  canonicalRoot: string,
+  input: string,
+  budget: { remaining: number } = { remaining: MAX_SYMLINK_HOPS },
+): string {
   const absoluteInput = isAbsolute(input);
   const start = absoluteInput ? parse(input).root || canonicalRoot : canonicalRoot;
   const remainder = absoluteInput ? input.slice(start.length) : input;
@@ -115,12 +119,19 @@ function resolveOsFaithfulPath(canonicalRoot: string, input: string): string {
         break;
       }
       if (!st.isSymbolicLink()) break;
+      budget.remaining--;
+      if (budget.remaining < 0) {
+        throw new Error(`[COLONY SECURITY] Excessive symlink depth or symlink loop while resolving "${input}".`);
+      }
       try {
         cur = realpathSync(cur);
+        break;
       } catch {
-        // Dangling symlink: follow its destination textually.
+        // Walk dangling targets component by component too, so intermediate links
+        // and OS-faithful `..` handling cannot be bypassed.
         const target = readlinkSync(cur);
-        cur = isAbsolute(target) ? target : resolve(dirname(cur), target);
+        cur = resolveOsFaithfulPath(dirname(cur), target, budget);
+        break;
       }
     }
   }
