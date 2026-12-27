@@ -1389,4 +1389,135 @@ describe("board-server", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("computes unread over subscribed channels excluding self-authored posts in /api/colony (Bug #18)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "colony-board-unread-"));
+    const { db, sqlite, deps } = await createTestDeps(dir);
+    const { colony } = db.createColonyWithCoordinator({
+      title: "Unread Colony",
+      objective: "Verify accurate unread counts",
+      coordinatorSessionId: "sess-coord",
+      workspaceDir: dir,
+    });
+    db.createChannel(colony.id, "backend", "Backend discussion", "coordinator");
+    db.createChannel(colony.id, "frontend", "Frontend discussion", "coordinator");
+
+    const worker1 = db.insertMember({
+      colonyId: colony.id,
+      name: "worker-1",
+      sessionId: "sess-w1",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "backend worker",
+      channels: ["main", "backend"],
+    });
+    const worker2 = db.insertMember({
+      colonyId: colony.id,
+      name: "worker-2",
+      sessionId: "sess-w2",
+      role: "worker",
+      addedBy: "coordinator",
+      workspaceMode: "inherit",
+      workspaceDir: dir,
+      brief: "frontend worker",
+      channels: ["main", "frontend"],
+    });
+
+    // seq 1: coordinator on main (before worker-1's read cursor)
+    const p1 = db.addPost({
+      colonyId: colony.id,
+      authorName: "coordinator",
+      channel: "main",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "kickoff",
+    });
+    db.advanceReadCursor(worker1.id, p1.colony_seq);
+
+    // seq 2: worker-1 self-authored on backend (MUST be excluded for worker-1, counted for worker-2? No, worker-2 is not subscribed to backend!)
+    db.addPost({
+      colonyId: colony.id,
+      authorName: "worker-1",
+      channel: "backend",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "self update on backend",
+    });
+    // seq 3: worker-2 on frontend (unsubscribed for worker-1 -> MUST be excluded; self-authored for worker-2 -> excluded)
+    db.addPost({
+      colonyId: colony.id,
+      authorName: "worker-2",
+      channel: "frontend",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "frontend update",
+    });
+    // seq 4: coordinator on backend (subscribed for worker-1 -> counted for worker-1; unsubscribed for worker-2 -> excluded)
+    db.addPost({
+      colonyId: colony.id,
+      authorName: "coordinator",
+      channel: "backend",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "backend note",
+    });
+    // seq 5: coordinator on main (subscribed for both -> counted for both)
+    db.addPost({
+      colonyId: colony.id,
+      authorName: "coordinator",
+      channel: "main",
+      mentions: [],
+      channelMentions: [],
+      isAll: false,
+      body: "main update",
+    });
+
+    // Direct DB helper check
+    expect(db.countUnreadForMember(colony.id, worker1.id, worker1.name, db.getMemberById(worker1.id)!.last_read_seq)).toBe(2); // seq 4 (backend) + seq 5 (main)
+    expect(db.countUnreadForMember(colony.id, worker2.id, worker2.name, 0)).toBe(2); // seq 1 (main) + seq 5 (main)
+
+    const handle = await startBoardServer(deps, 0);
+    try {
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/colony`, {
+        headers: { Authorization: `Bearer ${handle.token}` },
+      });
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as {
+        members: Array<{ name: string; unread: number }>;
+      };
+      expect(data.members.find((m) => m.name === "worker-1")?.unread).toBe(2);
+      expect(data.members.find((m) => m.name === "worker-2")?.unread).toBe(2);
+    } finally {
+      await handle.close();
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("app.js, hive.js, and styles.css explicitly handle stopped member state (Bug #18)", () => {
+    const assetsDir = join(process.cwd(), "assets", "colony_board");
+    const appJs = readFileSync(join(assetsDir, "app.js"), "utf8");
+    const hiveJs = readFileSync(join(assetsDir, "hive.js"), "utf8");
+    const stylesCss = readFileSync(join(assetsDir, "styles.css"), "utf8");
+    const hiveCss = readFileSync(join(assetsDir, "hive.css"), "utf8");
+
+    expect(appJs).toMatch(/STATUS_LABEL\s*=\s*\{[^}]*stopped:\s*'Stopped'/);
+    expect(appJs).toMatch(/STATUS_TIP\s*=\s*\{[^}]*stopped:\s*'Stopped:/);
+    expect(appJs).toContain("status === 'stopped'");
+
+    expect(hiveJs).toContain("m.status==='stopped' ? 'stopped' : 'parked'");
+    expect(hiveJs).toContain("st==='stopped'");
+    expect(hiveJs).toContain("Stopped</span>");
+
+    expect(stylesCss).toContain(".status-dot.stopped");
+    expect(stylesCss).toContain(".graph .status-dot.stopped");
+    expect(stylesCss).toContain(".badge.stopped");
+    expect(hiveCss).toContain(".o2-mavd.stopped");
+  });
 });

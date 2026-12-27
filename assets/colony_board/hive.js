@@ -39,7 +39,7 @@
     load.then(blobUrl => { if (img.isConnected && img.dataset.frameSrc === url && blobUrl) img.src = blobUrl; });
   }
   const people = sc => Object.entries(sc.members).filter(([n, x]) => !x.system);
-  const ORDER = {needs_you: 0, working: 1, waiting_on: 2, parked: 3};
+  const ORDER = {needs_you: 0, working: 1, waiting_on: 2, stopped: 3, parked: 4};
 
   /* ---------- pixel bees ---------- */
   const HUE = {coordinator:46};
@@ -59,7 +59,7 @@
 
   function drawBee(cv, name, state, frame){
     const W=22,H=18; cv.width=W; cv.height=H; const c=cv.getContext('2d'); c.imageSmoothingEnabled=false; c.clearRect(0,0,W,H);
-    const R=ramp(name), queen=name==='coordinator', landed=(state==='parked'||state==='landed'), asleep=state==='parked';
+    const R=ramp(name), queen=name==='coordinator', landed=(state==='parked'||state==='landed'||state==='stopped'), asleep=state==='parked';
     const P=(x,y,col)=>{ if(x<0||y<0||x>=W||y>=H) return; c.fillStyle=col; c.fillRect(x,y,1,1); };
     const cx=11, cy=10.5, rx=7.3, ry=4.8;
     const inside=(x,y)=>{ const nx=(x+0.5-cx)/rx, ny=(y+0.5-cy)/ry; return nx*nx+ny*ny<=1; };
@@ -515,8 +515,8 @@
     const workers = allEntries.filter(([n])=>n!=='coordinator');
     const liveWorkers = workers.filter(([,x])=>!x.killed);
     const retiredWorkers = workers.filter(([,x])=>x.killed).sort((a,b)=>(b[1].posts||0)-(a[1].posts||0));
-    const isAct = x => !sc.finished && (x.status==='needs_you' || x.status==='working' || x.status==='waiting_on' || !!x.issue);
-    const actOrder = {needs_you:0, working:1, waiting_on:2, parked:3};
+    const isAct = x => !sc.finished && (x.status==='needs_you' || x.status==='working' || x.status==='waiting_on' || x.status==='stopped' || !!x.issue);
+    const actOrder = {needs_you:0, working:1, waiting_on:2, stopped:3, parked:4};
     const activeWorkers = liveWorkers.filter(([,x])=>isAct(x)).sort((a,b)=>actOrder[a[1].status]-actOrder[b[1].status] || (b[1].posts||0)-(a[1].posts||0));
     const standbyWorkers = liveWorkers.filter(([,x])=>!isAct(x)).sort((a,b)=>((b[1].last?.seq||0)-(a[1].last?.seq||0)) || a[0].localeCompare(b[0]));
 
@@ -527,7 +527,7 @@
 
     const leftBeeTile = (n, x) => {
       const st = sc.finished || x.killed ? '' : x.status;
-      const dot = (st==='working' || st==='needs_you' || st==='waiting_on') ? `<i class="o2-mavd ${st}" aria-hidden="true"></i>` : '';
+      const dot = (st==='working' || st==='needs_you' || st==='waiting_on' || st==='stopped') ? `<i class="o2-mavd ${st}" aria-hidden="true"></i>` : '';
       return `<span class="o2-mav bee" style="${hexBG(n)}" aria-hidden="true">${spriteTag(n, x.killed?'landed':(sc.finished?'landed':x.status))}${dot}</span>`;
     };
 
@@ -550,13 +550,15 @@
       let statTag = '';
       let titleInStat = false;
       if(isCoord){
-        statTag = st==='needs_you' ? `<span class="o2-mstat warn">${ui('needs')}</span>` : st==='working' ? `<span class="o2-mstat info">Coordinator · Working</span>` : `<span class="o2-mstat">Coordinator</span>`;
+        statTag = st==='needs_you' ? `<span class="o2-mstat warn">${ui('needs')}</span>` : st==='working' ? `<span class="o2-mstat info">Coordinator · Working</span>` : st==='stopped' ? `<span class="o2-mstat warn">Coordinator · Stopped</span>` : `<span class="o2-mstat">Coordinator</span>`;
       } else if(x.killed){
         statTag = `<span class="o2-mstat">${showCompletedTeam ? 'Completed' : 'Retired'}</span>`;
       } else if(x.issue && !sc.finished){
         statTag = `<span class="o2-mstat bad">${x.issue.kind==='stuck' ? 'Stuck' : 'Error'}</span>`;
       } else if(st==='working'){
         statTag = `<span class="o2-mstat info">Working</span>`;
+      } else if(st==='stopped'){
+        statTag = `<span class="o2-mstat warn">Stopped</span>`;
       } else if(st==='waiting_on' && x.waiting_on){
         statTag = `<span class="o2-mstat warn">${esc(waitOn(x.waiting_on))}</span>`;
       } else if(x.title){
@@ -989,7 +991,7 @@
     const needsYou = new Set(closed ? [] : askByFrom.keys());
     const members = {};
     team.forEach(m=>{ const n=key(m.name); const lp=lastPostBy(n);
-      let status = m.killed ? 'parked' : (m.status==='working' ? 'working' : 'parked'); let waiting_on=null, waiting_seq=null;
+      let status = m.killed ? 'parked' : (m.status==='working' ? 'working' : (m.status==='stopped' ? 'stopped' : 'parked')); let waiting_on=null, waiting_seq=null;
       if(status==='parked' && !closed && !m.killed && lp && lp.to.length && !lp.to.includes('*') && /\?|could you|can you|please|ping me|waiting on/i.test(lp.x)){ const t=lp.to[0]; if(!P.some(q=>q.s>lp.s && q.a===t)){ status='waiting_on'; waiting_on=t; waiting_seq=lp.s; } }
       // A worker's ask goes to the coordinator, so the worker waits on it.
       if(needsYou.has(n) && !m.killed){ status='waiting_on'; waiting_on='coordinator'; waiting_seq=askByFrom.get(n).seq; }

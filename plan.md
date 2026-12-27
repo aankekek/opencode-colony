@@ -105,7 +105,7 @@
     - **Details:** `hive.js` reads `m.activityKind` and `m.wait_since`, neither of which is serialized by `/api/colony`. Furthermore, `hooks.ts` calls `db.incrementMemberSteps(member.id, "Thinking...")` without `"thinking"`, so `COALESCE(?, activity_kind)` retains `"tool"` from the previous tool call.
     - **Fix:** Pass `"thinking"` in `session.step.started` and serialize `activityKind: m.activity_kind` and `wait_since: m.wait_since` in `/api/colony`.
 
-18. **Inflated `unread` counts across unsubscribed channels and unhandled `"stopped"` `MemberState` in Web Board & Hive views**
+18. [x] **Inflated `unread` counts across unsubscribed channels and unhandled `"stopped"` `MemberState` in Web Board & Hive views**
     - **Location:** [src/board/server.ts](src/board/server.ts#L722), [assets/colony_board/app.js](assets/colony_board/app.js#L116), [assets/colony_board/hive.js](assets/colony_board/hive.js#L938).
     - **Details:** `unread: Math.max(0, head - m.last_read_seq)` counts posts on channels the member is not subscribed to as well as the member's own posts. Meanwhile, `state === "stopped"` (set on `session.execution.interrupted`) lacks an entry in `STATUS_LABEL` and falls through as `"waiting"` in `hive.js`.
     - **Fix:** Compute `unread` over subscribed channels excluding self-authored posts, and add explicit `"stopped"` labels/badges in `app.js`, `hive.js`, and `styles.css`.

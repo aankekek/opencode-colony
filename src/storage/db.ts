@@ -796,6 +796,28 @@ export class ColonyBoardDB {
       .get(colonyId) as BoardPostRow | undefined;
   }
 
+  countUnreadForMember(
+    colonyId: string,
+    memberId: string,
+    memberName: string,
+    lastReadSeq: number,
+    subscribedChannels?: string[],
+  ): number {
+    const channels = subscribedChannels ?? this.getMemberChannels(colonyId, memberId);
+    if (channels.length === 0) return 0;
+    const chPlaceholders = channels.map(() => "?").join(", ");
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM board_posts
+         WHERE colony_id = ?
+           AND colony_seq > ?
+           AND author_name != ?
+           AND channel IN (${chPlaceholders})`,
+      )
+      .get(colonyId, lastReadSeq, memberName, ...channels) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
   // -------------------------------------------------------------------------
   // File Locks
   // -------------------------------------------------------------------------

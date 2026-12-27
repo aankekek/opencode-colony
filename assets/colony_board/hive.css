@@ -273,7 +273,7 @@
 .pane .o2-mav.bee .beebox { --cell: 2px; width: 44px; height: 36px; }
 .pane .o2-mav.bee .gsh { display: none; }
 .pane .o2-mavd { position: absolute; right: -2px; bottom: -2px; width: 9px; height: 9px; border-radius: 999px; box-shadow: 0 0 0 2px var(--sw-bg, #0e0e10); background: var(--o2-ok); z-index: 2; }
-.pane .o2-mavd.needs_you, .pane .o2-mavd.waiting_on { background: var(--o2-warn); }
+.pane .o2-mavd.needs_you, .pane .o2-mavd.waiting_on, .pane .o2-mavd.stopped { background: var(--o2-warn); }
 .pane .o2-mcol { min-width: 0; }
 .pane .o2-mhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 22px; }
 .pane .o2-mwho { display: inline-flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
@@ -286,7 +286,7 @@
 .pane .o2-mts { font-family: var(--sw-mono, monospace); font-size: 11px; color: var(--o2-faint); font-variant-numeric: tabular-nums; white-space: nowrap; transition: opacity .12s ease; }
 .pane .o2-mrole { font-size: 12px; color: var(--o2-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px; }
 .pane .o2-mnow { font-size: 13px; line-height: 1.5; color: var(--o2-fg2); margin-top: 2px; max-height: 3em; overflow: hidden; -webkit-mask-image: linear-gradient(to bottom, #000 58%, transparent); mask-image: linear-gradient(to bottom, #000 58%, transparent); }
-.pane .o2-mrow:not(.working):not(.needs_you):not(.waiting_on):not(.issue):not(.coord) .o2-mnow { color: var(--o2-muted); max-height: 1.5em; -webkit-mask-image: none; mask-image: none; text-overflow: ellipsis; white-space: nowrap; }
+.pane .o2-mrow:not(.working):not(.needs_you):not(.waiting_on):not(.stopped):not(.issue):not(.coord) .o2-mnow { color: var(--o2-muted); max-height: 1.5em; -webkit-mask-image: none; mask-image: none; text-overflow: ellipsis; white-space: nowrap; }
 /* A working member's live step (shimmer from styles.css): one line, no fade. */
 .pane .o2-mact { max-height: none; -webkit-mask-image: none; mask-image: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pane .o2-mact.thinking { font-style: italic; }

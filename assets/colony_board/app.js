@@ -118,9 +118,9 @@
   // ---------- helpers ----------
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   // "working" means mid-turn (thinking, running a tool, or waiting on the model), so show it as "active".
-  const STATUS_LABEL = { working: 'Active', waiting: 'Waiting', killed: 'Killed' };
+  const STATUS_LABEL = { working: 'Active', waiting: 'Waiting', stopped: 'Stopped', killed: 'Killed' };
   const statusLabel = (st) => STATUS_LABEL[st] || st || '';
-  const STATUS_TIP = { working: 'Active: mid-turn (thinking, running a tool, or waiting on the model)', waiting: 'Waiting: turn ended, asleep on the board until a post wakes it', killed: 'Killed: removed from the colony' };
+  const STATUS_TIP = { working: 'Active: mid-turn (thinking, running a tool, or waiting on the model)', waiting: 'Waiting: turn ended, asleep on the board until a post wakes it', stopped: 'Stopped: execution interrupted before completion', killed: 'Killed: removed from the colony' };
   const members = () => state.snap?.members || [];
   const memberOf = (name) => members().find((m) => m.name === name);
   const memberByLower = (lower) => members().find((m) => m.name.toLowerCase() === lower);
@@ -1543,6 +1543,7 @@
       line: read('var(--sw-line, rgba(29,31,33,0.08))', 'rgba(29,31,33,0.08)'),
       track: read('color-mix(in srgb, var(--sw-fg, #1d1f21) 12%, transparent)', 'rgba(29,31,33,0.12)'),
       success: read('var(--sw-success, #63984f)', '#63984f'),
+      warning: read('var(--sw-warning, #d99a0b)', '#d99a0b'),
       nodeBorder: read('color-mix(in srgb, var(--sw-fg, #1d1f21) 22%, transparent)', 'rgba(29,31,33,0.22)'),
       ringStroke: read('color-mix(in srgb, var(--sw-fg, #1d1f21) 30%, transparent)', 'rgba(29,31,33,0.30)'),
       bcastBorder: read('color-mix(in srgb, var(--sw-fg, #1d1f21) 18%, transparent)', 'rgba(29,31,33,0.18)'),
@@ -1733,6 +1734,9 @@
           ctx.strokeStyle = theme.faint;
           ctx.lineWidth = 1.5;
           ctx.stroke();
+        } else if (status === 'stopped') {
+          ctx.fillStyle = theme.warning;
+          ctx.fill();
         } else if (status === 'killed') {
           ctx.fillStyle = theme.faint;
           ctx.fill();
