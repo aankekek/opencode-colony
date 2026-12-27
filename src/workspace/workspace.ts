@@ -51,16 +51,20 @@ function canonicalizePath(p: string): string {
 
 /**
  * When `repoRoot` is a subdirectory inside a Git work tree, returns the
- * relative path from the Git top-level to `repoRoot` (using canonicalized
- * paths so symlinks such as `/var` vs `/private/var` or `/tmp` match).
+ * relative path from the Git top-level to `repoRoot` using native path
+ * separators. Uses `git rev-parse --show-prefix` so it is immune to symlink
+ * aliases (`/var` vs `/private/var`) and Windows 8.3 short-path mismatches
+ * (`RUNNER~1` vs `runneradmin`).
  * Returns `""` when `repoRoot` is at the top-level or not inside a repo.
  */
 function getGitSubdir(repoRoot: string): string {
-  const gitRoot = getGitTopLevel(repoRoot);
-  if (!gitRoot) return "";
-  const rel = relative(canonicalizePath(gitRoot), canonicalizePath(repoRoot));
-  if (!rel || rel === "." || isAbsolute(rel) || rel.startsWith("..")) return "";
-  return rel;
+  try {
+    const out = runGit(["rev-parse", "--show-prefix"], repoRoot);
+    const segs = out.replace(/\\/g, "/").split("/").filter(Boolean);
+    return segs.length > 0 ? join(...segs) : "";
+  } catch {
+    return "";
+  }
 }
 
 /**
