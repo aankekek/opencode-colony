@@ -12,7 +12,8 @@ import { buildMemberOpeningPrompt, COORDINATOR_PROTOCOL } from "../src/core/prom
 import { validateChannelName, validateMemberName } from "../src/core/security.js";
 import { parseVerifierVerdict } from "../src/core/verdict.js";
 import { cleanupMemberWorkspace, DIRCOPY_MARKER_FILE, provisionMemberWorkspace } from "../src/workspace/workspace.js";
-import { openSqliteDatabase } from "../src/storage/db.js";
+import { openSqliteDatabase, ColonyBoardDB } from "../src/storage/db.js";
+import { registerColonyCommands } from "../src/runtime/commands.js";
 
 function createHarness(repoDir: string, dbPath: string) {
   const tools = new Map<string, any>();
@@ -4163,6 +4164,136 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       expect(coordPromptsAfterKill).toBeGreaterThan(promptsBeforeKill);
     } finally {
       await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("Bug #14: zombie 'working' worker reclaim aborts waiters, cancels quota timers, and respects active tool calls", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug14-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(join(root, "data"), { recursive: true });
+    const rawDb = await openSqliteDatabase(dbPath);
+    const db = new ColonyBoardDB(rawDb, join(root, "data"));
+
+    try {
+      const created = db.createColonyWithCoordinator({
+        title: "Stale colony",
+        objective: "old",
+        coordinatorSessionId: "sess_old_coord",
+        workspaceDir: repoDir,
+      });
+      const worker = db.insertMember({
+        colonyId: created.colony.id,
+        name: "zombie-w1",
+        sessionId: "sess_zombie_w1",
+        role: "worker",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: repoDir,
+        brief: "old work",
+        state: "working",
+      });
+      const oldTs = Date.now() - 10 * 60 * 1000;
+      (rawDb as any).prepare("UPDATE colonies SET updated_at = ? WHERE id = ?").run(oldTs, created.colony.id);
+      (rawDb as any).prepare("UPDATE members SET last_active_at = ? WHERE colony_id = ?").run(oldTs, created.colony.id);
+
+      const commands = new Map<string, any>();
+      const syntheticCalls: any[] = [];
+      const abortedWaiters: string[] = [];
+      const cancelledQuota: Array<{ id: string; reset: boolean | undefined }> = [];
+      let activeTools = 1;
+      let allowEnsure = false;
+
+      const ctx: any = {
+        command: {
+          async transform(fn: Function) {
+            fn({ add: (def: any) => commands.set(def.name, def) });
+          },
+        },
+        session: {
+          async synthetic(args: any) {
+            syntheticCalls.push(args);
+          },
+          async interrupt() {},
+          async prompt() {},
+        },
+        model: { async list() { return []; } },
+      };
+
+      await registerColonyCommands(ctx, {
+        db,
+        stallTimeoutMs: 180_000,
+        exitedSessionColony: new Map(),
+        getRpcHandlers: () => undefined,
+        ensureCoordinator: async (sessionId, title, objective) => {
+          if (!allowEnsure) {
+            throw new Error("active colony exists");
+          }
+          const next = db.createColonyWithCoordinator({
+            title: title ?? "New",
+            objective: objective ?? "New",
+            coordinatorSessionId: sessionId,
+            workspaceDir: repoDir,
+          });
+          return { colonyId: next.colony.id, coordinator: next.coordinator };
+        },
+        getActiveToolCount: (sid) => (sid === "sess_zombie_w1" ? activeTools : 0),
+        resolveWaiterAborted: (memberId) => abortedWaiters.push(memberId),
+        cancelQuotaAutoResume: (memberId, resetAttempts) => cancelledQuota.push({ id: memberId, reset: resetAttempts }),
+        emitColonyChanged: () => {},
+      });
+
+      const colonyCmd = commands.get("colony")!;
+
+      // Active tool call > 0 still blocks reclaim even when inactive past zombieThresholdMs.
+      await colonyCmd.execute({ sessionID: "sess_new_coord", prompt: "New work" });
+      expect(db.getColony(created.colony.id)!.status).toBe("running");
+      expect(abortedWaiters).toEqual([]);
+      expect(cancelledQuota).toEqual([]);
+      expect(syntheticCalls).toHaveLength(1);
+      expect(syntheticCalls[0].text).toContain("active tool call");
+
+      // Once active tool count drops to 0, zombie reclaim succeeds and cleans up waiters/quota timers.
+      activeTools = 0;
+      allowEnsure = true;
+      // Fail first ensureCoordinator call so orphan reclaim runs, then succeed on retry.
+      let ensureCalls = 0;
+      commands.clear();
+      await registerColonyCommands(ctx, {
+        db,
+        stallTimeoutMs: 180_000,
+        exitedSessionColony: new Map(),
+        getRpcHandlers: () => undefined,
+        ensureCoordinator: async (sessionId, title, objective) => {
+          ensureCalls++;
+          if (ensureCalls === 1) throw new Error("active colony exists");
+          const next = db.createColonyWithCoordinator({
+            title: title ?? "New",
+            objective: objective ?? "New",
+            coordinatorSessionId: sessionId,
+            workspaceDir: repoDir,
+          });
+          return { colonyId: next.colony.id, coordinator: next.coordinator };
+        },
+        getActiveToolCount: () => 0,
+        resolveWaiterAborted: (memberId) => abortedWaiters.push(memberId),
+        cancelQuotaAutoResume: (memberId, resetAttempts) => cancelledQuota.push({ id: memberId, reset: resetAttempts }),
+        emitColonyChanged: () => {},
+      });
+
+      await commands.get("colony")!.execute({ sessionID: "sess_new_coord", prompt: "New work" });
+      expect(db.getColony(created.colony.id)!.status).toBe("interrupted");
+      expect(abortedWaiters.sort()).toEqual([created.coordinator.id, worker.id].sort());
+      expect(cancelledQuota.map((q) => `${q.id}:${q.reset}`).sort()).toEqual(
+        [`${created.coordinator.id}:true`, `${worker.id}:true`].sort(),
+      );
+      expect(db.getActiveColonies()).toHaveLength(1);
+    } finally {
+      db.close();
       try {
         rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       } catch {}

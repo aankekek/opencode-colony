@@ -85,7 +85,7 @@
     - **Details:** `gui/state.js` inspects only the single latest verifier post: a non-verdict follow-up post by `@verifier` wipes `PASS` back to `undefined`, while subsequent worker edits/posts after a `PASS` leave `verifierStatus === "PASS"` in the GUI even though `hasFreshVerifierPass` has invalidated it. `gui/state.js` also strips only 3-backtick fences, missing `~~~` and 4+ backtick fences supported in `src/core/verdict.ts`.
     - **Fix:** Compute `verifierStatus` / `hasFreshPass` authoritatively on the server snapshot (and mirror the exact fence + freshness scan in `gui/state.js`).
 
-14. **Zombie `state === "working"` worker rows stuck past `stallTimeoutMs` block `tryReclaimOrphanedColony` on `/colony`**
+14. [x] **Zombie `state === "working"` worker rows stuck past `stallTimeoutMs` block `tryReclaimOrphanedColony` on `/colony`**
     - **Location:** [src/runtime/commands.ts](src/runtime/commands.ts#L68-L95).
     - **Details:** If a child session dies silently in the same process without emitting `session.idle` / `session.deleted`, its row remains `state === "working"`. `tryReclaimOrphanedColony` bails whenever `anyWorking` is true even if `last_active_at` is far past `stallTimeoutMs`, and does not clear in-process `waiters` or `quotaResumeTimers` on reclaim.
     - **Fix:** Allow orphan reclaim when every `"working"` member has exceeded `Math.max(stallTimeoutMs * 2, 120_000)` with zero active tool calls, and clean up `waiters` / `quotaResumeTimers`.

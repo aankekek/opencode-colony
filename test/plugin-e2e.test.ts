@@ -9,7 +9,7 @@ import { KILL_LOCK_GRACE_MS, openSqliteDatabase, ColonyBoardDB } from "../src/st
 async function seedOrphanColony(
   dbPath: string,
   repoDir: string,
-  opts: { coordinatorState?: "waiting" | "working" | "killed"; workingWorkers?: number } = {},
+  opts: { coordinatorState?: "waiting" | "working" | "killed"; workingWorkers?: number; ageMs?: number } = {},
 ): Promise<{ seeded: ColonyBoardDB; colonyId: string }> {
   const seeded = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
   const created = seeded.createColonyWithCoordinator({
@@ -34,7 +34,7 @@ async function seedOrphanColony(
       state: "working",
     });
   }
-  const old = Date.now() - 10 * 60 * 1000;
+  const old = Date.now() - (opts.ageMs ?? 10 * 60 * 1000);
   const raw = (seeded as unknown as { db: any }).db;
   raw.prepare("UPDATE colonies SET updated_at = ? WHERE id = ?").run(old, created.colony.id);
   raw.prepare("UPDATE members SET last_active_at = ? WHERE colony_id = ?").run(old, created.colony.id);
@@ -1151,8 +1151,8 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
 
     try {
       // Coordinator is stale-'working' too, but a non-coordinator worker is genuinely
-      // running: that must block reclaim.
-      const seededOrphan = await seedOrphanColony(dbPath, repoDir, { workingWorkers: 2 });
+      // running (recently active): that must block reclaim.
+      const seededOrphan = await seedOrphanColony(dbPath, repoDir, { workingWorkers: 2, ageMs: 30_000 });
       seeded = seededOrphan.seeded;
       const colonyCmd = commands.get("colony");
 
@@ -1177,6 +1177,47 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       expect(notice).toContain("a worker (");
       expect(notice).toContain("still working");
       expect(notice).toContain('colony{action:"complete"}');
+    } finally {
+      seeded?.close();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("/colony reclaims a zombie 'working' worker past zombie threshold with zero active tools", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-zombie-reclaim-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, commands, promptCalls, syntheticCalls } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let seeded: ColonyBoardDB | undefined;
+
+    try {
+      // Worker is still marked 'working', but last_active_at is 10m ago (past
+      // Math.max(stallTimeoutMs * 2, 120_000) = 6m) and has zero active tool calls.
+      const seededOrphan = await seedOrphanColony(dbPath, repoDir, { workingWorkers: 1, ageMs: 10 * 60 * 1000 });
+      seeded = seededOrphan.seeded;
+      const colonyCmd = commands.get("colony");
+
+      await colonyCmd.execute({
+        sessionID: "sess_coord",
+        prompt: "Build feature Z",
+        delivery: "queue",
+      });
+
+      expect(seeded.getColony(seededOrphan.colonyId)!.status).toBe("interrupted");
+      expect(seeded.listMembers(seededOrphan.colonyId, false)).toHaveLength(0);
+      const active = seeded.getActiveColonies();
+      expect(active).toHaveLength(1);
+      expect(active[0].id).not.toBe(seededOrphan.colonyId);
+      expect(active[0].title).toBe("Build feature Z");
+      expect(syntheticCalls).toHaveLength(0);
+      expect(promptCalls).toHaveLength(1);
+      expect(promptCalls[0].text).toContain("Build feature Z");
     } finally {
       seeded?.close();
       await cleanup();

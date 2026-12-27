@@ -333,6 +333,11 @@ export const colonyRuntimePlugin = Plugin.define({
       return !!entry && (entry.ids.size > 0 || entry.anonymous > 0);
     }
 
+    function getActiveToolCount(sessionId: string): number {
+      const entry = activeToolCalls.get(sessionId);
+      return entry ? entry.ids.size + entry.anonymous : 0;
+    }
+
     function incrementActiveTool(sessionId: string, callId?: string) {
       const entry = activeToolCalls.get(sessionId) ?? { ids: new Set<string>(), anonymous: 0 };
       if (typeof callId === "string" && callId.length > 0) entry.ids.add(callId);
@@ -1461,6 +1466,9 @@ export const colonyRuntimePlugin = Plugin.define({
       getRpcHandlers: () => rpcHandlersRef,
       ensureCoordinator,
       restoreCoordinatorSessionModel,
+      getActiveToolCount,
+      resolveWaiterAborted,
+      cancelQuotaAutoResume,
       emitColonyChanged,
     });
 
