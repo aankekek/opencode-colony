@@ -377,10 +377,6 @@ function registerControlDialog(deps) {
     errorMsg = null;
     changed.Fire();
 
-    /** @type {Partial<Record<ColonyControlRole, string>>} */
-    const updatedRoleModels = {
-      ...(config && config.roleModels ? config.roleModels : {}),
-    };
     /** @type {string[]} */
     const appliedSummaries = [];
     /** @type {string[]} */
@@ -398,22 +394,17 @@ function registerControlDialog(deps) {
           continue;
         }
         const appliedModel = res.model || nextSpec;
-        updatedRoleModels[item.role] = appliedModel;
         delete draftModels[item.role];
+        config = config
+          ? {
+              ...config,
+              roleModels: { ...(config.roleModels || {}), [item.role]: appliedModel },
+            }
+          : { roleModels: { [item.role]: appliedModel }, models: [] };
         appliedSummaries.push(`${item.title} → ${appliedModel}`);
         for (const h of res.rerunMembers || []) {
           if (!rerunHandles.includes(h)) rerunHandles.push(h);
         }
-      }
-
-      if (config) {
-        config = {
-          ...config,
-          roleModels: {
-            ...config.roleModels,
-            ...updatedRoleModels,
-          },
-        };
       }
 
       if (errors.length > 0) {
@@ -1057,6 +1048,8 @@ function registerControlDialog(deps) {
       completing = false;
       saving = false;
       errorMsg = null;
+      config = null;
+      draftModels = {};
       loading = true;
       guard.reset();
       modelPicker.close();

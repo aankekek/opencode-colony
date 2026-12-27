@@ -508,3 +508,200 @@ describe("uninstall dialog GUI-store reset gating (Bug #36)", () => {
     expect(harness.toasts[0]!.variant).toBe("error");
   });
 });
+
+describe("control dialog stale config/draft state (Bug #37)", () => {
+  function setupBug37ControlDialog(options: {
+    loadRoleConfig: () => Promise<any>;
+    onSetRoleModel: (role: string, modelSpec: string) => Promise<any>;
+  }) {
+    const toasts: Array<{ title?: string; description?: string; variant?: string }> = [];
+    const { registerControlDialog } = loadDialogModule("control_dialog.js");
+    let registered: { onDismiss: () => void; render: (view: any) => unknown } | null = null;
+    const triggerPropsByKey = new Map<string, Record<string, any>>();
+    const dropdownPropsByKey = new Map<string, Record<string, any>>();
+    const pickerOpenKeys = new Set<string>();
+    const dialog = registerControlDialog({
+      ctx: {
+        AddDialog(def: any) {
+          registered = def;
+        },
+      },
+      Dialog: {
+        Open() {},
+        Close() {},
+      },
+      Toast: {
+        Show(msg: { title?: string; description?: string; variant?: string }) {
+          toasts.push(msg);
+        },
+      },
+      changed: createMockSignal(),
+      getState: () => ({
+        snapshot: null,
+        counts: { total: 0, active: 0, waiting: 0, posts: 0, paused: false, stalled: false },
+        isBuzzing: false,
+      }),
+      modelPicker: {
+        renderTrigger: () => ({ type: "trigger", args: [] }),
+        renderTriggerButton: (props: Record<string, any>) => {
+          triggerPropsByKey.set(String(props.key), props);
+          return { type: "triggerButton", args: [props] };
+        },
+        renderDropdownPanel: (props: Record<string, any>) => {
+          dropdownPropsByKey.set(String(props.key), props);
+          return { type: "dropdown", args: [props] };
+        },
+        isOpen: (key: string) => pickerOpenKeys.has(key),
+        close() {
+          pickerOpenKeys.clear();
+        },
+      },
+      loadRoleConfig: options.loadRoleConfig,
+      onSetRoleModel: options.onSetRoleModel,
+      onOpenBoard() {},
+    });
+    const view = {
+      Handler: (fn: unknown) => fn,
+      Subscribe() {},
+    };
+    return {
+      dialog,
+      toasts,
+      view,
+      pickerOpenKeys,
+      triggerPropsByKey,
+      dropdownPropsByKey,
+      render: () => registered!.render(view),
+      dismiss: () => registered!.onDismiss(),
+      triggerValueForRole: (role: string) =>
+        triggerPropsByKey.get(`control-role-select-${role}`)?.value as string | undefined,
+      selectDraftForRole: (role: string, spec: string) => {
+        pickerOpenKeys.add(`control-role-select-${role}`);
+        registered!.render(view);
+        const props = dropdownPropsByKey.get(`control-role-select-${role}`);
+        expect(props).toBeDefined();
+        (props!.onSelect as (spec: string) => void)(spec);
+      },
+    };
+  }
+
+  test("reopening clears previous config and unsaved draftModels even if new loadRoleConfig rejects", async () => {
+    const firstCfg = deferred<any>();
+    const secondCfg = deferred<any>();
+    let cfgCall = 0;
+    const harness = setupBug37ControlDialog({
+      loadRoleConfig() {
+        cfgCall++;
+        return cfgCall === 1 ? firstCfg.promise : secondCfg.promise;
+      },
+      onSetRoleModel: async () => ({ ok: true }),
+    });
+
+    harness.dialog.open();
+    firstCfg.resolve({
+      roleModels: {
+        coordinator: "provider/old-coordinator",
+        worker: "provider/old-worker",
+      },
+      models: [],
+    });
+    await flushUninstallTicks();
+
+    const initialTree = harness.render();
+    expect(harness.triggerValueForRole("coordinator")).toBe("provider/old-coordinator");
+    expect(harness.triggerValueForRole("worker")).toBe("provider/old-worker");
+    expect(flattenText(initialTree)).toContain("provider/old-coordinator");
+
+    harness.selectDraftForRole("coordinator", "provider/draft-coordinator");
+    const dirtyTree = harness.render();
+    expect(harness.triggerValueForRole("coordinator")).toBe("provider/draft-coordinator");
+    expect(flattenText(dirtyTree)).toContain("provider/draft-coordinator");
+
+    harness.dismiss();
+    harness.dialog.open();
+
+    // While the second load is pending, stale config must not render role cards.
+    const whilePendingText = flattenText(harness.render());
+    expect(whilePendingText).toContain("Loading role models...");
+    expect(whilePendingText).not.toContain("provider/old-coordinator");
+    expect(whilePendingText).not.toContain("provider/draft-coordinator");
+    expect(whilePendingText).not.toContain("provider/old-worker");
+
+    secondCfg.reject(new Error("BUG37_REFRESH_FAILED"));
+    await flushUninstallTicks();
+
+    const afterRejectTree = harness.render();
+    const afterRejectText = flattenText(afterRejectTree);
+    expect(afterRejectText).toContain("BUG37_REFRESH_FAILED");
+    expect(afterRejectText).not.toContain("provider/old-coordinator");
+    expect(afterRejectText).not.toContain("provider/draft-coordinator");
+    expect(afterRejectText).not.toContain("provider/old-worker");
+    expect(harness.triggerValueForRole("coordinator")).not.toBe("provider/draft-coordinator");
+    expect(harness.triggerValueForRole("coordinator")).not.toBe("provider/old-coordinator");
+    expect(harness.triggerValueForRole("worker")).not.toBe("provider/old-worker");
+    expect(afterRejectText).toContain("No pending model changes");
+    const applyBtn = findNodeByKeyForTest(afterRejectTree, "control-apply-btn");
+    expect(applyBtn).toBeDefined();
+    expect(getTestNodeProps(applyBtn!).disabled).toBe(true);
+  });
+
+  test("handleApply preserves role 1 applied model when role 2 throws, keeps role 2 draft, surfaces error, and resets saving", async () => {
+    const applied: Array<{ role: string; modelSpec: string }> = [];
+    const harness = setupBug37ControlDialog({
+      loadRoleConfig: async () => ({
+        roleModels: {
+          coordinator: "provider/old-coordinator",
+          worker: "provider/old-worker",
+        },
+        models: [],
+      }),
+      onSetRoleModel: async (role: string, modelSpec: string) => {
+        applied.push({ role, modelSpec });
+        if (role === "worker") throw new Error("BUG37_WORKER_APPLY_FAILED");
+        return { ok: true, model: "provider/applied-coordinator" };
+      },
+    });
+
+    harness.dialog.open();
+    await flushUninstallTicks();
+
+    harness.selectDraftForRole("coordinator", "provider/wanted-coordinator");
+    harness.selectDraftForRole("worker", "provider/new-worker");
+    const dirtyTree = harness.render();
+    expect(harness.triggerValueForRole("coordinator")).toBe("provider/wanted-coordinator");
+    expect(harness.triggerValueForRole("worker")).toBe("provider/new-worker");
+
+    const applyBtnBefore = findNodeByKeyForTest(dirtyTree, "control-apply-btn");
+    expect(applyBtnBefore).toBeDefined();
+    expect(getTestNodeProps(applyBtnBefore!).disabled).toBe(false);
+    (getTestNodeProps(applyBtnBefore!).onPress as () => void)();
+    await flushUninstallTicks();
+
+    expect(applied).toEqual([
+      { role: "coordinator", modelSpec: "provider/wanted-coordinator" },
+      { role: "worker", modelSpec: "provider/new-worker" },
+    ]);
+
+    harness.pickerOpenKeys.clear();
+    const afterTree = harness.render();
+    const afterText = flattenText(afterTree);
+
+    // Role 1 committed immediately: shows the applied model, not the old one.
+    expect(harness.triggerValueForRole("coordinator")).toBe("provider/applied-coordinator");
+    expect(afterText).not.toContain("provider/old-coordinator");
+    // Role 2 remains in draft and the error is surfaced.
+    expect(harness.triggerValueForRole("worker")).toBe("provider/new-worker");
+    expect(afterText).toContain("BUG37_WORKER_APPLY_FAILED");
+    expect(harness.toasts).toHaveLength(1);
+    expect(harness.toasts[0]!.title).toBe("Failed to apply role models");
+    expect(harness.toasts[0]!.variant).toBe("error");
+    expect(harness.toasts[0]!.description).toContain("BUG37_WORKER_APPLY_FAILED");
+    // saving reset to false: Apply is enabled again (worker still dirty).
+    const applyBtnAfter = findNodeByKeyForTest(afterTree, "control-apply-btn");
+    expect(applyBtnAfter).toBeDefined();
+    const applyPropsAfter = getTestNodeProps(applyBtnAfter!);
+    expect(applyPropsAfter.text).toBe("Apply Changes");
+    expect(applyPropsAfter.disabled).toBe(false);
+    expect(afterText).toContain("1 role change ready");
+  });
+});
