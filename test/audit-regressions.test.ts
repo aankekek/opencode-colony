@@ -4052,4 +4052,120 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       } catch {}
     }
   });
+
+  test("Bug #10: colony kill pre-validates authorization atomically before mutating any matched group target", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug10-atomic-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    const { ctx, tools } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony")!;
+      const handlers = (ctx as any)._rpcHandlers;
+
+      const addW1 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w1", brief: "Caller" }, { sessionID: "sess_coord" })).content,
+      );
+      const w1Sess = addW1.spawned[0].session_id as string;
+
+      // Spawn a w1-owned helper and a coordinator-owned helper, then assign both the same group_prefix.
+      const addOwned = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "grp-1", brief: "Owned by w1" }, { sessionID: w1Sess })).content,
+      );
+      const addUnowned = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "grp-2", brief: "Owned by coordinator" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addOwned.ok).toBe(true);
+      expect(addUnowned.ok).toBe(true);
+
+      const rawDb = await openSqliteDatabase(dbPath);
+      rawDb
+        .prepare("UPDATE members SET group_prefix = ? WHERE name IN ('grp-1', 'grp-2')")
+        .run("grp");
+      rawDb.close();
+
+      // Non-coordinator w1 attempts to kill the group prefix matching both grp-1 (owned) and grp-2 (unowned).
+      const killRes = JSON.parse(
+        (await colonyTool.execute({ action: "kill", name: "grp" }, { sessionID: w1Sess })).content,
+      );
+      expect(killRes.ok).toBe(false);
+      expect(String(killRes.error)).toContain("@grp-2");
+
+      // Neither member may be killed (zero partial kills).
+      const snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap.members.find((m: any) => m.name === "grp-1")?.state).not.toBe("killed");
+      expect(snap.members.find((m: any) => m.name === "grp-2")?.state).not.toBe("killed");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("Bug #10: killing the last working worker cancels quota auto-resume and wakes idle coordinator", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug10-wake-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    const { ctx, tools, prompts, pushEvent } = createHarness(repoDir, dbPath);
+    ctx.options.quotaResumeDelayMs = 80;
+    ctx.options.autoSpawnVerifier = false;
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony")!;
+      const postTool = tools.get("post_message")!;
+
+      const addW1 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w1", brief: "Done worker" }, { sessionID: "sess_coord" }))
+          .content,
+      );
+      const addW2 = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "w2", brief: "Open worker" }, { sessionID: "sess_coord" }))
+          .content,
+      );
+      const w1Sess = addW1.spawned[0].session_id as string;
+      const w2Sess = addW2.spawned[0].session_id as string;
+
+      // w1 finishes while w2 is still working.
+      await postTool.execute({ text: "[done] track 1 complete" }, { sessionID: w1Sess });
+      pushEvent({ type: "session.status", data: { sessionID: w1Sess, status: { type: "idle" } } });
+
+      // Put coordinator idle (waiting) and schedule a pending quota auto-resume timer on w2.
+      pushEvent({ type: "session.status", data: { sessionID: "sess_coord", status: { type: "idle" } } });
+      pushEvent({
+        type: "session.error",
+        data: { sessionID: w2Sess, error: "429 rate limit exceeded" },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const promptsBeforeKill = prompts.filter((p) => p.sessionID === "sess_coord").length;
+      const workerPromptsBeforeKill = prompts.filter((p) => p.sessionID === w2Sess).length;
+
+      // Kill the last open/working worker.
+      const killRes = JSON.parse(
+        (await colonyTool.execute({ action: "kill", name: "w2" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(killRes.ok).toBe(true);
+
+      // Wait past quotaResumeDelayMs so any uncancelled timer would have fired.
+      await new Promise((r) => setTimeout(r, 120));
+
+      const coordPromptsAfterKill = prompts.filter((p) => p.sessionID === "sess_coord").length;
+      const workerPromptsAfterKill = prompts.filter((p) => p.sessionID === w2Sess).length;
+      expect(workerPromptsAfterKill).toBe(workerPromptsBeforeKill);
+      expect(coordPromptsAfterKill).toBeGreaterThan(promptsBeforeKill);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
 });

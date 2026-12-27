@@ -82,6 +82,7 @@ export interface ColonyToolsDeps {
     excludeMemberIds?: Set<string>,
   ) => Promise<BoardPostRow>;
   maybeWakeIdleCoordinator: (colonyId: string, triggerPost?: BoardPostRow) => Promise<void>;
+  cancelQuotaAutoResume?: (memberId: string, resetAttempts?: boolean) => void;
   getLastWakeSeq: (memberId: string) => number;
   recordWakeSeq: (memberId: string, seq: number) => void;
   resolveWaiterAborted: (memberId: string) => void;
@@ -696,13 +697,14 @@ export async function registerColonyTools(
             targetName = rawTargetName.toLowerCase();
           }
           const allMembers = db.listMembers(caller.colony_id, false);
-          const targets = allMembers.filter(
-            (m) => m.name === targetName || m.group_prefix === targetName,
-          );
+          const exactMatches = allMembers.filter((m) => m.name === targetName);
+          const targets =
+            caller.role !== "coordinator" && exactMatches.length > 0
+              ? exactMatches
+              : allMembers.filter((m) => m.name === targetName || m.group_prefix === targetName);
           if (targets.length === 0) {
             return toolJson({ ok: false, error: `No live member found for "${rawTargetName}".` });
           }
-          const killed: string[] = [];
           for (const t of targets) {
             if (t.role === "coordinator") {
               return toolJson({ ok: false, error: "Cannot kill @coordinator." });
@@ -713,6 +715,11 @@ export async function registerColonyTools(
                 error: `@${caller.name} can only kill helpers it added (not @${t.name}).`,
               });
             }
+          }
+          const killed: string[] = [];
+          let killedWorker = false;
+          for (const t of targets) {
+            deps.cancelQuotaAutoResume?.(t.id, true);
             db.setMemberState(t.id, "killed");
             try {
               db.releaseTasksForMember(t.id);
@@ -770,9 +777,17 @@ export async function registerColonyTools(
               handle: t.name,
             });
             killed.push(t.name);
+            if (t.role === "worker") killedWorker = true;
           }
           if (killed.length > 0) {
             emitColonyChanged({ colonyId: caller.colony_id, reason: "member_killed" });
+            if (killedWorker) {
+              try {
+                await deps.maybeWakeIdleCoordinator(caller.colony_id);
+              } catch (err) {
+                console.warn("[opencode-colony] maybeWakeIdleCoordinator failed after kill:", err);
+              }
+            }
           }
           return toolJson({ ok: true, killed });
         }

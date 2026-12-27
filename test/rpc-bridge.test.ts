@@ -2340,4 +2340,110 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       },
     );
   });
+
+  test("RPC killMember normalizes '@handle', cancels quota auto-resume, and wakes idle coordinator", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-rpc-kill-bug10-"));
+    try {
+      const db = new ColonyBoardDB(await openSqliteDatabase(join(tempDir, "board.sqlite")), tempDir);
+      const { colony } = db.createColonyWithCoordinator({
+        title: "Kill Bug 10",
+        objective: "Test RPC killMember",
+        coordinatorSessionId: "coord-s",
+        workspaceDir: tempDir,
+      });
+      const worker = db.insertMember({
+        colonyId: colony.id,
+        name: "worker-1",
+        role: "worker",
+        sessionId: "worker-s",
+        workspaceMode: "inherit",
+        workspaceDir: tempDir,
+        addedBy: "coordinator",
+        brief: "Worker 1",
+        state: "working",
+      });
+
+      const canceled: Array<{ memberId: string; resetAttempts?: boolean }> = [];
+      const woken: string[] = [];
+      let wakeShouldThrow = false;
+
+      const handlers = createRpcHandlers({
+        ctx: {
+          session: {
+            interrupt: async () => {},
+            switchModel: async () => {},
+          },
+          model: {
+            list: async () => [],
+            default: async () => ({ providerID: "openai", modelID: "gpt-5.4" }),
+          },
+        } as any,
+        db,
+        isDbClosed: () => false,
+        getBoardUrl: () => "http://127.0.0.1:0",
+        getBoardToken: () => "tok",
+        canonicalWorkspaceRoot: tempDir,
+        roleModels: {},
+        persistRoleModels: () => {},
+        getAutoSpawnVerifier: () => false,
+        setAutoSpawnVerifier: () => {},
+        emitColonyChanged: () => {},
+        resolveWaiterAborted: () => {},
+        cancelQuotaAutoResume: (memberId, resetAttempts) => {
+          canceled.push({ memberId, resetAttempts });
+        },
+        maybeWakeIdleCoordinator: async (colonyId) => {
+          woken.push(colonyId);
+          if (wakeShouldThrow) throw new Error("wake boom");
+        },
+        waitForQuiesce: async () => true,
+        pendingKillCleanup: new Map(),
+        switchMemberModelInPlace: async () => ({
+          name: "worker-1",
+          model: "openai/gpt-5.4",
+          preserved_history: true,
+          rerun: false,
+        }),
+        beforeUninstallRuntimeDataDelete: async () => {},
+      });
+
+      const res = (await handlers.killMember({
+        colonyId: colony.id,
+        handle: " @worker-1 ",
+        callerSessionId: "coord-s",
+      })) as { ok: boolean };
+      expect(res.ok).toBe(true);
+      expect(db.listMembers(colony.id, true).find((m) => m.name === "worker-1")?.state).toBe("killed");
+      expect(canceled).toEqual([{ memberId: worker.id, resetAttempts: true }]);
+      expect(woken).toEqual([colony.id]);
+
+      // Best-effort wake errors must not fail killMember.
+      const worker2 = db.insertMember({
+        colonyId: colony.id,
+        name: "worker-2",
+        role: "worker",
+        sessionId: "worker-s2",
+        workspaceMode: "inherit",
+        workspaceDir: tempDir,
+        addedBy: "coordinator",
+        brief: "Worker 1",
+        state: "working",
+      });
+      wakeShouldThrow = true;
+      const res2 = (await handlers.killMember({
+        colonyId: colony.id,
+        handle: "@worker-2",
+        callerSessionId: "coord-s",
+      })) as { ok: boolean };
+      expect(res2.ok).toBe(true);
+      expect(canceled).toEqual([
+        { memberId: worker.id, resetAttempts: true },
+        { memberId: worker2.id, resetAttempts: true },
+      ]);
+      expect(woken).toEqual([colony.id, colony.id]);
+      db.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

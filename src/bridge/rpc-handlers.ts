@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { KILL_LOCK_GRACE_MS, type ColonyBoardDB } from "../storage/db.js";
 import { formatModelSpec, isModelSpecInCatalog, listAvailableModels, resolveAndValidateModel } from "../core/models.js";
 import { resolveRecommendedRoleModels } from "../core/recommended-models.js";
+import { normalizeHandle } from "../core/security.js";
 import type { ColonyChangedEvent, UninstallCategoryId, UninstallResult, UninstallSelection } from "./rpc.js";
 import type { MemberRole, ModelSelection, PendingKillCleanupEntry } from "../types.js";
 import { buildUninstallPlan, executeUninstallPlan } from "./uninstall.js";
@@ -50,6 +51,8 @@ export interface RpcHandlerDeps {
   setAutoSpawnMonitor?: (enabled: boolean) => Promise<boolean> | boolean;
   emitColonyChanged: (event: ColonyChangedEvent) => void;
   resolveWaiterAborted: (memberId: string) => void;
+  cancelQuotaAutoResume?: (memberId: string, resetAttempts?: boolean) => void;
+  maybeWakeIdleCoordinator?: (colonyId: string) => Promise<void>;
   waitForQuiesce: (sessionId: string, timeoutMs?: number) => Promise<boolean>;
   pendingKillCleanup: Map<string, PendingKillCleanupEntry>;
   switchMemberModelInPlace: (
@@ -413,7 +416,13 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
     killMember: async (args?: Record<string, unknown>) => {
       if (deps.isDbClosed()) return { ok: false, error: "Colony database is closed." };
       const colonyId = typeof args?.colonyId === "string" ? args.colonyId : "";
-      const handle = typeof args?.handle === "string" ? args.handle : "";
+      const rawHandle = typeof args?.handle === "string" ? args.handle : "";
+      let handle: string;
+      try {
+        handle = normalizeHandle(rawHandle);
+      } catch {
+        handle = rawHandle.trim().toLowerCase();
+      }
       const reason = typeof args?.reason === "string" ? args.reason : undefined;
       const callerSessionId = typeof args?.callerSessionId === "string" ? args.callerSessionId.trim() : "";
       if (!callerSessionId) return { ok: false, error: "callerSessionId is required." };
@@ -425,7 +434,7 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         .listMembers(colony.id, false)
         .find((m) => m.name === handle);
       if (!target) {
-        return { ok: false, error: `Active member '${handle}' not found in colony '${colonyId}'.` };
+        return { ok: false, error: `Active member '${rawHandle}' not found in colony '${colonyId}'.` };
       }
       if (target.role === "coordinator") {
         return { ok: false, error: "Cannot kill @coordinator." };
@@ -438,6 +447,7 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
       ) {
         return { ok: false, error: `Only @coordinator or the member that added @${target.name} may kill it.` };
       }
+      deps.cancelQuotaAutoResume?.(target.id, true);
       db.setMemberState(target.id, "killed");
       try {
         db.releaseTasksForMember(target.id);
@@ -489,6 +499,13 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         deps.pendingKillCleanup.set(target.id, entry);
       }
       deps.emitColonyChanged({ colonyId: colony.id, reason: "member_killed", handle: target.name, summary: reason });
+      if (target.role === "worker") {
+        try {
+          await deps.maybeWakeIdleCoordinator?.(colony.id);
+        } catch (err) {
+          console.warn("[opencode-colony] maybeWakeIdleCoordinator failed after RPC killMember:", err);
+        }
+      }
       return { ok: true };
     },
     getRoleConfig: async (args?: Record<string, unknown>) => {
