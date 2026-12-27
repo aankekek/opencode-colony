@@ -4349,4 +4349,62 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       } catch {}
     }
   });
+
+  test("Bug #22: failed multi-shard colony add rolls back earlier shards and posts a [system] notice on main", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug22-rollback-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    const { ctx, tools } = createHarness(repoDir, dbPath);
+    let createCalls = 0;
+    const origCreate = ctx.session.create.bind(ctx.session);
+    ctx.session.create = async (args: any) => {
+      createCalls++;
+      if (createCalls === 3) {
+        throw new Error("Simulated shard-3 session create failure");
+      }
+      return origCreate(args);
+    };
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony")!;
+      const handlers = (ctx as any)._rpcHandlers;
+
+      const addRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            {
+              action: "add",
+              name: "shard",
+              brief: "Process shard",
+              tasks: ["Slice 1", "Slice 2", "Slice 3"],
+            },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addRes.ok).toBe(false);
+      expect(String(addRes.error)).toContain("Simulated shard-3 session create failure");
+
+      const snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      const s1 = snap.members.find((m: any) => m.name === "shard-1");
+      const s2 = snap.members.find((m: any) => m.name === "shard-2");
+      expect(s1?.state).toBe("killed");
+      expect(s2?.state).toBe("killed");
+
+      const rollbackPosts = snap.board_posts.filter(
+        (p: any) => p.channel === "main" && p.author === "system" && p.body.includes("[system]"),
+      );
+      expect(rollbackPosts).toHaveLength(1);
+      expect(rollbackPosts[0].body).toContain("@shard-1");
+      expect(rollbackPosts[0].body).toContain("@shard-2");
+      expect(rollbackPosts[0].body).not.toContain("@shard-3");
+      expect(rollbackPosts[0].body).toContain("Simulated shard-3 session create failure");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
 });

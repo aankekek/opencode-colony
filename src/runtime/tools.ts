@@ -648,7 +648,26 @@ export async function registerColonyTools(
                 }
                 emitColonyChanged({ colonyId, reason: "member_killed", handle: m.name });
               }
-              return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
+              const errMessage = err instanceof Error ? err.message : String(err);
+              if (spawnedMembers.length > 0) {
+                try {
+                  const handles = spawnedMembers.map((m) => `@${m.name}`).join(", ");
+                  const body = `[system] Rolled back ${handles} after add failed (assignment posts cancelled): ${errMessage}`;
+                  db.addPost({
+                    colonyId,
+                    channel: "main",
+                    authorName: "system",
+                    body,
+                    mentions: [],
+                    channelMentions: [],
+                    isAll: false,
+                  });
+                  emitColonyChanged({ colonyId, reason: "board_post", summary: body });
+                } catch {
+                  // Best-effort rollback notice; never mask the original error.
+                }
+              }
+              return toolJson({ ok: false, error: errMessage });
             }
           });
           deps.colonyAddLocks.set(colonyId, next);

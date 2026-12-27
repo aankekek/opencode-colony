@@ -127,7 +127,7 @@
 
 ### Low (`P3`)
 
-22. **Failed multi-shard `colony{action:"add"}` rollback leaves orphaned `@shard-k` assignment posts on the board**
+22. [x] **Failed multi-shard `colony{action:"add"}` rollback leaves orphaned `@shard-k` assignment posts on the board**
     - **Location:** [src/runtime/tools.ts](src/runtime/tools.ts#L537-L663), [src/runtime/plugin.ts](src/runtime/plugin.ts#L1069).
     - **Details:** In a multi-shard `add`, `spawnSingleMember` posts `@shard-1 <brief>` immediately per shard. If shard 3 fails, the `catch` block kills shards 1–2 and deletes their sessions/workspaces, leaving phantom assignment posts on `main` with no rollback explanation.
     - **Fix:** Post a `[system]` rollback summary notice in the `catch` block (or defer assignment posts until all shards in the batch finish provisioning).
