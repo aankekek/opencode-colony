@@ -147,29 +147,20 @@ export async function registerPolicyHooks(
     }
 
     if (isReadOnlyRole) {
-      if (
-        isKnownWrite ||
-        isKnownShell ||
-        looksWrite ||
-        toolName.includes("write") ||
-        toolName.includes("edit") ||
-        toolName.includes("exec")
-      ) {
-        const colony = db.getColony(member.colony_id);
-        if (colony) {
-          const targets = extractTargetPaths(toolName, event.input);
-          const verdict = evaluateActionForMember(
-            db,
-            canonicalWorkspaceRoot,
-            member,
-            colony,
-            toolName,
-            targets,
-            effectiveOptions,
-          );
-          if (verdict.decision === "deny") {
-            throw new Error(verdict.reason ?? `[COLONY] Blocked '${toolName}' for read-only @${member.name}.`);
-          }
+      const colony = db.getColony(member.colony_id);
+      if (colony) {
+        const targets = extractTargetPaths(toolName, event.input);
+        const verdict = evaluateActionForMember(
+          db,
+          canonicalWorkspaceRoot,
+          member,
+          colony,
+          toolName,
+          targets,
+          effectiveOptions,
+        );
+        if (verdict.decision === "deny") {
+          throw new Error(verdict.reason ?? `[COLONY] Blocked '${toolName}' for read-only @${member.name}.`);
         }
       }
       if (isKnownWrite || isKnownShell) incrementActiveTool(event.sessionID, event.id);

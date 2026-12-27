@@ -2568,4 +2568,78 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       } catch {}
     }
   });
+
+  test("Bug #6: tool.execute.before denies unknown/MCP tools for read-only roles and post_message rejects narrator", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-readonly-hook-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    mkdirSync(repoDir, { recursive: true });
+    writeFileSync(join(repoDir, "README.md"), "hello\n", "utf8");
+
+    const { ctx, tools, hooks, commands } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      await commands.get("colony").execute({ sessionID: "sess_coord", prompt: "Readonly hook test", delivery: "queue" });
+
+      const addMember = async (name: string, role: string) => {
+        const res = JSON.parse(
+          (await colonyTool.execute({ action: "add", name, role, brief: `role ${role}` }, { sessionID: "sess_coord" })).content,
+        );
+        expect(res.ok).toBe(true);
+        return res.spawned[0].session_id as string;
+      };
+
+      const verifierSession = await addMember("verifier", "verifier");
+      const monitorSession = await addMember("monitor", "monitor");
+      const narratorSession = await addMember("narrator", "narrator");
+
+      const beforeHook = hooks["tool.execute.before"];
+
+      for (const [role, sessionID] of [
+        ["verifier", verifierSession],
+        ["monitor", monitorSession],
+        ["narrator", narratorSession],
+      ] as const) {
+        // Unknown / MCP mutating tools without write keywords are denied
+        await expect(
+          beforeHook({ id: `${role}-gh`, tool: "mcp__github__merge_pull_request", sessionID, input: {} }),
+        ).rejects.toThrow(/read-only/i);
+        await expect(
+          beforeHook({ id: `${role}-slack`, tool: "mcp__slack__post", sessionID, input: {} }),
+        ).rejects.toThrow(/read-only/i);
+
+        // Standard read-only & colony tools are allowed
+        for (const tool of ["read", "glob", "grep", "read_board", "colony_wait", "colony"]) {
+          await expect(
+            beforeHook({ id: `${role}-${tool}`, tool, sessionID, input: {} }),
+          ).resolves.toBeUndefined();
+        }
+      }
+
+      // post_message allowed through hook for verifier and monitor, denied for narrator
+      await expect(
+        beforeHook({ id: "ver-post", tool: "post_message", sessionID: verifierSession, input: { text: "ok" } }),
+      ).resolves.toBeUndefined();
+      await expect(
+        beforeHook({ id: "mon-post", tool: "post_message", sessionID: monitorSession, input: { text: "ok" } }),
+      ).resolves.toBeUndefined();
+      await expect(
+        beforeHook({ id: "nar-post", tool: "post_message", sessionID: narratorSession, input: { text: "nope" } }),
+      ).rejects.toThrow(/read-only/i);
+
+      // Direct post_message tool execution also rejects narrator
+      const narPostRes = JSON.parse(
+        (await postTool.execute({ text: "should fail" }, { sessionID: narratorSession })).content,
+      );
+      expect(narPostRes.ok).toBe(false);
+      expect(narPostRes.error).toContain("narrator");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
 });

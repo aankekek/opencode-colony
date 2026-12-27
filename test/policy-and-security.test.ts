@@ -305,3 +305,88 @@ describe("buildMemberOpeningPrompt sharding", () => {
     expect(prompt).toContain("read_board{seqs:[...]}");
   });
 });
+
+describe("read-only role allowlist & default-deny (Bug #6 / SEC-H3)", () => {
+  test("evaluateActionForMember denies unknown/MCP tools without write keywords and allowlists read-only & colony tools", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-readonly-allowlist-"));
+    try {
+      const sqlite = await openSqliteDatabase(":memory:");
+      const db = new ColonyBoardDB(sqlite, root);
+      try {
+        const { colony } = db.createColonyWithCoordinator({
+          title: "Read-only Allowlist Test",
+          objective: "Verify read-only tool allowlist and narrator post_message denial",
+          coordinatorSessionId: "sess-coord",
+          workspaceDir: root,
+        });
+        const verifier = db.insertMember({
+          colonyId: colony.id,
+          name: "verifier",
+          sessionId: "sess-ver",
+          role: "verifier",
+          addedBy: "coordinator",
+          workspaceMode: "inherit",
+          workspaceDir: root,
+          brief: "Verify",
+          channels: ["main"],
+        });
+        const monitor = db.insertMember({
+          colonyId: colony.id,
+          name: "monitor",
+          sessionId: "sess-mon",
+          role: "monitor",
+          addedBy: "coordinator",
+          workspaceMode: "inherit",
+          workspaceDir: root,
+          brief: "Monitor",
+          channels: ["main"],
+        });
+        const narrator = db.insertMember({
+          colonyId: colony.id,
+          name: "narrator",
+          sessionId: "sess-nar",
+          role: "narrator",
+          addedBy: "coordinator",
+          workspaceMode: "inherit",
+          workspaceDir: root,
+          brief: "Narrate",
+          channels: ["main"],
+        });
+
+        const opts: PluginOptions = { verifierShellPolicy: "ask" };
+        const readOnlyMembers = [verifier, monitor, narrator];
+
+        for (const member of readOnlyMembers) {
+          // Unknown / MCP mutating tools without write keywords must be denied
+          expect(
+            evaluateActionForMember(db, root, member, colony, "mcp__github__merge_pull_request", [], opts).decision,
+          ).toBe("deny");
+          expect(
+            evaluateActionForMember(db, root, member, colony, "mcp__slack__post", [], opts).decision,
+          ).toBe("deny");
+
+          // Standard read-only tools must be allowed
+          for (const tool of ["read", "glob", "grep", "list", "ls", "view", "webfetch", "websearch", "todoread", "question"]) {
+            expect(evaluateActionForMember(db, root, member, colony, tool, [], opts).decision).toBe("allow");
+          }
+
+          // Permitted colony tools must be allowed
+          for (const tool of ["read_board", "colony_wait", "colony"]) {
+            expect(evaluateActionForMember(db, root, member, colony, tool, [], opts).decision).toBe("allow");
+          }
+        }
+
+        // post_message allowed for verifier and monitor, denied for narrator
+        expect(evaluateActionForMember(db, root, verifier, colony, "post_message", [], opts).decision).toBe("allow");
+        expect(evaluateActionForMember(db, root, monitor, colony, "post_message", [], opts).decision).toBe("allow");
+        const narPost = evaluateActionForMember(db, root, narrator, colony, "post_message", [], opts);
+        expect(narPost.decision).toBe("deny");
+        expect(narPost.reason).toContain("read-only");
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

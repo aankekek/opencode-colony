@@ -1034,6 +1034,12 @@ export async function registerColonyTools(
         }
         const caller = db.getActiveMemberBySession(toolCtx.sessionID);
         if (!caller) return toolJson({ ok: false, error: "Session is not an active colony member." });
+        if (caller.role === "narrator") {
+          return toolJson({
+            ok: false,
+            error: `[COLONY] @${caller.name} (narrator) is read-only and may not post messages to the board.`,
+          });
+        }
         const input = rawInput as { text: string; channel?: string; mark_done?: boolean };
         const text = typeof input.text === "string" ? input.text : "";
         const textBytes = Buffer.byteLength(text, "utf8");
