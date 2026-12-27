@@ -1303,6 +1303,31 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
     });
   });
 
+  test("quoted or fenced [done] leaves worker track open while punctuated handoff closes it", async () => {
+    await withBridgeHarness(async ({ registeredTools, registeredHandlers }) => {
+      const colonyTool = registeredTools.get("colony")!;
+      const postTool = registeredTools.get("post_message")!;
+      const toolCtx = { sessionID: "coord-sess-1" };
+      await colonyTool.execute({ action: "title", title: "Done handoff parsing" }, toolCtx);
+      const add = parseToolResult(
+        await colonyTool.execute({ action: "add", name: "solo", brief: "work" }, toolCtx),
+      );
+      const workerCtx = { sessionID: add.spawned[0].session_id };
+
+      await postTool.execute({ text: "Waiting for @api [done] before finishing" }, workerCtx);
+      let snapshot = (await registeredHandlers.getColonySnapshot({ sessionId: "coord-sess-1" })) as any;
+      expect(snapshot.members.find((m: { name: string }) => m.name === "solo").track_status).toBe("open");
+
+      await postTool.execute({ text: "Example:\n```\n@coordinator [done] nope\n```" }, workerCtx);
+      snapshot = (await registeredHandlers.getColonySnapshot({ sessionId: "coord-sess-1" })) as any;
+      expect(snapshot.members.find((m: { name: string }) => m.name === "solo").track_status).toBe("open");
+
+      await postTool.execute({ text: "@coordinator — [done] finished" }, workerCtx);
+      snapshot = (await registeredHandlers.getColonySnapshot({ sessionId: "coord-sess-1" })) as any;
+      expect(snapshot.members.find((m: { name: string }) => m.name === "solo").track_status).toBe("done");
+    });
+  });
+
   test("verification plan unit stays not done after worker [done] and completes only on verifier PASS", async () => {
     await withBridgeHarness(async ({ registeredTools }) => {
       const colonyTool = registeredTools.get("colony")!;

@@ -10,7 +10,7 @@ import {
   hasFreshVerifierPass,
   startStallMonitor,
 } from "../src/runtime/monitor.js";
-import { parseVerifierVerdict } from "../src/core/verdict.js";
+import { isDoneHandoffText, parseVerifierVerdict } from "../src/core/verdict.js";
 import { parseMentionsFromText } from "../src/core/mentions.js";
 import type { BoardPostRow, MemberRow, ColonyRow } from "../src/types.js";
 
@@ -634,6 +634,25 @@ describe("parseVerifierVerdict", () => {
         ["FAIL: broken", "~~~text", "PASS", "Verdict: PASS", "~~~"].join("\r\n"),
       ),
     ).toBe("FAIL");
+  });
+});
+
+describe("isDoneHandoffText", () => {
+  test("matches line-anchored [done] handoffs with optional mentions and punctuation", () => {
+    expect(isDoneHandoffText("[done] done")).toBe(true);
+    expect(isDoneHandoffText("@coordinator [done] done")).toBe(true);
+    expect(isDoneHandoffText("@coordinator: [done] done")).toBe(true);
+    expect(isDoneHandoffText("@coordinator — [done] done")).toBe(true);
+    expect(isDoneHandoffText("@coordinator - [done] done")).toBe(true);
+    expect(isDoneHandoffText("@coordinator, @verifier [done] done")).toBe(true);
+    expect(isDoneHandoffText("Status update\n@coordinator — [done] finished")).toBe(true);
+  });
+
+  test("ignores fenced code blocks, blockquotes, and mid-sentence prose", () => {
+    expect(isDoneHandoffText("```text\n@coordinator [done] example\n```")).toBe(false);
+    expect(isDoneHandoffText("~~~\n@coordinator [done] example\n~~~")).toBe(false);
+    expect(isDoneHandoffText("> @coordinator [done] quoted")).toBe(false);
+    expect(isDoneHandoffText("Waiting for @api [done] before starting")).toBe(false);
   });
 });
 

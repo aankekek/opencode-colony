@@ -3,7 +3,7 @@ import { KILL_LOCK_GRACE_MS, type ColonyBoardDB } from "../storage/db.js";
 import { checkPendingWakePosts, parseMentionsFromText, stripFencedCodeBlocks } from "../core/mentions.js";
 import { formatModelSpec, isModelSpecInCatalog, listAvailableModels } from "../core/models.js";
 import { hasFreshVerifierPass } from "./monitor.js";
-import { parseVerifierVerdict } from "../core/verdict.js";
+import { isDoneHandoffText, parseVerifierVerdict } from "../core/verdict.js";
 import { isVerificationTask } from "../core/verification-tasks.js";
 import type { ColonyChangedEvent } from "../bridge/rpc.js";
 import { normalizeChannelName, normalizeHandle, validateMemberName } from "../core/security.js";
@@ -1062,10 +1062,7 @@ export async function registerColonyTools(
         recent.push(now);
         memberPostTimestamps.set(caller.id, recent);
 
-        const isDonePost =
-          Boolean(input.mark_done) ||
-          /^\s*\[done\]/i.test(text) ||
-          /@\S+\s+\[done\]/i.test(text);
+        const isDonePost = Boolean(input.mark_done) || isDoneHandoffText(text);
         const verifierVerdict = caller.role === "verifier" ? parseVerifierVerdict(text) : undefined;
         const isVerifierPass = verifierVerdict === "PASS";
         const isVerifierFail = verifierVerdict === "FAIL";
