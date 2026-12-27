@@ -1455,6 +1455,8 @@ export const colonyRuntimePlugin = Plugin.define({
       maybeWakeIdleCoordinator,
       resolveWaiterAborted,
       isDbClosed: () => dbClosed,
+      canonicalWorkspaceRoot,
+      pendingKillCleanup,
     });
     eventStreamAbortController = abortController;
 

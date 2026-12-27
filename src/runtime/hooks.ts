@@ -10,7 +10,8 @@ import {
 import { extractTargetPaths, tightenEffect } from "../core/security.js";
 import type { ColonyChangedEvent } from "../bridge/rpc.js";
 import type { ColonyBoardDB } from "../storage/db.js";
-import type { CachedCall, MemberRow, PluginOptions } from "../types.js";
+import type { CachedCall, MemberRow, PendingKillCleanupEntry, PluginOptions } from "../types.js";
+import { cleanupMemberWorkspace } from "../workspace/workspace.js";
 
 type Context = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0];
 
@@ -339,6 +340,10 @@ export interface EventStreamConsumerDeps {
   maybeWakeIdleCoordinator: (colonyId: string) => Promise<void>;
   resolveWaiterAborted: (memberId: string) => void;
   isDbClosed?: () => boolean;
+  /** Repo root used to clean up an isolated workspace when a session is deleted externally. Optional for direct unit-test callers. */
+  canonicalWorkspaceRoot?: string;
+  /** Deferred kill cleanups keyed by member id; a deleted session drains its entry instead of leaving the timer to fire later. Optional for direct unit-test callers. */
+  pendingKillCleanup?: Map<string, PendingKillCleanupEntry>;
 }
 
 // -----------------------------------------------------------------------
@@ -364,6 +369,8 @@ export function startEventStreamConsumer(
     maybeWakeIdleCoordinator,
     resolveWaiterAborted,
     isDbClosed = () => false,
+    canonicalWorkspaceRoot,
+    pendingKillCleanup,
   } = deps;
 
   const abortController = new AbortController();
@@ -421,7 +428,27 @@ export function startEventStreamConsumer(
               clearActiveTools(sessionId);
             }
 
-            const member = db.getActiveMemberBySession(sessionId);
+            let member = db.getActiveMemberBySession(sessionId);
+            if (!member && eventType === "session.deleted") {
+              // A member killed with a deferred cleanup is already in state
+              // 'killed', so the active lookup above misses it — yet its
+              // pendingKillCleanup timer and workspace still need draining
+              // when its session is finally deleted. Fall back to the latest
+              // row for the session, restricted to still-active colonies.
+              // Every step in the session.deleted branch is idempotent, so
+              // re-running it for an already-settled member is harmless.
+              const latest =
+                typeof db.getLatestMemberBySession === "function"
+                  ? db.getLatestMemberBySession(sessionId)
+                  : undefined;
+              if (latest) {
+                const colony =
+                  typeof db.getColony === "function" ? db.getColony(latest.colony_id) : undefined;
+                if (colony && (colony.status === "running" || colony.status === "completing")) {
+                  member = latest;
+                }
+              }
+            }
             if (!member) continue;
 
             if (eventType === "session.status") {
@@ -505,9 +532,71 @@ export function startEventStreamConsumer(
             } else if (eventType === "session.deleted") {
               cancelQuotaAutoResume(member.id, true);
               db.setMemberState(member.id, "killed");
+              // Same teardown as an explicit kill: reopen assigned plan units
+              // (assigned -> open) so a replacement can claim them, instead of
+              // leaving them stranded on a member whose session is gone.
+              try {
+                db.releaseTasksForMember(member.id);
+              } catch (err) {
+                console.warn("[opencode-colony] Failed to release plan units for deleted-session member:", err);
+              }
               resolveWaiterAborted(member.id);
               db.releaseLocksForMember(member.id);
+              // Drain any deferred kill cleanup for this member: cancel its
+              // timer so it cannot fire (and re-release locks / re-clean the
+              // workspace) after this handler has already settled everything.
+              const pendingKill = pendingKillCleanup?.get(member.id);
+              if (pendingKill) {
+                if (pendingKill.timer) clearTimeout(pendingKill.timer);
+                pendingKillCleanup?.delete(member.id);
+                // Drain the deferred entry's own callbacks as well as the
+                // direct teardown above/below. All of these are idempotent
+                // (lock rows already deleted, workspace already removed), so
+                // running both paths guarantees nothing is left whichever
+                // wiring a caller used.
+                try {
+                  pendingKill.releaseLocks();
+                } catch (err) {
+                  console.warn("[opencode-colony] Deferred lock release failed for deleted-session member:", err);
+                }
+                try {
+                  pendingKill.cleanupWorkspace();
+                } catch (err) {
+                  console.warn("[opencode-colony] Deferred workspace cleanup failed for deleted-session member:", err);
+                }
+              }
+              // Clean up the isolated workspace now that the session (and any
+              // tool it was running) is gone. `inherit` has no workspace to
+              // remove; cleanupMemberWorkspace is idempotent on a missing dir.
+              if (member.workspace_mode !== "inherit" && canonicalWorkspaceRoot !== undefined) {
+                try {
+                  const res = cleanupMemberWorkspace({
+                    mode: member.workspace_mode,
+                    dir: member.workspace_dir,
+                    branch: member.workspace_branch,
+                    repoRoot: canonicalWorkspaceRoot,
+                  });
+                  if (res && !res.ok) {
+                    console.warn(
+                      `[opencode-colony] Workspace cleanup failed for deleted-session member @${member.name}: ${res.error ?? "workspace cleanup failed"}`,
+                    );
+                  }
+                } catch (err) {
+                  console.warn("[opencode-colony] Failed to clean up workspace for deleted-session member:", err);
+                }
+              }
               emitColonyChanged({ colonyId: member.colony_id, reason: "member_state", handle: member.name });
+              // If this was the last working member, a parked/idle coordinator
+              // must be woken or it can stall forever waiting for work that
+              // will never report back. The coordinator's own deletion has no
+              // coordinator left to wake.
+              if (member.role !== "coordinator") {
+                try {
+                  await maybeWakeIdleCoordinator(member.colony_id);
+                } catch (err) {
+                  console.warn("[opencode-colony] Failed to wake idle coordinator after session.deleted:", err);
+                }
+              }
             }
           } catch (evErr) {
             console.warn("[opencode-colony] Event handler error:", evErr);

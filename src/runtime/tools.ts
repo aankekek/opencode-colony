@@ -888,12 +888,47 @@ export async function registerColonyTools(
             } catch (err) {
               recordFailure("setColonyStatus(completing)", err);
             }
-            let children: MemberRow[] = [];
+            let allMembers: MemberRow[] = [];
             try {
-              children = db.listMembers(caller.colony_id, false).filter((m) => m.role !== "coordinator");
+              // Include already-killed members: a kill whose cleanup was
+              // deferred (pendingKillCleanup) left their workspace in place,
+              // and listMembers(..., false) would skip reclaiming it here.
+              allMembers = db.listMembers(caller.colony_id, true);
             } catch (err) {
               recordFailure("listMembers", err);
             }
+            // Cancel deferred kill cleanups for this colony first, so no
+            // timer can fire after completion and re-run lock release /
+            // workspace cleanup against a completed colony.
+            for (const m of allMembers) {
+              const entry = deps.pendingKillCleanup?.get(m.id);
+              if (entry) {
+                if (entry.timer) clearTimeout(entry.timer);
+                deps.pendingKillCleanup.delete(m.id);
+              }
+            }
+            const cleanupWorkspace = (m: MemberRow) => {
+              try {
+                // cleanupMemberWorkspace catches its own errors and reports
+                // them as { ok: false, error } instead of throwing, so the
+                // return value must be checked or failures vanish silently.
+                const res = cleanupMemberWorkspace({
+                  mode: m.workspace_mode,
+                  dir: m.workspace_dir,
+                  branch: m.workspace_branch,
+                  repoRoot: deps.canonicalWorkspaceRoot,
+                });
+                if (res && !res.ok) {
+                  recordFailure(
+                    `cleanupMemberWorkspace(${m.name})`,
+                    new Error(res.error ?? "workspace cleanup failed"),
+                  );
+                }
+              } catch (err) {
+                recordFailure(`cleanupMemberWorkspace(${m.name})`, err);
+              }
+            };
+            const children = allMembers.filter((m) => m.state !== "killed" && m.role !== "coordinator");
             for (const c of children) {
               try {
                 deps.resolveWaiterAborted(c.id);
@@ -910,16 +945,13 @@ export async function registerColonyTools(
               } catch (err) {
                 recordFailure(`setMemberState(${c.name})`, err);
               }
-              try {
-                cleanupMemberWorkspace({
-                  mode: c.workspace_mode,
-                  dir: c.workspace_dir,
-                  branch: c.workspace_branch,
-                  repoRoot: deps.canonicalWorkspaceRoot,
-                });
-              } catch (err) {
-                recordFailure(`cleanupMemberWorkspace(${c.name})`, err);
-              }
+              cleanupWorkspace(c);
+            }
+            // Reclaim workspaces of members killed earlier whose cleanup was
+            // deferred. cleanupMemberWorkspace is idempotent (missing dir =>
+            // ok, inherit => no-op), so already-cleaned members are harmless.
+            for (const m of allMembers.filter((m) => m.state === "killed" && m.role !== "coordinator")) {
+              cleanupWorkspace(m);
             }
           } catch (err) {
             recordFailure("teardown", err);

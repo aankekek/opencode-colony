@@ -75,6 +75,19 @@ function createEventStream() {
   };
 }
 
+/** Init a git repo with one commit so `workspace:"share"` worktrees can be provisioned. Cross-platform: autocrlf is pinned off so checkout line endings cannot vary by host git config. */
+function initCommittedGitRepo(repoDir: string): void {
+  execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "test@local"], { stdio: "ignore" });
+  execFileSync("git", ["-C", repoDir, "config", "core.autocrlf", "false"], { stdio: "ignore" });
+  mkdirSync(join(repoDir, "src"), { recursive: true });
+  writeFileSync(join(repoDir, "README.md"), "# Test\n");
+  writeFileSync(join(repoDir, "src", "a.ts"), "export {};\n");
+  execFileSync("git", ["-C", repoDir, "add", "."], { stdio: "ignore" });
+  execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+}
+
 type EventStreamFactory = (callIndex: number) => AsyncIterable<any>;
 
 function createMockContext(
@@ -1625,6 +1638,346 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       expect(result.woken).toBe(false);
       stream.end();
     } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("session.deleted releases locks, reopens its plan unit, removes its share workspace, and wakes the idle coordinator", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-deleted-cleanup-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    initCommittedGitRepo(repoDir);
+
+    const stream = createEventStream();
+    const { ctx, tools, commands, promptCalls } = createMockContext(repoDir, dbPath, {}, () => stream);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let reader: ColonyBoardDB | undefined;
+
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Deleted cleanup test",
+        delivery: "queue",
+      });
+      const planRes = JSON.parse(
+        (await colonyTool.execute({ action: "plan", tasks: ["unit one"] }, { sessionID: "sess_coord" })).content,
+      );
+      expect(planRes.ok).toBe(true);
+      const addRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "w1", brief: "work", workspace: "share" },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(addRes.ok).toBe(true);
+      const workerSession = addRes.spawned[0].session_id;
+      const workspace = JSON.parse(
+        (await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content,
+      ).members.find((m: any) => m.name === "w1").workspace_dir;
+      expect(existsSync(workspace)).toBe(true);
+
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      const colonyId = reader.getActiveColonies()[0].id;
+      const worker = reader.getActiveMemberBySession(workerSession)!;
+      const coord = reader.listMembers(colonyId, true).find((m) => m.role === "coordinator")!;
+      // Share-mode workers cannot use the inherit-only claim tool; claim directly.
+      reader.claimLocksAtomic(colonyId, worker.id, worker.name, ["src/**/*.ts"]);
+      expect(reader.listTasks(colonyId)[0].status).toBe("assigned");
+      // Latest board traffic is an explicit handoff to the coordinator, inserted
+      // directly (bypassing post_message's own wake) while the worker is still
+      // working, so only the deletion of the last worker can wake the coordinator.
+      reader.addPost({
+        colonyId,
+        authorName: "w1",
+        channel: "main",
+        mentions: ["coordinator"],
+        channelMentions: [],
+        isAll: false,
+        body: "@coordinator [done] worker finished",
+      });
+      reader.setMemberState(coord.id, "waiting");
+      reader.close();
+      reader = undefined;
+
+      const promptsBefore = promptCalls.length;
+      stream.push({ type: "session.deleted", data: { sessionID: workerSession } });
+
+      const deadline = Date.now() + 3000;
+      while (
+        Date.now() < deadline &&
+        !(
+          !existsSync(workspace) &&
+          promptCalls.slice(promptsBefore).some((p) => p.sessionID === "sess_coord")
+        )
+      ) {
+        await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+      }
+      expect(existsSync(workspace)).toBe(false);
+      const coordPrompts = promptCalls.slice(promptsBefore).filter((p) => p.sessionID === "sess_coord");
+      expect(coordPrompts.length).toBeGreaterThan(0);
+      expect(coordPrompts[0].text).toContain("handoff");
+
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      expect(reader.getMemberById(worker.id)?.state).toBe("killed");
+      expect(reader.listLocks(colonyId)).toEqual([]);
+      const tasks = reader.listTasks(colonyId);
+      expect(tasks).toHaveLength(1);
+      expect(tasks[0].status).toBe("open");
+      expect(tasks[0].assignee_member_id).toBeNull();
+      expect(reader.getColony(colonyId)?.status).toBe("running");
+      stream.end();
+    } finally {
+      try {
+        reader?.close();
+      } catch {}
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("session.deleted after a deferred kill drains the pending cleanup instead of leaving lock and workspace behind", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-deleted-after-kill-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    initCommittedGitRepo(repoDir);
+
+    const stream = createEventStream();
+    const { ctx, tools, hooks, commands } = createMockContext(repoDir, dbPath, {}, () => stream);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let reader: ColonyBoardDB | undefined;
+
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Deleted after kill test",
+        delivery: "queue",
+      });
+      const addRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "w1", brief: "work", workspace: "share" },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(addRes.ok).toBe(true);
+      const workerSession = addRes.spawned[0].session_id;
+      const workspace = JSON.parse(
+        (await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content,
+      ).members.find((m: any) => m.name === "w1").workspace_dir;
+
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      const colonyId = reader.getActiveColonies()[0].id;
+      const worker = reader.getActiveMemberBySession(workerSession)!;
+      reader.claimLocksAtomic(colonyId, worker.id, worker.name, ["src/**/*.ts"]);
+      reader.close();
+      reader = undefined;
+
+      // An in-flight shell makes the kill defer its cleanup into
+      // pendingKillCleanup (lock + workspace survive the kill itself).
+      await hooks["tool.execute.before"]({
+        id: "call_deleted_after_kill",
+        tool: "shell",
+        input: { command: "echo busy" },
+        sessionID: workerSession,
+      });
+      const killRes = JSON.parse(
+        (await colonyTool.execute({ action: "kill", name: "w1" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(killRes.ok).toBe(true);
+      expect(existsSync(workspace)).toBe(true);
+
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      expect(reader.listLocks(colonyId)).toHaveLength(1);
+      reader.close();
+      reader = undefined;
+
+      // The session is deleted externally before the tool ever quiesces: the
+      // handler must cancel the deferred timer and drain lock + workspace now.
+      const realClearTimeout = globalThis.clearTimeout;
+      let clearedTimers = 0;
+      globalThis.clearTimeout = ((handler: unknown) => {
+        clearedTimers++;
+        return (realClearTimeout as unknown as (h: unknown) => void)(handler);
+      }) as unknown as typeof clearTimeout;
+      try {
+        stream.push({ type: "session.deleted", data: { sessionID: workerSession } });
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline && existsSync(workspace)) {
+          await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+        }
+      } finally {
+        globalThis.clearTimeout = realClearTimeout;
+      }
+      expect(clearedTimers).toBeGreaterThan(0);
+      expect(existsSync(workspace)).toBe(false);
+
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      expect(reader.listLocks(colonyId)).toEqual([]);
+      expect(reader.getMemberById(worker.id)?.state).toBe("killed");
+      stream.end();
+    } finally {
+      try {
+        reader?.close();
+      } catch {}
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("colony complete cancels a deferred kill timer and removes the killed member's share workspace", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-complete-deferred-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    initCommittedGitRepo(repoDir);
+
+    const { ctx, tools, hooks, commands } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let reader: ColonyBoardDB | undefined;
+
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Complete deferred kill test",
+        delivery: "queue",
+      });
+      const addRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "w1", brief: "work", workspace: "share" },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(addRes.ok).toBe(true);
+      const workerSession = addRes.spawned[0].session_id;
+      const workspace = JSON.parse(
+        (await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content,
+      ).members.find((m: any) => m.name === "w1").workspace_dir;
+
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      const colonyId = reader.getActiveColonies()[0].id;
+      const worker = reader.getActiveMemberBySession(workerSession)!;
+      reader.claimLocksAtomic(colonyId, worker.id, worker.name, ["src/**/*.ts"]);
+      reader.close();
+      reader = undefined;
+
+      await hooks["tool.execute.before"]({
+        id: "call_complete_deferred",
+        tool: "shell",
+        input: { command: "echo busy" },
+        sessionID: workerSession,
+      });
+      const killRes = JSON.parse(
+        (await colonyTool.execute({ action: "kill", name: "w1" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(killRes.ok).toBe(true);
+      // Deferred: neither lock nor workspace has been reclaimed yet.
+      expect(existsSync(workspace)).toBe(true);
+
+      const realClearTimeout = globalThis.clearTimeout;
+      let clearedTimers = 0;
+      globalThis.clearTimeout = ((handler: unknown) => {
+        clearedTimers++;
+        return (realClearTimeout as unknown as (h: unknown) => void)(handler);
+      }) as unknown as typeof clearTimeout;
+      let completeRes: any;
+      try {
+        completeRes = JSON.parse(
+          (await colonyTool.execute({ action: "complete" }, { sessionID: "sess_coord" })).content,
+        );
+      } finally {
+        globalThis.clearTimeout = realClearTimeout;
+      }
+      expect(clearedTimers).toBeGreaterThan(0);
+      expect(completeRes.ok).toBe(true);
+      expect(completeRes.status).toBe("completed");
+      expect(existsSync(workspace)).toBe(false);
+
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      expect(reader.getColony(colonyId)?.status).toBe("completed");
+      expect(reader.listLocks(colonyId)).toEqual([]);
+      expect(reader.getMemberById(worker.id)?.state).toBe("killed");
+    } finally {
+      try {
+        reader?.close();
+      } catch {}
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("colony complete reports partial when a killed member's workspace cleanup fails", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-complete-cleanup-fail-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    initCommittedGitRepo(repoDir);
+
+    const { ctx, tools, commands } = createMockContext(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    let reader: ColonyBoardDB | undefined;
+
+    try {
+      const colonyTool = tools.get("colony");
+      await commands.get("colony").execute({
+        sessionID: "sess_coord",
+        prompt: "Complete cleanup failure test",
+        delivery: "queue",
+      });
+      const addRes = JSON.parse(
+        (await colonyTool.execute(
+          { action: "add", name: "wlive", brief: "work", workspace: "inherit" },
+          { sessionID: "sess_coord" },
+        )).content,
+      );
+      expect(addRes.ok).toBe(true);
+
+      // A member killed earlier whose share workspace cleanup was deferred.
+      // Its recorded workspace dir is the git repo root itself: cleanup
+      // removes the directory, after which the `git worktree prune` step runs
+      // with a deleted cwd and fails, so cleanupMemberWorkspace returns
+      // { ok: false, error } instead of throwing. That is the failure mode
+      // completion must surface as { ok: false, partial: true }.
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      const colonyId = reader.getActiveColonies()[0].id;
+      const dead = reader.insertMember({
+        colonyId,
+        name: "wdead",
+        sessionId: "sess_dead",
+        role: "worker",
+        addedBy: "coordinator",
+        workspaceMode: "share",
+        workspaceDir: repoDir,
+        workspaceBranch: null,
+        brief: "deferred cleanup",
+      });
+      reader.setMemberState(dead.id, "killed");
+      reader.close();
+      reader = undefined;
+
+      const completeRes = JSON.parse(
+        (await colonyTool.execute({ action: "complete" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(completeRes.ok).toBe(false);
+      expect(completeRes.partial).toBe(true);
+      expect(completeRes.status).toBe("completed");
+      expect(completeRes.error).toContain("cleanupMemberWorkspace(wdead)");
+
+      reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+      expect(reader.getColony(colonyId)?.status).toBe("completed");
+      expect(reader.listLocks(colonyId)).toEqual([]);
+    } finally {
+      try {
+        reader?.close();
+      } catch {}
       await cleanup();
       try {
         rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });

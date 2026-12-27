@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { PendingKillCleanupEntry } from "../src/types.js";
 import { openSqliteDatabase, ColonyBoardDB } from "../src/storage/db.js";
 import { COORDINATOR_PROTOCOL } from "../src/core/prompts.js";
 import { COLONY_RPC_DEF } from "../src/bridge/rpc.js";
@@ -167,6 +169,51 @@ async function createDirectRoleConfigHandlers(
     beforeUninstallRuntimeDataDelete: async () => {},
   });
   return { db, handlers, persisted, roleModels };
+}
+
+/** Direct RPC handlers over a real on-disk DB, with the repo root kept separate from the DB/data dir so workspace cleanup under test cannot delete the database. */
+async function createDirectCompleteHandlers(
+  tempDir: string,
+  repoDir: string,
+  pendingKillCleanup: Map<string, PendingKillCleanupEntry>,
+) {
+  const db = new ColonyBoardDB(await openSqliteDatabase(join(tempDir, "board.db")), tempDir);
+  const handlers = createRpcHandlers({
+    ctx: {
+      session: {
+        interrupt: async () => {},
+        update: async () => {},
+      },
+    } as any,
+    db,
+    isDbClosed: () => false,
+    getBoardUrl: () => "",
+    getBoardToken: () => "",
+    canonicalWorkspaceRoot: repoDir,
+    roleModels: {},
+    persistRoleModels: () => {},
+    getAutoSpawnVerifier: () => true,
+    setAutoSpawnVerifier: () => {},
+    emitColonyChanged: () => {},
+    resolveWaiterAborted: () => {},
+    waitForQuiesce: async () => true,
+    pendingKillCleanup,
+    switchMemberModelInPlace: async () => {
+      throw new Error("unused");
+    },
+    beforeUninstallRuntimeDataDelete: async () => {},
+  });
+  return { db, handlers };
+}
+
+function initCommittedGitRepo(repoDir: string): void {
+  execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "test@local"], { stdio: "ignore" });
+  execFileSync("git", ["-C", repoDir, "config", "core.autocrlf", "false"], { stdio: "ignore" });
+  writeFileSync(join(repoDir, "README.md"), "# Test\n");
+  execFileSync("git", ["-C", repoDir, "add", "."], { stdio: "ignore" });
+  execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
 }
 
 const wizardCatalogFixture = [
@@ -658,6 +705,165 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       const info = (await registeredHandlers.getBoardInfo()) as { activeCount: number };
       expect(info.activeCount).toBe(0);
     });
+  });
+
+  test("completeColony cancels pending kill timers, cleans killed-member workspaces, and leaves other colonies' timers alone", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-rpc-complete-killed-"));
+    const repoDir = join(tempDir, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    const pendingKillCleanup = new Map<string, PendingKillCleanupEntry>();
+    const { db, handlers } = await createDirectCompleteHandlers(tempDir, repoDir, pendingKillCleanup);
+    let otherTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const { colony } = db.createColonyWithCoordinator({
+        title: "RPC complete killed cleanup",
+        objective: "Bug 28",
+        coordinatorSessionId: "coord-rpc-complete",
+        workspaceDir: repoDir,
+      });
+      const deadWs = join(tempDir, "data", "clones", colony.id, "wdead");
+      mkdirSync(deadWs, { recursive: true });
+      writeFileSync(join(deadWs, "file.txt"), "deferred workspace\n", "utf8");
+      const dead = db.insertMember({
+        colonyId: colony.id,
+        name: "wdead",
+        sessionId: "sess-dead",
+        role: "worker",
+        addedBy: "coordinator",
+        workspaceMode: "branch",
+        workspaceDir: deadWs,
+        workspaceBranch: null,
+        brief: "killed with deferred cleanup",
+      });
+      db.setMemberState(dead.id, "killed");
+      db.insertMember({
+        colonyId: colony.id,
+        name: "wlive",
+        sessionId: "sess-live",
+        role: "worker",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: repoDir,
+        brief: "live",
+      });
+
+      // A deferred kill timer for the killed member: if completion does not
+      // cancel it, it fires shortly after and releases locks a second time.
+      let timerFired = false;
+      const entry: PendingKillCleanupEntry = {
+        memberId: dead.id,
+        sessionId: dead.session_id,
+        releaseLocks: () => {
+          timerFired = true;
+        },
+        cleanupWorkspace: () => {},
+      };
+      entry.timer = setTimeout(() => entry.releaseLocks(), 25);
+      entry.timer.unref?.();
+      pendingKillCleanup.set(dead.id, entry);
+      // An unrelated colony's deferred entry must survive this completion.
+      const otherEntry: PendingKillCleanupEntry = {
+        memberId: "mb_other_colony",
+        sessionId: "sess-other",
+        releaseLocks: () => {},
+        cleanupWorkspace: () => {},
+      };
+      otherTimer = setTimeout(() => {}, 60_000);
+      otherTimer.unref?.();
+      otherEntry.timer = otherTimer;
+      pendingKillCleanup.set("mb_other_colony", otherEntry);
+
+      const res = (await handlers.completeColony({
+        colonyId: colony.id,
+        callerSessionId: "coord-rpc-complete",
+        summary: "done",
+      })) as { ok: boolean; status?: string; partial?: boolean; error?: string };
+
+      expect(res.ok).toBe(true);
+      expect(res.status).toBe("completed");
+      expect(pendingKillCleanup.has(dead.id)).toBe(false);
+      expect(pendingKillCleanup.has("mb_other_colony")).toBe(true);
+      expect(existsSync(deadWs)).toBe(false);
+      expect(db.getColony(colony.id)?.status).toBe("completed");
+
+      // Give the cancelled 25ms timer every chance to (incorrectly) fire.
+      await new Promise((resolveWait) => setTimeout(resolveWait, 75));
+      expect(timerFired).toBe(false);
+    } finally {
+      if (otherTimer) clearTimeout(otherTimer);
+      for (const entry of pendingKillCleanup.values()) {
+        if (entry.timer) clearTimeout(entry.timer);
+      }
+      db.close();
+      try {
+        rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("completeColony reports partial when a killed member's workspace cleanup returns ok:false", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "colony-rpc-complete-fail-"));
+    const repoDir = join(tempDir, "repo");
+    initCommittedGitRepo(repoDir);
+    const pendingKillCleanup = new Map<string, PendingKillCleanupEntry>();
+    const { db, handlers } = await createDirectCompleteHandlers(tempDir, repoDir, pendingKillCleanup);
+    try {
+      const { colony } = db.createColonyWithCoordinator({
+        title: "RPC complete cleanup failure",
+        objective: "Bug 28",
+        coordinatorSessionId: "coord-rpc-fail",
+        workspaceDir: repoDir,
+      });
+      // Killed member recorded with the git repo root as its share workspace:
+      // cleanup removes the directory, then `git worktree prune` runs with a
+      // deleted cwd and fails, so cleanupMemberWorkspace returns
+      // { ok: false, error } rather than throwing. Completion must check the
+      // return value and report partial instead of claiming success.
+      const dead = db.insertMember({
+        colonyId: colony.id,
+        name: "wdead",
+        sessionId: "sess-dead-fail",
+        role: "worker",
+        addedBy: "coordinator",
+        workspaceMode: "share",
+        workspaceDir: repoDir,
+        workspaceBranch: null,
+        brief: "killed with deferred cleanup",
+      });
+      db.setMemberState(dead.id, "killed");
+      const entry: PendingKillCleanupEntry = {
+        memberId: dead.id,
+        sessionId: dead.session_id,
+        releaseLocks: () => {},
+        cleanupWorkspace: () => {},
+      };
+      entry.timer = setTimeout(() => {}, 60_000);
+      entry.timer.unref?.();
+      pendingKillCleanup.set(dead.id, entry);
+
+      const res = (await handlers.completeColony({
+        colonyId: colony.id,
+        callerSessionId: "coord-rpc-fail",
+        summary: "done",
+      })) as { ok: boolean; status?: string; partial?: boolean; error?: string; colony_id?: string };
+
+      expect(res.ok).toBe(false);
+      expect(res.partial).toBe(true);
+      expect(res.status).toBe("completed");
+      expect(res.colony_id).toBe(colony.id);
+      expect(res.error).toContain("cleanupMemberWorkspace(wdead)");
+      expect(pendingKillCleanup.has(dead.id)).toBe(false);
+      expect(db.getColony(colony.id)?.status).toBe("completed");
+      expect(db.listLocks(colony.id)).toEqual([]);
+    } finally {
+      for (const entry of pendingKillCleanup.values()) {
+        if (entry.timer) clearTimeout(entry.timer);
+      }
+      db.close();
+      try {
+        rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
   });
 
   test("resolves a colony only via explicit colonyId or a member sessionId", async () => {
