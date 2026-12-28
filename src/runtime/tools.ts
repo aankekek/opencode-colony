@@ -634,7 +634,6 @@ export async function registerColonyTools(
                     dir: m.workspace_dir,
                     branch: m.workspace_branch,
                     repoRoot: deps.canonicalWorkspaceRoot,
-                    deleteBranch: true,
                   });
                 } catch {
                   // Best-effort cleanup of a rolled-back member workspace.
@@ -737,6 +736,7 @@ export async function registerColonyTools(
             }
           }
           const killed: string[] = [];
+          const preservedWorkspaces: Array<{ name: string; path: string; reason: string; branch: string | null }> = [];
           let killedWorker = false;
           for (const t of targets) {
             deps.cancelQuotaAutoResume?.(t.id, true);
@@ -756,12 +756,20 @@ export async function registerColonyTools(
               db.releaseLocksForMember(t.id);
             };
             const cleanupWorkspace = () => {
-              cleanupMemberWorkspace({
+              const res = cleanupMemberWorkspace({
                 mode: t.workspace_mode,
                 dir: t.workspace_dir,
                 branch: t.workspace_branch,
                 repoRoot: deps.canonicalWorkspaceRoot,
               });
+              if (res?.preserved) {
+                preservedWorkspaces.push({
+                  name: t.name,
+                  path: res.path ?? t.workspace_dir,
+                  reason: res.reason ?? "workspace preserved",
+                  branch: t.workspace_branch,
+                });
+              }
             };
             const quiesced = await deps.waitForQuiesce(t.session_id, 400);
             if (quiesced) {
@@ -809,7 +817,11 @@ export async function registerColonyTools(
               }
             }
           }
-          return toolJson({ ok: true, killed });
+          return toolJson({
+            ok: true,
+            killed,
+            ...(preservedWorkspaces.length > 0 ? { preserved_workspaces: preservedWorkspaces } : {}),
+          });
         }
 
         if (action === "channel") {
@@ -915,6 +927,7 @@ export async function registerColonyTools(
           // `{ok:false, partial:true}` while the colony still ends `completed` and its
           // locks are released, so `getActiveColonies()` never stays blocked.
           const failures: string[] = [];
+          const preservedWorkspaces: Array<{ name: string; path: string; reason: string; branch: string | null }> = [];
           const recordFailure = (step: string, err: unknown) => {
             failures.push(`${step}: ${err instanceof Error ? err.message : String(err)}`);
           };
@@ -954,6 +967,14 @@ export async function registerColonyTools(
                   branch: m.workspace_branch,
                   repoRoot: deps.canonicalWorkspaceRoot,
                 });
+                if (res?.preserved) {
+                  preservedWorkspaces.push({
+                    name: m.name,
+                    path: res.path ?? m.workspace_dir,
+                    reason: res.reason ?? "workspace preserved",
+                    branch: m.workspace_branch,
+                  });
+                }
                 if (res && !res.ok) {
                   recordFailure(
                     `cleanupMemberWorkspace(${m.name})`,
@@ -1040,6 +1061,7 @@ export async function registerColonyTools(
               partial: true,
               board_link: boardLink,
               elapsed_ms: elapsedMs,
+              ...(preservedWorkspaces.length > 0 ? { preserved_workspaces: preservedWorkspaces } : {}),
             });
           }
           return toolJson({
@@ -1048,6 +1070,7 @@ export async function registerColonyTools(
             status: "completed",
             board_link: boardLink,
             elapsed_ms: elapsedMs,
+            ...(preservedWorkspaces.length > 0 ? { preserved_workspaces: preservedWorkspaces } : {}),
           });
         }
 

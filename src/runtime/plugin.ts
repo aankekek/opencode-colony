@@ -1112,16 +1112,25 @@ export const colonyRuntimePlugin = Plugin.define({
               : {}),
           });
           childSessionId = created.id;
-        }
-
-        // Journal the child session as soon as it exists so a crash before
-        // `insertMember` lets startup recovery remove it. Best effort: the
-        // journal row is deleted right after the member row is inserted.
-        if (pendingProvisionId !== undefined && childSessionId) {
-          try {
-            db.setPendingProvisionSession(pendingProvisionId, childSessionId);
-          } catch (err) {
-            console.warn("[opencode-colony] Failed to record pending provision session id:", err);
+          // Journal the child session as soon as it exists so a crash before
+          // `insertMember` lets startup recovery remove it.
+          if (pendingProvisionId !== undefined && childSessionId) {
+            try {
+              db.setPendingProvisionSession(pendingProvisionId, childSessionId);
+            } catch (err) {
+              console.warn("[opencode-colony] Failed to record pending provision session id:", err);
+            }
+          }
+          if (wsMode !== "inherit") {
+            const sessionApi = ctx.session as unknown as {
+              move?: (input: { sessionID: string; directory: string }) => Promise<unknown>;
+            };
+            if (typeof sessionApi.move !== "function") {
+              throw new Error(
+                `ctx.session.move is not available; worker @${cleanName} (${wsMode}) cannot be placed in its provisioned workspace "${provisioned.dir}".`,
+              );
+            }
+            await sessionApi.move({ sessionID: childSessionId, directory: provisioned.dir });
           }
         }
 
@@ -1245,6 +1254,7 @@ export const colonyRuntimePlugin = Plugin.define({
             branch: provisioned.branch,
             repoRoot: canonicalWorkspaceRoot,
             deleteBranch: true,
+            force: true,
           });
         }
         if (pendingProvisionId !== undefined) {

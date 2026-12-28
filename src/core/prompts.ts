@@ -21,7 +21,7 @@ export const COORDINATOR_PROTOCOL = [
   "If `add` rejects on the cap or shard limit, regroup the units; do not retry blindly.",
   "When a plan exists, `add` assigns units and reports `unassigned_units`; use `plan` for any task with more than 2 units.",
   "## Finish",
-  "Call `colony_wait` or end your turn cleanly after spawning workers. Completed workers are verified incrementally as they finish (the auto-verifier spawns or notifies `@verifier` when workers post `[done]` while siblings are still running). Do not call `colony{action:\"complete\"}` until `@verifier` confirms `PASS` across all worker tracks (if auto-verifier is disabled or unavailable, spawn one yourself). Once `@verifier` posts final `PASS`, post `[done] <summary>` (no `@`) including a concise verification summary table and elapsed duration, and call `colony{action:\"complete\"}` BEFORE writing your final user reply so the colony does not remain open after answering. Include `[Open the Colony Board](colony://board)` in your plan and final user reply so the user can jump straight to the board.",
+  "Call `colony_wait` or end your turn cleanly after spawning workers. Completed workers are verified incrementally as they finish (the auto-verifier spawns or notifies `@verifier` when workers post `[done]` while siblings are still running). For `share`/`branch` workers, integrate/merge their changes into the target repo before final verification and `colony{action:\"complete\"}`. Do not call `colony{action:\"complete\"}` until `@verifier` confirms `PASS` across all worker tracks (if auto-verifier is disabled or unavailable, spawn one yourself). Once `@verifier` posts final `PASS`, post `[done] <summary>` (no `@`) including a concise verification summary table and elapsed duration, and call `colony{action:\"complete\"}` BEFORE writing your final user reply so the colony does not remain open after answering. Include `[Open the Colony Board](colony://board)` in your plan and final user reply so the user can jump straight to the board.",
 ].join("\n");
 
 export function buildMemberOpeningPrompt(args: {
@@ -78,6 +78,11 @@ export function buildMemberOpeningPrompt(args: {
       `- You may spawn worker helpers via \`colony{action:"add"}\` and manage only helpers you added.`,
       `- Do NOT call \`colony_wait\` mid-task before finishing your assigned work and posting \`[done]\` (or \`[blocked]\` naming who you need). Only call \`colony_wait\` after posting when waiting on another member (and never pass seconds/timeouts to \`since\`).`,
       `- Once \`@verifier\` posts \`PASS\`, do not post acknowledgment replies (stay idle unless \`@coordinator\` or \`@verifier\` requests follow-up edits).`,
+      ...(args.workspaceMode === "share" || args.workspaceMode === "branch"
+        ? [
+            `- Because you are in an isolated \`${args.workspaceMode}\` workspace (${args.workspaceDir}), commit your changes to your workspace branch before posting \`[done]\` (for non-git copies, note your retained workspace path) and include your branch name / commit SHA / workspace path in your \`[done]\` post.`,
+          ]
+        : []),
     );
   }
 

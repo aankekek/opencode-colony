@@ -323,12 +323,69 @@ export function cleanupMemberWorkspace(args: {
   branch: string | null;
   repoRoot: string;
   deleteBranch?: boolean;
-}): { ok: boolean; error?: string } {
+  force?: boolean;
+}): { ok: boolean; error?: string; preserved?: boolean; reason?: string; path?: string } {
   if (args.mode === "inherit") return { ok: true };
+  const force = args.force === true;
   const errors: string[] = [];
   const git = isGitRepo(args.repoRoot);
   const checkoutDir = git ? stripGitSubdir(args.dir, getGitSubdir(args.repoRoot)) : args.dir;
   if (args.mode === "share" && git) {
+    if (!force) {
+      if (!existsSync(checkoutDir)) {
+        try {
+          runGit(["worktree", "prune", "--expire", "now"], args.repoRoot);
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : String(err));
+        }
+        if (errors.length > 0) {
+          console.warn(`[opencode-colony] Workspace cleanup warning for ${checkoutDir}: ${errors.join("; ")}`);
+          return { ok: false, error: errors.join("; ") };
+        }
+        return { ok: true };
+      }
+      let statusOut = "";
+      let inspectFailed = false;
+      try {
+        statusOut = runGit(["status", "--porcelain", "--untracked-files=all"], checkoutDir);
+      } catch (err) {
+        inspectFailed = true;
+        console.warn(
+          `[opencode-colony] Preserving share worktree ${checkoutDir}: git status failed (${err instanceof Error ? err.message : String(err)})`,
+        );
+      }
+      if (inspectFailed) {
+        return {
+          ok: true,
+          preserved: true,
+          reason: "git status inspection failed; worktree preserved to avoid data loss",
+          path: checkoutDir,
+        };
+      }
+      if (statusOut.length > 0) {
+        return {
+          ok: true,
+          preserved: true,
+          reason: "worktree has uncommitted or untracked changes",
+          path: checkoutDir,
+        };
+      }
+      try {
+        runGit(["worktree", "remove", checkoutDir], args.repoRoot);
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+      try {
+        runGit(["worktree", "prune", "--expire", "now"], args.repoRoot);
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+      if (errors.length > 0) {
+        console.warn(`[opencode-colony] Workspace cleanup warning for ${checkoutDir}: ${errors.join("; ")}`);
+        return { ok: false, error: errors.join("; ") };
+      }
+      return { ok: true };
+    }
     try {
       runGit(["worktree", "remove", "--force", checkoutDir], args.repoRoot);
     } catch {
@@ -359,6 +416,14 @@ export function cleanupMemberWorkspace(args: {
       return { ok: false, error: errors.join("; ") };
     }
     return { ok: true };
+  }
+  if (!force) {
+    if (!existsSync(checkoutDir)) return { ok: true };
+    const reason =
+      args.mode === "branch" && git
+        ? "standalone git clone preserved by default (may contain local commits)"
+        : "non-git branch copy preserved by default (no git history to recover)";
+    return { ok: true, preserved: true, reason, path: checkoutDir };
   }
   try {
     if (existsSync(checkoutDir)) {

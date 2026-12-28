@@ -113,6 +113,10 @@ function createHarness(repoDir: string, dbPath: string) {
         sessions.set(id, { id, ...input });
         return { id };
       },
+      async move(input: { sessionID: string; directory: string }) {
+        const existing = sessions.get(input.sessionID);
+        if (existing) existing.location = { directory: input.directory };
+      },
       async get({ sessionID }: { sessionID: string }) {
         return sessions.get(sessionID);
       },
@@ -2406,6 +2410,17 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
         repoRoot: root,
       });
       expect(cleaned.ok).toBe(true);
+      expect(cleaned.preserved).toBe(true);
+      expect(existsSync(okWs.dir)).toBe(true);
+
+      const forced = cleanupMemberWorkspace({
+        mode: okWs.mode,
+        dir: okWs.dir,
+        branch: okWs.branch,
+        repoRoot: root,
+        force: true,
+      });
+      expect(forced.ok).toBe(true);
       expect(existsSync(okWs.dir)).toBe(false);
 
       expect(() =>

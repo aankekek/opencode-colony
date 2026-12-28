@@ -112,6 +112,7 @@ function createMockContext(
 
   sessions.set("sess_coord", {
     id: "sess_coord",
+    location: { directory: repoDir },
     model: { providerID: "anthropic", id: "claude-sonnet-4-6", variant: "low" },
   });
 
@@ -182,10 +183,17 @@ function createMockContext(
       },
       async move(input: any) {
         moveCalls.push(input);
+        const existing = sessions.get(input.sessionID);
+        if (existing) {
+          existing.location = { directory: input.directory };
+        }
       },
       async create(input: any) {
         const id = `sess_${seqCounter++}`;
-        sessions.set(id, { id, ...input });
+        // Simulate OpenCode 2.6.7: ignore `location` when `parentID` is set.
+        const parent = input.parentID ? sessions.get(input.parentID) : undefined;
+        const location = parent ? parent.location : input.location;
+        sessions.set(id, { id, ...input, location });
         return { id };
       },
       async get({ sessionID }: { sessionID: string }) {
@@ -584,6 +592,103 @@ describe("Colony Runtime E2E (1:1 Antigravity + Review 3 Gate)", () => {
       }, { sessionID: "sess_coord" })).content);
       expect(missingMove.ok).toBe(false);
       expect(missingMove.error).toContain("ctx.session.move is not available");
+      expect(removed).toHaveLength(2);
+    } finally {
+      await cleanup();
+      rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
+
+  test("issue #5: non-fork share/branch workers move to their workspace before first prompt, inherit skips move, fork moves once, and move failure rolls back", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-issue5-move-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.email", "test@local"], { stdio: "ignore" });
+    writeFileSync(join(repoDir, "README.md"), "# Test\n");
+    execFileSync("git", ["-C", repoDir, "add", "."], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+
+    const harness = createMockContext(repoDir, dbPath);
+    const removed: string[] = [];
+    harness.ctx.session.remove = async ({ sessionID }: { sessionID: string }) => {
+      removed.push(sessionID);
+    };
+    const dirAtFirstPrompt = new Map<string, string | undefined>();
+    const origPrompt = harness.ctx.session.prompt;
+    harness.ctx.session.prompt = async (input: any) => {
+      if (!dirAtFirstPrompt.has(input.sessionID)) {
+        dirAtFirstPrompt.set(input.sessionID, harness.sessions.get(input.sessionID)?.location?.directory);
+      }
+      return origPrompt(input);
+    };
+
+    const cleanup = (await colonyRuntimePlugin.setup(harness.ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = harness.tools.get("colony");
+      await harness.commands.get("colony").execute({ sessionID: "sess_coord", prompt: "Issue 5", delivery: "queue" });
+
+      // 1. Ordinary inherit worker does NOT call session.move
+      const inheritRes = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "inh", brief: "inherit task", workspace: "inherit" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(inheritRes.ok).toBe(true);
+      expect(harness.moveCalls).toHaveLength(0);
+
+      // 2. Non-fork share worker calls session.move once and is in its worktree at first prompt
+      const shareRes = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "shw", brief: "share task", workspace: "share" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(shareRes.ok).toBe(true);
+      expect(harness.moveCalls).toHaveLength(1);
+      const shareSessionId = harness.moveCalls[0].sessionID;
+      expect(harness.sessions.get(shareSessionId)?.title).toContain("@shw");
+      expect(harness.moveCalls[0].directory).toContain("worktrees");
+      expect(dirAtFirstPrompt.get(shareSessionId)).toBe(harness.moveCalls[0].directory);
+      expect(dirAtFirstPrompt.get(shareSessionId)).not.toBe(repoDir);
+
+      // 3. Non-fork branch worker calls session.move once and is in its clone at first prompt
+      const branchRes = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "brw", brief: "branch task", workspace: "branch" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(branchRes.ok).toBe(true);
+      expect(harness.moveCalls).toHaveLength(2);
+      const branchSessionId = harness.moveCalls[1].sessionID;
+      expect(harness.sessions.get(branchSessionId)?.title).toContain("@brw");
+      expect(harness.moveCalls[1].directory).toContain("clones");
+      expect(dirAtFirstPrompt.get(branchSessionId)).toBe(harness.moveCalls[1].directory);
+      expect(dirAtFirstPrompt.get(branchSessionId)).not.toBe(repoDir);
+
+      // 4. Fork into share moves exactly once
+      const forkRes = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "fkw", brief: "fork task", fork: "inh", workspace: "share" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(forkRes.ok).toBe(true);
+      expect(harness.moveCalls).toHaveLength(3);
+      expect(harness.moveCalls[2].directory).toContain("fkw");
+      expect(dirAtFirstPrompt.get(harness.moveCalls[2].sessionID)).toBe(harness.moveCalls[2].directory);
+
+      // 5. Rejected session.move on non-fork share rolls back cleanly
+      harness.ctx.session.move = async (input: any) => {
+        harness.moveCalls.push(input);
+        throw new Error("non-fork move rejected");
+      };
+      const rejectedRes = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "bad1", brief: "fail", workspace: "share" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(rejectedRes.ok).toBe(false);
+      expect(rejectedRes.error).toContain("non-fork move rejected");
+      expect(removed).toHaveLength(1);
+      expect(existsSync(harness.moveCalls[3].directory)).toBe(false);
+
+      // 6. Missing session.move on non-fork share rolls back cleanly
+      delete harness.ctx.session.move;
+      const missingRes = JSON.parse(
+        (await colonyTool.execute({ action: "add", name: "bad2", brief: "fail", workspace: "share" }, { sessionID: "sess_coord" })).content,
+      );
+      expect(missingRes.ok).toBe(false);
+      expect(missingRes.error).toContain("ctx.session.move is not available");
       expect(removed).toHaveLength(2);
     } finally {
       await cleanup();

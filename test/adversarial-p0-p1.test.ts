@@ -76,6 +76,10 @@ function createTestHarness(repoDir: string, dbPath: string) {
         sessions.set(id, { id, ...input });
         return { id };
       },
+      async move(input: { sessionID: string; directory: string }) {
+        const existing = sessions.get(input.sessionID);
+        if (existing) existing.location = { directory: input.directory };
+      },
       async get({ sessionID }: { sessionID: string }) {
         return sessions.get(sessionID);
       },

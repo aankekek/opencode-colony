@@ -783,7 +783,8 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
       expect(res.status).toBe("completed");
       expect(pendingKillCleanup.has(dead.id)).toBe(false);
       expect(pendingKillCleanup.has("mb_other_colony")).toBe(true);
-      expect(existsSync(deadWs)).toBe(false);
+      // Preserved by default for non-git/branch workspaces so local work isn't lost on complete.
+      expect(existsSync(deadWs)).toBe(true);
       expect(db.getColony(colony.id)?.status).toBe("completed");
 
       // Give the cancelled 25ms timer every chance to (incorrectly) fire.

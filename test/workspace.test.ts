@@ -82,6 +82,18 @@ describe("provisionMemberWorkspace (Bug #29)", () => {
         repoRoot: subdir,
       });
       expect(cleaned.ok).toBe(true);
+      expect(cleaned.preserved).toBe(true);
+      expect(cleaned.path).toBe(checkoutRoot);
+      expect(existsSync(checkoutRoot)).toBe(true);
+
+      const forced = cleanupMemberWorkspace({
+        mode: "branch",
+        dir: ws.dir,
+        branch: ws.branch,
+        repoRoot: subdir,
+        force: true,
+      });
+      expect(forced.ok).toBe(true);
       expect(existsSync(checkoutRoot)).toBe(false);
     } finally {
       cleanupRoot(root);
@@ -120,6 +132,7 @@ describe("provisionMemberWorkspace (Bug #29)", () => {
         branch: ws.branch,
         repoRoot: subdir,
         deleteBranch: true,
+        force: true,
       });
       expect(cleaned.ok).toBe(true);
       expect(existsSync(checkoutRoot)).toBe(false);
@@ -266,6 +279,101 @@ describe("provisionMemberWorkspace (Bug #29)", () => {
       // The pre-existing branch must survive rollback untouched.
       expect(branchExists(repoDir, branch)).toBe(true);
       expect(git(["rev-parse", `refs/heads/${branch}`], repoDir)).toBe(branchSha);
+    } finally {
+      cleanupRoot(root);
+    }
+  });
+
+  test("cleanupMemberWorkspace preserves dirty share worktrees, removes clean share worktrees without --force, and preserves non-git branch copies by default", () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-ws-preserve-"));
+    const repoDir = join(root, "repo");
+    const nonGitDir = join(root, "nongit");
+    const dataDir = join(root, "data");
+    try {
+      configureRepo(repoDir);
+      commitFile(repoDir, "README.md", "hello\n");
+
+      // Dirty share worktree preserved when force is false
+      const dirtyShare = provisionMemberWorkspace({
+        mode: "share",
+        repoRoot: repoDir,
+        dataDir,
+        colonyId: "preserve",
+        memberName: "dirty",
+      });
+      writeFileSync(join(dirtyShare.dir, "untracked.txt"), "wip\n", "utf8");
+      const dirtyRes = cleanupMemberWorkspace({
+        mode: "share",
+        dir: dirtyShare.dir,
+        branch: dirtyShare.branch,
+        repoRoot: repoDir,
+      });
+      expect(dirtyRes.ok).toBe(true);
+      expect(dirtyRes.preserved).toBe(true);
+      expect(dirtyRes.path).toBe(dirtyShare.dir);
+      expect(existsSync(dirtyShare.dir)).toBe(true);
+
+      // force: true removes dirty share worktree
+      const forcedDirty = cleanupMemberWorkspace({
+        mode: "share",
+        dir: dirtyShare.dir,
+        branch: dirtyShare.branch,
+        repoRoot: repoDir,
+        deleteBranch: true,
+        force: true,
+      });
+      expect(forcedDirty.ok).toBe(true);
+      expect(existsSync(dirtyShare.dir)).toBe(false);
+
+      // Clean share worktree removed without --force, branch kept by default
+      const cleanShare = provisionMemberWorkspace({
+        mode: "share",
+        repoRoot: repoDir,
+        dataDir,
+        colonyId: "preserve",
+        memberName: "clean",
+      });
+      const cleanRes = cleanupMemberWorkspace({
+        mode: "share",
+        dir: cleanShare.dir,
+        branch: cleanShare.branch,
+        repoRoot: repoDir,
+      });
+      expect(cleanRes.ok).toBe(true);
+      expect(cleanRes.preserved).toBeUndefined();
+      expect(existsSync(cleanShare.dir)).toBe(false);
+      expect(branchExists(repoDir, cleanShare.branch!)).toBe(true);
+
+      // Non-git branch copy preserved by default, removed with force: true
+      mkdirSync(nonGitDir, { recursive: true });
+      writeFileSync(join(nonGitDir, "notes.txt"), "important\n", "utf8");
+      const nonGitCopy = provisionMemberWorkspace({
+        mode: "branch",
+        repoRoot: nonGitDir,
+        dataDir,
+        colonyId: "preserve",
+        memberName: "dircopy",
+      });
+      const copyRes = cleanupMemberWorkspace({
+        mode: "branch",
+        dir: nonGitCopy.dir,
+        branch: null,
+        repoRoot: nonGitDir,
+      });
+      expect(copyRes.ok).toBe(true);
+      expect(copyRes.preserved).toBe(true);
+      expect(copyRes.path).toBe(nonGitCopy.dir);
+      expect(existsSync(nonGitCopy.dir)).toBe(true);
+
+      const forcedCopy = cleanupMemberWorkspace({
+        mode: "branch",
+        dir: nonGitCopy.dir,
+        branch: null,
+        repoRoot: nonGitDir,
+        force: true,
+      });
+      expect(forcedCopy.ok).toBe(true);
+      expect(existsSync(nonGitCopy.dir)).toBe(false);
     } finally {
       cleanupRoot(root);
     }
