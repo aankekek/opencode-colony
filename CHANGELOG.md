@@ -4,6 +4,14 @@ All notable changes to opencode-colony are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-28
+
+### Fixed
+
+- Isolated `share` and `branch` workers now explicitly call `ctx.session.move` after `ctx.session.create` (matching the `fork` path) so they open in their provisioned worktree/clone on OpenCode 2.6.7+, where `location` is ignored when `parentID` is set (#5).
+- `cleanupMemberWorkspace` now preserves dirty `share` worktrees (including untracked files and failed git status inspections), Git `branch` clones, and non-Git `branch` copies by default during `kill` and `complete` teardown instead of force-deleting uncommitted or unmerged work; `force: true` is reserved for pre-work rollback/orphan recovery, and `kill`/`complete` report `preserved_workspaces`.
+- Updated coordinator, isolated worker, and auto-verifier prompts/notifications to cover committing changes, integrating isolated branches before final verification/completion, and pointing `@verifier` at isolated worker workspaces.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added
