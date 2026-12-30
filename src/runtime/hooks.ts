@@ -333,6 +333,8 @@ export interface EventStreamConsumerDeps {
   isDbClosed?: () => boolean;
   /** Repo root used to clean up an isolated workspace when a session is deleted externally. Optional for direct unit-test callers. */
   canonicalWorkspaceRoot?: string;
+  /** Colony data directory used to validate provisioned checkout roots during cleanup. */
+  dataDir?: string;
   /** Deferred kill cleanups keyed by member id; a deleted session drains its entry instead of leaving the timer to fire later. Optional for direct unit-test callers. */
   pendingKillCleanup?: Map<string, PendingKillCleanupEntry>;
 }
@@ -361,6 +363,7 @@ export function startEventStreamConsumer(
     resolveWaiterAborted,
     isDbClosed = () => false,
     canonicalWorkspaceRoot,
+    dataDir,
     pendingKillCleanup,
   } = deps;
 
@@ -576,6 +579,9 @@ export function startEventStreamConsumer(
                   const res = cleanupMemberWorkspace({
                     mode: member.workspace_mode,
                     dir: member.workspace_dir,
+                    dataDir,
+                    colonyId: member.colony_id,
+                    memberName: member.name,
                     branch: member.workspace_branch,
                     repoRoot: canonicalWorkspaceRoot,
                   });

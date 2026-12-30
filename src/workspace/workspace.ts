@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ColonyBoardDB, PendingProvisionRow } from "../storage/db.js";
 import type { WorkspaceMode } from "../types.js";
 
@@ -78,28 +78,6 @@ function resolveCheckoutWorkDir(checkoutDir: string, relSubdir: string): string 
   return existsSync(subDir) ? subDir : checkoutDir;
 }
 
-/**
- * If `dir` ends with `relSubdir`, returns the parent checkout root directory
- * so cleanup removes the full provisioned worktree/clone instead of only the
- * nested subdirectory.
- */
-function stripGitSubdir(dir: string, relSubdir: string): string {
-  if (!relSubdir) return dir;
-  const resolvedDir = resolve(dir);
-  const segs = relSubdir.split(/[\\/]+/).filter(Boolean);
-  let candidate = resolvedDir;
-  for (let i = 0; i < segs.length; i++) {
-    const parent = dirname(candidate);
-    if (parent === candidate) return resolvedDir;
-    candidate = parent;
-  }
-  const joined = join(candidate, relSubdir);
-  if (resolve(joined) === resolvedDir || canonicalizePath(joined) === canonicalizePath(resolvedDir)) {
-    return candidate;
-  }
-  return resolvedDir;
-}
-
 /** Mirrors ColonyBoardDB's pid-liveness check without exposing it as public API. */
 function isPidAlive(pid: number | null | undefined): boolean {
   if (!pid || pid <= 0) return false;
@@ -113,7 +91,10 @@ function isPidAlive(pid: number | null | undefined): boolean {
 
 export interface ProvisionedWorkspace {
   mode: WorkspaceMode;
+  /** Working directory for the member (checkout root, or the git subdir when it exists). */
   dir: string;
+  /** Exact provisioned checkout root (worktree/clone/copy directory). */
+  checkoutDir: string;
   branch: string | null;
 }
 
@@ -224,7 +205,7 @@ export function provisionMemberWorkspace(args: {
   copyLimits?: { maxEntries?: number; maxBytes?: number };
 }): ProvisionedWorkspace {
   if (args.mode === "inherit") {
-    return { mode: "inherit", dir: args.repoRoot, branch: null };
+    return { mode: "inherit", dir: args.repoRoot, checkoutDir: args.repoRoot, branch: null };
   }
 
   const git = isGitRepo(args.repoRoot);
@@ -277,7 +258,7 @@ export function provisionMemberWorkspace(args: {
       }
       throw err;
     }
-    return { mode: "share", dir: resolveCheckoutWorkDir(checkoutDir, relSubdir), branch };
+    return { mode: "share", dir: resolveCheckoutWorkDir(checkoutDir, relSubdir), checkoutDir, branch };
   }
 
   // branch: isolated clone (git) or bounded copy (non-git)
@@ -291,7 +272,7 @@ export function provisionMemberWorkspace(args: {
     const maxEntries = args.copyLimits?.maxEntries ?? MAX_BRANCH_COPY_ENTRIES;
     const maxBytes = args.copyLimits?.maxBytes ?? MAX_BRANCH_COPY_BYTES;
     copyNonGitWorkspace(args.repoRoot, checkoutDir, args.dataDir, maxEntries, maxBytes);
-    return { mode: "branch", dir: checkoutDir, branch: null };
+    return { mode: "branch", dir: checkoutDir, checkoutDir, branch: null };
   }
   // `repoRoot` may be a subdirectory inside a Git repo; `git clone` cannot
   // clone a subdirectory that does not contain `.git`, so clone from the
@@ -314,22 +295,136 @@ export function provisionMemberWorkspace(args: {
     }
     throw err;
   }
-  return { mode: "branch", dir: resolveCheckoutWorkDir(checkoutDir, relSubdir), branch };
+  return { mode: "branch", dir: resolveCheckoutWorkDir(checkoutDir, relSubdir), checkoutDir, branch };
 }
 
-export function cleanupMemberWorkspace(args: {
+export interface CleanupWorkspaceArgs {
   mode: WorkspaceMode;
   dir: string;
   branch: string | null;
   repoRoot: string;
+  /** Exact provisioned checkout root when known (from ProvisionedWorkspace). */
+  checkoutDir?: string;
+  /** Optional member identity used to validate the expected checkout root. */
+  dataDir?: string;
+  colonyId?: string;
+  memberName?: string;
   deleteBranch?: boolean;
   force?: boolean;
-}): { ok: boolean; error?: string; preserved?: boolean; reason?: string; path?: string } {
+}
+
+function samePath(a: string, b: string): boolean {
+  return resolve(a) === resolve(b) || canonicalizePath(a) === canonicalizePath(b);
+}
+
+function isSameOrAncestorPath(ancestor: string, child: string): boolean {
+  const rel = relative(resolve(ancestor), resolve(child));
+  return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
+}
+
+function looksLikeCheckoutRoot(dir: string): boolean {
+  return existsSync(join(dir, ".git")) || existsSync(join(dir, DIRCOPY_MARKER_FILE));
+}
+
+function isWorkspaceContainer(dir: string): boolean {
+  if (looksLikeCheckoutRoot(dir)) return false;
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory() && looksLikeCheckoutRoot(join(dir, entry.name))) return true;
+    }
+  } catch {
+    // Missing/unreadable directory: not a workspace container.
+  }
+  return false;
+}
+
+function resolveCleanupCheckoutDir(
+  args: CleanupWorkspaceArgs,
+  git: boolean,
+): { ok: true; dir: string } | { ok: false; error: string } {
+  const explicit = args.checkoutDir ? resolve(args.checkoutDir) : null;
+  let expected: string | null = null;
+  if (args.dataDir && args.colonyId && args.memberName) {
+    expected = resolve(
+      provisionedWorkspacePaths({
+        mode: args.mode,
+        repoRoot: args.repoRoot,
+        dataDir: args.dataDir,
+        colonyId: args.colonyId,
+        memberName: args.memberName,
+      }).dir,
+    );
+  }
+  const label = args.memberName ? `@${args.memberName}` : "member";
+  if (explicit && expected && !samePath(explicit, expected)) {
+    return {
+      ok: false,
+      error: `refusing to clean workspace for ${label}: checkout root "${explicit}" does not match expected provisioned path "${expected}"`,
+    };
+  }
+  // Ask Git for the exact worktree/clone root of an existing working
+  // directory (including a tracked subdirectory). Never infer the root by
+  // stripping a path suffix: a worker named like the opened git subdirectory
+  // would otherwise resolve to the shared colony parent directory.
+  const gitTop = git && existsSync(args.dir) ? getGitTopLevel(args.dir) : null;
+  if (gitTop) {
+    if (explicit && !samePath(explicit, gitTop)) {
+      return {
+        ok: false,
+        error: `refusing to clean workspace for ${label}: checkout root "${explicit}" does not match git worktree root "${gitTop}"`,
+      };
+    }
+    if (expected && !samePath(expected, gitTop)) {
+      return {
+        ok: false,
+        error: `refusing to clean workspace for ${label}: expected checkout root "${expected}" does not match git worktree root "${gitTop}"`,
+      };
+    }
+    return { ok: true, dir: resolve(gitTop) };
+  }
+  if (explicit) return { ok: true, dir: explicit };
+  if (expected) return { ok: true, dir: expected };
+  return { ok: true, dir: resolve(args.dir) };
+}
+
+function forcedCleanupTargetError(args: CleanupWorkspaceArgs, checkoutDir: string): string | null {
+  const resolved = resolve(checkoutDir);
+  if (isSameOrAncestorPath(resolved, args.repoRoot)) {
+    return `refusing forced workspace removal: "${resolved}" is the repository root or an ancestor of "${args.repoRoot}"`;
+  }
+  if (args.dataDir && isSameOrAncestorPath(resolved, resolve(args.dataDir))) {
+    return `refusing forced workspace removal: "${resolved}" is the data directory or an ancestor of it`;
+  }
+  if (isWorkspaceContainer(resolved)) {
+    return `refusing forced workspace removal: "${resolved}" contains other member workspaces`;
+  }
+  return null;
+}
+
+export function cleanupMemberWorkspace(args: CleanupWorkspaceArgs): {
+  ok: boolean;
+  error?: string;
+  preserved?: boolean;
+  reason?: string;
+  path?: string;
+} {
   if (args.mode === "inherit") return { ok: true };
   const force = args.force === true;
   const errors: string[] = [];
   const git = isGitRepo(args.repoRoot);
-  const checkoutDir = git ? stripGitSubdir(args.dir, getGitSubdir(args.repoRoot)) : args.dir;
+  const resolvedTarget = resolveCleanupCheckoutDir(args, git);
+  if (!resolvedTarget.ok) {
+    console.warn(`[opencode-colony] Workspace cleanup refused for ${args.dir}: ${resolvedTarget.error}`);
+    return { ok: false, error: resolvedTarget.error };
+  }
+  const checkoutDir = resolvedTarget.dir;
+  if (force) {
+    const unsafe = forcedCleanupTargetError(args, checkoutDir);
+    if (unsafe) {
+      console.warn(`[opencode-colony] Workspace cleanup refused for ${args.dir}: ${unsafe}`);
+      return { ok: false, error: unsafe };
+    }
+  }
   if (args.mode === "share" && git) {
     if (!force) {
       if (!existsSync(checkoutDir)) {

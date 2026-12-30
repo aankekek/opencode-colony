@@ -30,6 +30,7 @@ import {
   provisionedWorkspacePaths,
   provisionMemberWorkspace,
   recoverPendingProvisions,
+  type ProvisionedWorkspace,
 } from "../workspace/workspace.js";
 import { registerColonyCommands } from "./commands.js";
 import { registerPolicyHooks, startEventStreamConsumer } from "./hooks.js";
@@ -916,7 +917,7 @@ export const colonyRuntimePlugin = Plugin.define({
       }
       spawningMembers.add(spawnKey);
 
-      let provisioned: { mode: WorkspaceMode; dir: string; branch: string | null } | undefined;
+      let provisioned: ProvisionedWorkspace | undefined;
       let insertedMember: MemberRow | undefined;
       let childSessionId: string | undefined;
       let pendingProvisionId: number | undefined;
@@ -1248,14 +1249,23 @@ export const colonyRuntimePlugin = Plugin.define({
           db.releaseLocksForMember(insertedMember.id);
         }
         if (provisioned) {
-          cleanupMemberWorkspace({
+          const cleanupRes = cleanupMemberWorkspace({
             mode: provisioned.mode,
             dir: provisioned.dir,
+            checkoutDir: provisioned.checkoutDir,
+            dataDir,
+            colonyId: args.colonyId,
+            memberName: cleanName,
             branch: provisioned.branch,
             repoRoot: canonicalWorkspaceRoot,
             deleteBranch: true,
             force: true,
           });
+          if (!cleanupRes.ok) {
+            console.warn(
+              `[opencode-colony] Rollback workspace cleanup warning for @${cleanName}: ${cleanupRes.error ?? "cleanup failed"}`,
+            );
+          }
         }
         if (pendingProvisionId !== undefined) {
           try {
@@ -1286,6 +1296,7 @@ export const colonyRuntimePlugin = Plugin.define({
         getBoardUrl,
         getBoardToken: () => boardServer?.token ?? "",
         canonicalWorkspaceRoot,
+        dataDir,
         roleModels,
         persistRoleModels,
         getAutoSpawnVerifier: () => workspacePolicy.autoSpawnVerifier !== false,
@@ -1465,6 +1476,7 @@ export const colonyRuntimePlugin = Plugin.define({
       db,
       options,
       canonicalWorkspaceRoot,
+      dataDir,
       roleModels,
       waiters,
       pendingKillCleanup,
@@ -1536,6 +1548,7 @@ export const colonyRuntimePlugin = Plugin.define({
       resolveWaiterAborted,
       isDbClosed: () => dbClosed,
       canonicalWorkspaceRoot,
+      dataDir,
       pendingKillCleanup,
     });
     eventStreamAbortController = abortController;

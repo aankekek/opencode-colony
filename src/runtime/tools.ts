@@ -40,6 +40,7 @@ export interface ColonyToolsDeps {
   db: ColonyBoardDB;
   options: PluginOptions;
   canonicalWorkspaceRoot: string;
+  dataDir?: string;
   roleModels: Partial<Record<MemberRole, string>>;
   waiters: Map<string, WaiterEntry>;
   pendingKillCleanup: Map<string, PendingKillCleanupEntry>;
@@ -632,6 +633,9 @@ export async function registerColonyTools(
                   cleanupMemberWorkspace({
                     mode: m.workspace_mode,
                     dir: m.workspace_dir,
+                    dataDir: deps.dataDir,
+                    colonyId: m.colony_id,
+                    memberName: m.name,
                     branch: m.workspace_branch,
                     repoRoot: deps.canonicalWorkspaceRoot,
                   });
@@ -759,6 +763,9 @@ export async function registerColonyTools(
               const res = cleanupMemberWorkspace({
                 mode: t.workspace_mode,
                 dir: t.workspace_dir,
+                dataDir: deps.dataDir,
+                colonyId: t.colony_id,
+                memberName: t.name,
                 branch: t.workspace_branch,
                 repoRoot: deps.canonicalWorkspaceRoot,
               });
@@ -964,6 +971,9 @@ export async function registerColonyTools(
                 const res = cleanupMemberWorkspace({
                   mode: m.workspace_mode,
                   dir: m.workspace_dir,
+                  dataDir: deps.dataDir,
+                  colonyId: m.colony_id,
+                  memberName: m.name,
                   branch: m.workspace_branch,
                   repoRoot: deps.canonicalWorkspaceRoot,
                 });

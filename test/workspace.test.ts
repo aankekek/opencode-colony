@@ -284,6 +284,293 @@ describe("provisionMemberWorkspace (Bug #29)", () => {
     }
   });
 
+  test("forced rollback cleanup of a share worker named after an untracked subdir preserves sibling worktrees and uncommitted files (Bug #1)", () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-ws-bug1-"));
+    const repoDir = join(root, "repo");
+    const untrackedSubdir = join(repoDir, "api");
+    const dataDir = join(root, "data");
+    const colonyId = "bug1rollback";
+    const expectedWeb = join(dataDir, "worktrees", colonyId, "web");
+    const expectedApi = join(dataDir, "worktrees", colonyId, "api");
+    try {
+      configureRepo(repoDir);
+      commitFile(repoDir, "README.md", "top-level\n");
+      mkdirSync(untrackedSubdir, { recursive: true });
+      writeFileSync(join(untrackedSubdir, "local.txt"), "untracked\n", "utf8");
+
+      const web = provisionMemberWorkspace({
+        mode: "share",
+        repoRoot: untrackedSubdir,
+        dataDir,
+        colonyId,
+        memberName: "web",
+      });
+      const valuable = join(web.checkoutDir, "valuable.txt");
+      writeFileSync(valuable, "SIBLING UNCOMMITTED WORK\n", "utf8");
+
+      const api = provisionMemberWorkspace({
+        mode: "share",
+        repoRoot: untrackedSubdir,
+        dataDir,
+        colonyId,
+        memberName: "api",
+      });
+      expect(web.checkoutDir).toBe(expectedWeb);
+      expect(api.checkoutDir).toBe(expectedApi);
+      // `api/` is absent from HEAD, so the working dir falls back to the checkout root.
+      expect(api.dir).toBe(api.checkoutDir);
+
+      // Defensive guard: forced cleanup must refuse the shared colony parent directory.
+      const refusedParent = cleanupMemberWorkspace({
+        mode: "share",
+        dir: join(dataDir, "worktrees", colonyId),
+        branch: null,
+        repoRoot: untrackedSubdir,
+        force: true,
+      });
+      expect(refusedParent.ok).toBe(false);
+      expect(existsSync(valuable)).toBe(true);
+
+      // Same shape as spawnSingleMember rollback in src/runtime/plugin.ts.
+      const rollback = cleanupMemberWorkspace({
+        mode: api.mode,
+        dir: api.dir,
+        checkoutDir: api.checkoutDir,
+        dataDir,
+        colonyId,
+        memberName: "api",
+        branch: api.branch,
+        repoRoot: untrackedSubdir,
+        deleteBranch: true,
+        force: true,
+      });
+      expect(rollback.ok).toBe(true);
+      expect(readNormalized(valuable)).toBe("SIBLING UNCOMMITTED WORK\n");
+      expect(existsSync(expectedWeb)).toBe(true);
+      expect(existsSync(expectedApi)).toBe(false);
+      expect(branchExists(repoDir, web.branch!)).toBe(true);
+      expect(branchExists(repoDir, api.branch!)).toBe(false);
+      const worktrees = git(["worktree", "list", "--porcelain"], repoDir);
+      expect(worktrees).not.toContain(expectedApi);
+      expect(worktrees).toContain(expectedWeb);
+    } finally {
+      cleanupRoot(root);
+    }
+  });
+
+  test("cleanup without an explicit checkout root resolves an existing worktree via git top-level", () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-ws-toplevel-"));
+    const repoDir = join(root, "repo");
+    const untrackedSubdir = join(repoDir, "api");
+    const dataDir = join(root, "data");
+    const colonyId = "bug1toplevel";
+    const expectedApi = join(dataDir, "worktrees", colonyId, "api");
+    const expectedWeb = join(dataDir, "worktrees", colonyId, "web");
+    try {
+      configureRepo(repoDir);
+      commitFile(repoDir, "README.md", "top-level\n");
+      mkdirSync(untrackedSubdir, { recursive: true });
+      writeFileSync(join(untrackedSubdir, "local.txt"), "untracked\n", "utf8");
+
+      const web = provisionMemberWorkspace({
+        mode: "share",
+        repoRoot: untrackedSubdir,
+        dataDir,
+        colonyId,
+        memberName: "web",
+      });
+      const api = provisionMemberWorkspace({
+        mode: "share",
+        repoRoot: untrackedSubdir,
+        dataDir,
+        colonyId,
+        memberName: "api",
+      });
+      expect(api.dir).toBe(expectedApi);
+      writeFileSync(join(api.dir, "wip.txt"), "wip\n", "utf8");
+
+      // Member-row style call (kill/complete): no explicit root or metadata.
+      const preserved = cleanupMemberWorkspace({
+        mode: api.mode,
+        dir: api.dir,
+        branch: api.branch,
+        repoRoot: untrackedSubdir,
+      });
+      expect(preserved.ok).toBe(true);
+      expect(preserved.preserved).toBe(true);
+      expect(preserved.path).toBe(expectedApi);
+
+      const forced = cleanupMemberWorkspace({
+        mode: api.mode,
+        dir: api.dir,
+        branch: api.branch,
+        repoRoot: untrackedSubdir,
+        deleteBranch: true,
+        force: true,
+      });
+      expect(forced.ok).toBe(true);
+      expect(existsSync(expectedApi)).toBe(false);
+      expect(existsSync(expectedWeb)).toBe(true);
+      expect(branchExists(repoDir, web.branch!)).toBe(true);
+      expect(branchExists(repoDir, api.branch!)).toBe(false);
+    } finally {
+      cleanupRoot(root);
+    }
+  });
+
+  test("rollback cleanup for a non-colliding failing worker removes only itself", () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-ws-control-"));
+    const repoDir = join(root, "repo");
+    const untrackedSubdir = join(repoDir, "api");
+    const dataDir = join(root, "data");
+    const colonyId = "bug1control";
+    const expectedWorker = join(dataDir, "worktrees", colonyId, "worker2");
+    try {
+      configureRepo(repoDir);
+      commitFile(repoDir, "README.md", "top-level\n");
+      mkdirSync(untrackedSubdir, { recursive: true });
+      writeFileSync(join(untrackedSubdir, "local.txt"), "untracked\n", "utf8");
+
+      const web = provisionMemberWorkspace({
+        mode: "share",
+        repoRoot: untrackedSubdir,
+        dataDir,
+        colonyId,
+        memberName: "web",
+      });
+      const valuable = join(web.checkoutDir, "valuable.txt");
+      writeFileSync(valuable, "keep me\n", "utf8");
+
+      const worker = provisionMemberWorkspace({
+        mode: "share",
+        repoRoot: untrackedSubdir,
+        dataDir,
+        colonyId,
+        memberName: "worker2",
+      });
+      expect(worker.checkoutDir).toBe(expectedWorker);
+      const rollback = cleanupMemberWorkspace({
+        mode: worker.mode,
+        dir: worker.dir,
+        checkoutDir: worker.checkoutDir,
+        dataDir,
+        colonyId,
+        memberName: "worker2",
+        branch: worker.branch,
+        repoRoot: untrackedSubdir,
+        deleteBranch: true,
+        force: true,
+      });
+      expect(rollback.ok).toBe(true);
+      expect(existsSync(expectedWorker)).toBe(false);
+      expect(existsSync(web.checkoutDir)).toBe(true);
+      expect(readNormalized(valuable)).toBe("keep me\n");
+      expect(branchExists(repoDir, web.branch!)).toBe(true);
+      expect(branchExists(repoDir, worker.branch!)).toBe(false);
+    } finally {
+      cleanupRoot(root);
+    }
+  });
+
+  test("branch-mode rollback cleanup for a colliding worker name removes only its own clone", () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-ws-branchbug1-"));
+    const repoDir = join(root, "repo");
+    const untrackedSubdir = join(repoDir, "api");
+    const dataDir = join(root, "data");
+    const colonyId = "bug1branch";
+    const expectedWeb = join(dataDir, "clones", colonyId, "web");
+    const expectedApi = join(dataDir, "clones", colonyId, "api");
+    try {
+      configureRepo(repoDir);
+      commitFile(repoDir, "README.md", "top-level\n");
+      mkdirSync(untrackedSubdir, { recursive: true });
+      writeFileSync(join(untrackedSubdir, "local.txt"), "untracked\n", "utf8");
+
+      const web = provisionMemberWorkspace({
+        mode: "branch",
+        repoRoot: untrackedSubdir,
+        dataDir,
+        colonyId,
+        memberName: "web",
+      });
+      const valuable = join(web.checkoutDir, "valuable.txt");
+      writeFileSync(valuable, "BRANCH SIBLING WORK\n", "utf8");
+
+      const api = provisionMemberWorkspace({
+        mode: "branch",
+        repoRoot: untrackedSubdir,
+        dataDir,
+        colonyId,
+        memberName: "api",
+      });
+      expect(web.checkoutDir).toBe(expectedWeb);
+      expect(api.checkoutDir).toBe(expectedApi);
+      expect(api.dir).toBe(expectedApi);
+
+      const rollback = cleanupMemberWorkspace({
+        mode: api.mode,
+        dir: api.dir,
+        checkoutDir: api.checkoutDir,
+        dataDir,
+        colonyId,
+        memberName: "api",
+        branch: api.branch,
+        repoRoot: untrackedSubdir,
+        deleteBranch: true,
+        force: true,
+      });
+      expect(rollback.ok).toBe(true);
+      expect(existsSync(expectedApi)).toBe(false);
+      expect(existsSync(expectedWeb)).toBe(true);
+      expect(readNormalized(valuable)).toBe("BRANCH SIBLING WORK\n");
+    } finally {
+      cleanupRoot(root);
+    }
+  });
+
+  test("tracked-subdir share worker with a colliding name still cleans up the full checkout root", () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-ws-trackedapi-"));
+    const repoDir = join(root, "repo");
+    const dataDir = join(root, "data");
+    const colonyId = "bug1tracked";
+    const expectedApi = join(dataDir, "worktrees", colonyId, "api");
+    try {
+      configureRepo(repoDir);
+      commitFile(repoDir, "README.md", "top-level\n");
+      commitFile(repoDir, join("api", "server.ts"), "export const ok = true;\n");
+
+      const trackedSubdir = join(repoDir, "api");
+      const api = provisionMemberWorkspace({
+        mode: "share",
+        repoRoot: trackedSubdir,
+        dataDir,
+        colonyId,
+        memberName: "api",
+      });
+      expect(api.checkoutDir).toBe(expectedApi);
+      expect(api.dir).toBe(join(expectedApi, "api"));
+      expect(readNormalized(join(api.dir, "server.ts"))).toBe("export const ok = true;\n");
+
+      const cleaned = cleanupMemberWorkspace({
+        mode: api.mode,
+        dir: api.dir,
+        checkoutDir: api.checkoutDir,
+        dataDir,
+        colonyId,
+        memberName: "api",
+        branch: api.branch,
+        repoRoot: trackedSubdir,
+        deleteBranch: true,
+        force: true,
+      });
+      expect(cleaned.ok).toBe(true);
+      expect(existsSync(expectedApi)).toBe(false);
+      expect(branchExists(repoDir, api.branch!)).toBe(false);
+    } finally {
+      cleanupRoot(root);
+    }
+  });
+
   test("cleanupMemberWorkspace preserves dirty share worktrees, removes clean share worktrees without --force, and preserves non-git branch copies by default", () => {
     const root = mkdtempSync(join(tmpdir(), "colony-ws-preserve-"));
     const repoDir = join(root, "repo");
