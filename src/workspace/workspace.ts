@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ColonyBoardDB, PendingProvisionRow } from "../storage/db.js";
 import type { WorkspaceMode } from "../types.js";
 
@@ -40,12 +40,35 @@ export function getGitTopLevel(dir: string): string | null {
   }
 }
 
+function stripExtendedPathPrefix(p: string): string {
+  if (p.startsWith("\\\\?\\UNC\\")) return `\\\\${p.slice(8)}`;
+  if (p.startsWith("\\\\?\\")) return p.slice(4);
+  return p;
+}
+
 function canonicalizePath(p: string): string {
+  // Bun's realpathSync preserves Windows 8.3 short names (e.g. RUNNER~1 from
+  // os.tmpdir()), while realpathSync.native expands them to the long path git
+  // reports — same handling as src/bridge/uninstall.ts. Expand the longest
+  // existing prefix so not-yet-created suffixes canonicalize consistently too.
   const resolved = resolve(p);
-  try {
-    return existsSync(resolved) ? realpathSync(resolved) : resolved;
-  } catch {
-    return resolved;
+  const suffix: string[] = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      const real = resolve(stripExtendedPathPrefix(realpathSync.native(current)));
+      return suffix.length > 0 ? join(real, ...suffix) : real;
+    } catch {
+      try {
+        const real = resolve(stripExtendedPathPrefix(realpathSync(current)));
+        return suffix.length > 0 ? join(real, ...suffix) : real;
+      } catch {
+        const parent = dirname(current);
+        if (parent === current) return resolved;
+        suffix.unshift(basename(current));
+        current = parent;
+      }
+    }
   }
 }
 
@@ -314,11 +337,18 @@ export interface CleanupWorkspaceArgs {
 }
 
 function samePath(a: string, b: string): boolean {
-  return resolve(a) === resolve(b) || canonicalizePath(a) === canonicalizePath(b);
+  const ca = canonicalizePath(a);
+  const cb = canonicalizePath(b);
+  return process.platform === "win32" ? ca.toLowerCase() === cb.toLowerCase() : ca === cb;
 }
 
 function isSameOrAncestorPath(ancestor: string, child: string): boolean {
-  const rel = relative(resolve(ancestor), resolve(child));
+  const anc = canonicalizePath(ancestor);
+  const kid = canonicalizePath(child);
+  const rel =
+    process.platform === "win32"
+      ? relative(anc.toLowerCase(), kid.toLowerCase())
+      : relative(anc, kid);
   return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
 }
 
@@ -379,6 +409,18 @@ function resolveCleanupCheckoutDir(
         ok: false,
         error: `refusing to clean workspace for ${label}: expected checkout root "${expected}" does not match git worktree root "${gitTop}"`,
       };
+    }
+    // Return the root in the caller's path form (e.g. a Windows 8.3 tmpdir
+    // prefix) rather than git's long-form spelling, so results match the
+    // paths callers provisioned and recorded. When the reference is a tracked
+    // subdirectory inside the checkout, walk that many segments back up.
+    const ref = explicit ?? expected ?? resolve(args.dir);
+    if (samePath(ref, gitTop)) return { ok: true, dir: ref };
+    const rel = relative(canonicalizePath(gitTop), canonicalizePath(ref));
+    if (rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+      let rootDir = ref;
+      for (const seg of rel.split(sep).filter(Boolean)) rootDir = dirname(rootDir);
+      if (samePath(rootDir, gitTop)) return { ok: true, dir: resolve(rootDir) };
     }
     return { ok: true, dir: resolve(gitTop) };
   }

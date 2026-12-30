@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupMemberWorkspace, provisionMemberWorkspace } from "../src/workspace/workspace.js";
@@ -413,6 +413,72 @@ describe("provisionMemberWorkspace (Bug #29)", () => {
       expect(existsSync(expectedWeb)).toBe(true);
       expect(branchExists(repoDir, web.branch!)).toBe(true);
       expect(branchExists(repoDir, api.branch!)).toBe(false);
+    } finally {
+      cleanupRoot(root);
+    }
+  });
+
+  test("cleanup through an aliased path form (symlink, like Windows 8.3 tmpdir) matches the git top-level and keeps caller path form", () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-ws-alias-"));
+    const repoDir = join(root, "repo");
+    const untrackedSubdir = join(repoDir, "api");
+    const dataDir = join(root, "data");
+    const colonyId = "bug1alias";
+    const expectedApi = join(dataDir, "worktrees", colonyId, "api");
+    const expectedWeb = join(dataDir, "worktrees", colonyId, "web");
+    try {
+      configureRepo(repoDir);
+      commitFile(repoDir, "README.md", "top-level\n");
+      mkdirSync(untrackedSubdir, { recursive: true });
+      writeFileSync(join(untrackedSubdir, "local.txt"), "untracked\n", "utf8");
+
+      provisionMemberWorkspace({
+        mode: "share",
+        repoRoot: untrackedSubdir,
+        dataDir,
+        colonyId,
+        memberName: "web",
+      });
+      const api = provisionMemberWorkspace({
+        mode: "share",
+        repoRoot: untrackedSubdir,
+        dataDir,
+        colonyId,
+        memberName: "api",
+      });
+      writeFileSync(join(api.dir, "wip.txt"), "wip\n", "utf8");
+
+      // Same checkout reached through a different path spelling (symlink alias
+      // stands in for Windows 8.3 RUNNER~1 vs runneradmin). Git reports the
+      // canonical spelling; cleanup must still recognize the match and report
+      // the path in the caller's form.
+      const aliasDataDir = join(root, "data-alias");
+      symlinkSync(dataDir, aliasDataDir, "junction");
+      const aliasApiDir = join(aliasDataDir, "worktrees", colonyId, "api");
+
+      const preserved = cleanupMemberWorkspace({
+        mode: api.mode,
+        dir: aliasApiDir,
+        checkoutDir: aliasApiDir,
+        branch: api.branch,
+        repoRoot: untrackedSubdir,
+      });
+      expect(preserved.ok).toBe(true);
+      expect(preserved.preserved).toBe(true);
+      expect(preserved.path).toBe(aliasApiDir);
+
+      const forced = cleanupMemberWorkspace({
+        mode: api.mode,
+        dir: aliasApiDir,
+        checkoutDir: aliasApiDir,
+        branch: api.branch,
+        repoRoot: untrackedSubdir,
+        deleteBranch: true,
+        force: true,
+      });
+      expect(forced.ok).toBe(true);
+      expect(existsSync(expectedApi)).toBe(false);
+      expect(existsSync(expectedWeb)).toBe(true);
     } finally {
       cleanupRoot(root);
     }
