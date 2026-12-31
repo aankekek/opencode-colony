@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   buildUninstallPlan,
   executeUninstallPlan,
@@ -322,6 +322,145 @@ describe("Colony Uninstall Checklist & Complete Removal", () => {
     expect(res.emptyAfter).toBe(false);
     const after = JSON.parse(res.nextContent);
     expect(after.plugins).toEqual(["@slkiser/opencode-quota"]);
+  });
+
+  test("removeColonyFromConfigContent keeps unrelated plugins inside an opencode-colony-named checkout (Bug #2)", () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-bug2-"));
+    try {
+      const checkout = join(root, "opencode-colony");
+      const cfgPath = join(checkout, ".opencode", "opencode.json");
+      const opts = { configPath: cfgPath, pluginRoot: checkout };
+
+      // Exact Bug #2 trigger: only the colony entry is removed, the
+      // config is not empty afterwards, and the sibling plugin survives.
+      const mixed = removeColonyFromConfigContent(
+        JSON.stringify({ $schema: "https://opencode.ai/config.json", plugins: ["../", "./other-plugin"] }),
+        opts,
+      );
+      expect(mixed.changed).toBe(true);
+      expect(mixed.emptyAfter).toBe(false);
+      expect(JSON.parse(mixed.nextContent).plugins).toEqual(["./other-plugin"]);
+
+      const singular = removeColonyFromConfigContent(
+        JSON.stringify({ plugin: ["../", "./other-plugin"] }),
+        opts,
+      );
+      expect(JSON.parse(singular.nextContent).plugin).toEqual(["./other-plugin"]);
+
+      const unrelated: unknown[] = [
+        "./other-plugin",
+        "../other-plugin",
+        join(checkout, "other-plugin"),
+        { package: "./other-plugin" },
+        { id: "./other-plugin" },
+        "@org/opencode-colony",
+        "other-pkg/opencode-colony",
+        "https://example.com/opencode-colony",
+        "git+https://github.com/someone/opencode-colony",
+        "file://bad host/opencode-colony",
+        "file://%ZZ/opencode-colony",
+        "file:opencode-colony",
+        "file://127.0.0.1/path/opencode-colony/other-plugin",
+      ];
+      // On Windows a remote-host file:// URL is a valid UNC path whose
+      // final segment is opencode-colony, so it legitimately matches there.
+      if (process.platform !== "win32") {
+        unrelated.push("file://remote-host/path/opencode-colony");
+      }
+      for (const entry of unrelated) {
+        const res = removeColonyFromConfigContent(JSON.stringify({ plugins: [entry] }), opts);
+        expect(res.changed).toBe(false);
+      }
+    } finally {
+      try {
+        rmSync(root, { recursive: true, force: true });
+      } catch {}
+    }
+  });
+
+  test("removeColonyFromConfigContent removes exact colony roots (renamed pluginRoot, file:/, pluginRoot-only opts, legacy roots)", () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-bug2-roots-"));
+    try {
+      const renamed = join(root, "renamed-checkout");
+      const cfgPath = join(renamed, ".opencode", "opencode.json");
+      const rootedOpts = { configPath: cfgPath, pluginRoot: renamed };
+      const cases: Array<[unknown, { configPath?: string; pluginRoot?: string } | undefined]> = [
+        ["../", rootedOpts],
+        [renamed, rootedOpts],
+        [pathToFileURL(renamed).href, rootedOpts],
+        [pathToFileURL(renamed).href, { pluginRoot: renamed }],
+        [renamed, { pluginRoot: renamed }],
+        ["opencode-colony", undefined],
+        ["local.opencode-colony", undefined],
+        ["../tools/opencode-colony", undefined],
+        [join(root, "old-dir", "opencode-colony"), undefined],
+        ["\\\\127.0.0.1\\share\\renamed-colony", { pluginRoot: "\\\\127.0.0.1\\share\\renamed-colony" }],
+      ];
+      if (process.platform !== "win32") {
+        cases.push([`file:${renamed}`, rootedOpts]);
+      }
+      for (const [entry, opts] of cases) {
+        const res = removeColonyFromConfigContent(JSON.stringify({ plugins: [entry] }), opts);
+        expect(res.changed).toBe(true);
+        expect(JSON.parse(res.nextContent).plugins).toEqual([]);
+      }
+    } finally {
+      try {
+        rmSync(root, { recursive: true, force: true });
+      } catch {}
+    }
+  });
+
+  test("uninstall edits (not deletes) the project config of an opencode-colony-named checkout with an unrelated plugin (Bug #2)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-bug2-e2e-"));
+    const homeDir = join(root, "home");
+    const tempDir = join(root, "temp");
+    const checkout = join(root, "opencode-colony");
+    const cfgPath = join(checkout, ".opencode", "opencode.json");
+    const otherPluginDir = join(checkout, ".opencode", "other-plugin");
+    try {
+      mkdirSync(join(homeDir, ".config", "opencode"), { recursive: true });
+      mkdirSync(tempDir, { recursive: true });
+      mkdirSync(otherPluginDir, { recursive: true });
+      writeFileSync(join(otherPluginDir, "package.json"), '{"name":"other-plugin"}\n', "utf8");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify(
+          { $schema: "https://opencode.ai/config.json", plugins: ["../", "./other-plugin"] },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+
+      const env = {
+        homeDir,
+        tempDir,
+        workspaceRoot: checkout,
+        pluginRoot: checkout,
+        globalConfigDirs: [join(homeDir, ".config", "opencode")],
+      };
+      const plan = buildUninstallPlan(env);
+      const reg = plan.categories.find((c) => c.id === "pluginRegistration")!;
+      expect(reg.items).toHaveLength(1);
+      expect(reg.items[0].path.endsWith(join(".opencode", "opencode.json"))).toBe(true);
+      expect(reg.items[0].kind).toBe("edit-config");
+
+      const result = await executeUninstallPlan(plan, { pluginRegistration: true }, { env });
+      expect(result.ok).toBe(true);
+      expect(result.errors).toEqual([]);
+      expect(result.edited).toHaveLength(1);
+      expect(existsSync(cfgPath)).toBe(true);
+      expect(JSON.parse(readFileSync(cfgPath, "utf8")).plugins).toEqual(["./other-plugin"]);
+      expect(existsSync(join(otherPluginDir, "package.json"))).toBe(true);
+
+      const checks = await verifyUninstall(plan, { pluginRegistration: true }, env);
+      expect(checks.every((c) => c.passed)).toBe(true);
+    } finally {
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
   });
 
   test("registerColonyInGlobalConfig updates stale opencode-colony path, preserves options, deduplicates, and is idempotent", () => {
