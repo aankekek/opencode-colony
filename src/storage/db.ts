@@ -236,6 +236,12 @@ export class ColonyBoardDB {
           )
           .run(now, colony.id);
         this.db.prepare(`DELETE FROM file_locks WHERE colony_id = ?`).run(colony.id);
+        this.db
+          .prepare(
+            `UPDATE colony_tasks SET status = 'open', assignee_member_id = NULL, assignee_name = NULL, updated_at = ?
+             WHERE colony_id = ? AND status = 'assigned'`,
+          )
+          .run(now, colony.id);
         this.db.prepare(`UPDATE colonies SET status = 'interrupted', updated_at = ? WHERE id = ?`).run(now, colony.id);
         return true;
       });
@@ -601,12 +607,20 @@ export class ColonyBoardDB {
             )
             .run(state, activity, activityKind, lastError, pausedQuota, now, memberId);
     this.syncMembersJson(member.colony_id);
+    if (state === "killed" && info.changes > 0) {
+      // Invariant: a killed member can no longer work its plan units, so
+      // return its still-assigned units to the open pool (done units stay
+      // done). Raw-SQL kill paths release inside their own transactions;
+      // this covers setMemberState-driven kills (kill actions, completion
+      // sweeps, orphan reclaim). Idempotent with explicit releases.
+      this.releaseTasksForMember(memberId);
+    }
     return info.changes > 0;
   }
 
   /**
-   * Atomically transition a member to `killed` and release its locks,
-   * succeeding only for the first caller. Rollback paths use this to
+   * Atomically transition a member to `killed` and release its locks and
+   * assigned plan units, succeeding only for the first caller. Rollback paths use this to
    * acquire cleanup ownership: whoever's conditional update wins owns lock
    * release/workspace cleanup, so a concurrent killMember/completion
    * (whose deferred cleanup may be deliberately waiting on
@@ -631,6 +645,12 @@ export class ColonyBoardDB {
         .run(Date.now(), memberId);
       if (info.changes > 0) {
         this.db.prepare(`DELETE FROM file_locks WHERE owner_member_id = ?`).run(memberId);
+        this.db
+          .prepare(
+            `UPDATE colony_tasks SET status = 'open', assignee_member_id = NULL, assignee_name = NULL, updated_at = ?
+             WHERE assignee_member_id = ? AND status = 'assigned'`,
+          )
+          .run(Date.now(), memberId);
       }
       return info.changes > 0;
     });
@@ -944,6 +964,15 @@ export class ColonyBoardDB {
       this.db
         .prepare(`UPDATE members SET state = 'killed', last_active_at = ? WHERE colony_id = ? AND state != 'killed'`)
         .run(Date.now(), colonyId);
+      // Atomically return every still-assigned unit to the open pool: the
+      // assignees are now killed, and per-member release in the completion
+      // sweeps cannot cover members captured only by this barrier.
+      this.db
+        .prepare(
+          `UPDATE colony_tasks SET status = 'open', assignee_member_id = NULL, assignee_name = NULL, updated_at = ?
+           WHERE colony_id = ? AND status = 'assigned'`,
+        )
+        .run(Date.now(), colonyId);
       this.db.prepare(`DELETE FROM file_locks WHERE colony_id = ?`).run(colonyId);
       return this.listMembers(colonyId, true);
     });
@@ -1219,8 +1248,10 @@ export class ColonyBoardDB {
 
     return this.withImmediateTransaction(() => {
       // Bug #4 follow-up: never assign tasks into a torn-down colony or to
-      // a killed assignee (completion can interleave between a spawn
-      // returning and the caller assigning its planned units).
+      // a finished/killed assignee. Assignment happens inside
+      // spawnSingleMember before the opening prompt, but completion/kill can
+      // still interleave with the spawn's awaits (and other callers assign
+      // outside any spawn).
       const colony = this.getColony(colonyId);
       if (!colony || colony.status !== "running") {
         throw new Error(
@@ -1231,6 +1262,11 @@ export class ColonyBoardDB {
       if (!assignee || assignee.colony_id !== colonyId || assignee.state === "killed") {
         throw new Error(
           `Cannot assign tasks to member "@${memberName}" in colony "${colonyId}": member is no longer a live member of the colony.`,
+        );
+      }
+      if (assignee.track_status === "done") {
+        throw new Error(
+          `Cannot assign tasks to member "@${memberName}" in colony "${colonyId}": member has already finished its track.`,
         );
       }
       const now = Date.now();

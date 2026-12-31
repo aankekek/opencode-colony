@@ -940,6 +940,7 @@ export const colonyRuntimePlugin = Plugin.define({
       channels?: string[];
       ownedGlobs?: string[];
       groupPrefix?: string | null;
+      taskIds?: number[];
       shard?: { index: number; total: number; groupPrefix: string };
     }) {
       const cleanName = validateMemberName(args.name, args.role);
@@ -1234,6 +1235,15 @@ export const colonyRuntimePlugin = Plugin.define({
         }
 
         assertSpawnStillLive(insertedMember.id);
+        // Bug #5 (bugs.md): assign this shard's plan units BEFORE the board
+        // post and opening prompt, while the member cannot yet finish. Late
+        // assignment after the prompt let a shard that posted [done] during
+        // a later shard's spawn strand its unit on a finished worker.
+        // Abort paths in the catch below release these tasks when this spawn
+        // owns the rollback.
+        if (args.taskIds && args.taskIds.length > 0) {
+          db.assignTasks(args.colonyId, insertedMember.id, cleanName, args.taskIds);
+        }
         const primaryChannel = channels[0] ?? "main";
         const spawnPost = await postToBoard(
           args.colonyId,
@@ -1381,6 +1391,17 @@ export const colonyRuntimePlugin = Plugin.define({
             delete?: (a: { sessionID: string }) => Promise<unknown>;
           };
           await (sessionApi.remove?.({ sessionID: childSessionId }) ?? sessionApi.delete?.({ sessionID: childSessionId }))?.catch?.(() => {});
+        }
+        if (rollbackOwnsMember && insertedMember) {
+          // Return any plan units assigned before the abort to the open pool.
+          // (Externally-owned aborts skip this: the db-layer kill transitions
+          // — setMemberState, tryKillAndReleaseLocks, finalizeColony, startup
+          // reconciliation — release assigned tasks when a member is killed.)
+          try {
+            db.releaseTasksForMember(insertedMember.id);
+          } catch (releaseErr) {
+            console.warn("[opencode-colony] Failed to release plan units for member:", releaseErr);
+          }
         }
         if (provisioned && rollbackOwnsMember) {
           // Forced branch/workspace deletion is reserved for genuinely

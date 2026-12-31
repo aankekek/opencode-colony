@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import colonyRuntimePlugin from "../index.js";
 import { parseQuotaRetryDelayMs } from "../src/runtime/plugin.js";
 import { buildSortedModelOptions, resolveRecommendedRoleModels } from "../gui/recommended_models.js";
@@ -1759,6 +1759,113 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
         rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       } catch {}
     }
+  });
+
+  test("Bug #5 (bugs.md): sharded assignment survives done/kill/completion interleaves during spawn", async () => {
+    async function scenario(mode: "done" | "kill" | "complete") {
+      const root = mkdtempSync(join(tmpdir(), `colony-bug5-${mode}-`));
+      const repoDir = join(root, "repo");
+      const dbPath = join(root, "data", "board.db");
+      execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+      const { ctx, tools, prompts } = createHarness(repoDir, dbPath);
+      let releaseCreate: (() => void) | undefined;
+      let signalEntered: (() => void) | undefined;
+      const entered = new Promise<void>((resolve) => {
+        signalEntered = resolve;
+      });
+      const gate = new Promise<void>((resolve) => {
+        releaseCreate = resolve;
+      });
+      const origCreate = ctx.session.create;
+      ctx.session.create = async (input: any) => {
+        if (String(input.title).includes("@shard-2")) {
+          signalEntered?.();
+          await gate;
+        }
+        return origCreate(input);
+      };
+      const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+      try {
+        const colonyTool = tools.get("colony")!;
+        const handlers = (ctx as any)._rpcHandlers;
+        await colonyTool.execute({ action: "title", title: `bug5 ${mode}` }, { sessionID: "sess_coord" });
+        await colonyTool.execute({ action: "plan", tasks: ["Unit A", "Unit B"] }, { sessionID: "sess_coord" });
+        const snapBefore = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+        const colonyId = snapBefore.colony.id as string;
+        const addPromise = colonyTool.execute(
+          { action: "add", name: "shard", brief: "work", tasks: ["Slice 1", "Slice 2"] },
+          { sessionID: "sess_coord" },
+        );
+        await entered;
+        // shard-1 is fully spawned and prompted; shard-2 is parked in create.
+        // With early per-shard assignment, Unit A is already shard-1's.
+        const shard1Prompt = prompts.find((p: any) => String(p.text).includes("You are @shard-1"));
+        expect(shard1Prompt).toBeTruthy();
+        if (mode === "done") {
+          const doneRes = JSON.parse(
+            (await tools.get("post_message")!.execute({ text: "[done] finished early" }, { sessionID: shard1Prompt!.sessionID })).content,
+          );
+          expect(doneRes.ok).toBe(true);
+        } else if (mode === "kill") {
+          const killRes = await handlers.killMember({ colonyId, handle: "shard-1", callerSessionId: "sess_coord" });
+          expect(killRes.ok).toBe(true);
+        } else {
+          const completeRes = await handlers.completeColony({
+            colonyId,
+            callerSessionId: "sess_coord",
+            sessionId: "sess_coord",
+          });
+          expect(completeRes.ok).toBe(true);
+        }
+        releaseCreate!();
+        const addRes = JSON.parse((await addPromise).content);
+        const reader = new ColonyBoardDB(await openSqliteDatabase(dbPath), dirname(dbPath));
+        try {
+          return {
+            addRes,
+            colonyStatus: reader.getColony(colonyId)?.status,
+            tasks: reader.listTasks(colonyId).map((t) => ({ status: t.status, assignee: t.assignee_name })),
+            members: reader
+              .listMembers(colonyId, true)
+              .filter((m) => m.role === "worker")
+              .map((m) => ({ name: m.name, state: m.state })),
+          };
+        } finally {
+          (reader as any).close?.();
+        }
+      } finally {
+        releaseCreate?.();
+        await cleanup();
+        try {
+          rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+        } catch {}
+      }
+    }
+
+    const done = await scenario("done");
+    expect(done.addRes.ok).toBe(true);
+    // A was assigned before shard-1's prompt, so its [done] completes it
+    // instead of stranding it as assigned to a finished worker.
+    expect(done.tasks.map((t) => t.status)).toEqual(["done", "assigned"]);
+    expect(done.tasks.map((t) => t.assignee)).toEqual(["shard-1", "shard-2"]);
+    expect(done.members.find((m) => m.name === "shard-2")?.state).toBe("working");
+
+    const kill = await scenario("kill");
+    expect(kill.addRes.ok).toBe(true);
+    // Kill releases A back to open; live shard-2 is not rolled back.
+    expect(kill.tasks.map((t) => t.status)).toEqual(["open", "assigned"]);
+    expect(kill.tasks.map((t) => t.assignee)).toEqual([null, "shard-2"]);
+    expect(kill.members.find((m) => m.name === "shard-1")?.state).toBe("killed");
+    expect(kill.members.find((m) => m.name === "shard-2")?.state).toBe("working");
+
+    const complete = await scenario("complete");
+    expect(complete.addRes.ok).toBe(false);
+    expect(complete.colonyStatus).toBe("completed");
+    // Completion kills shard-1; its early-assigned unit is released, not
+    // stranded as assigned to a killed member.
+    expect(complete.tasks.map((t) => t.status)).toEqual(["open", "open"]);
+    expect(complete.tasks.map((t) => t.assignee)).toEqual([null, null]);
+    expect(complete.members.find((m) => m.name === "shard-1")?.state).toBe("killed");
   });
 
   test("T2: running /colony again in an exited session clears the exit flag and returns the new colony snapshot", async () => {
