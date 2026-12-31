@@ -44,6 +44,7 @@ export interface RpcHandlerDeps {
   getBoardUrl: () => string;
   getBoardToken: () => string;
   canonicalWorkspaceRoot: string;
+  dataDir?: string;
   roleModels: Partial<Record<MemberRole, string>>;
   persistRoleModels: () => void;
   getAutoSpawnVerifier: () => boolean;
@@ -365,6 +366,9 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
             const res = cleanupMemberWorkspace({
               mode: m.workspace_mode,
               dir: m.workspace_dir,
+              dataDir: deps.dataDir,
+              colonyId: m.colony_id,
+              memberName: m.name,
               branch: m.workspace_branch,
               repoRoot: deps.canonicalWorkspaceRoot,
             });
@@ -511,6 +515,9 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         cleanupMemberWorkspace({
           mode: target.workspace_mode,
           dir: target.workspace_dir,
+          dataDir: deps.dataDir,
+          colonyId: target.colony_id,
+          memberName: target.name,
           branch: target.workspace_branch,
           repoRoot: deps.canonicalWorkspaceRoot,
         });
