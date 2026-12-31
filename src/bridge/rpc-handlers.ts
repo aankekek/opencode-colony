@@ -59,6 +59,7 @@ export interface RpcHandlerDeps {
   maybeWakeIdleCoordinator?: (colonyId: string) => Promise<void>;
   waitForQuiesce: (sessionId: string, timeoutMs?: number) => Promise<boolean>;
   pendingKillCleanup: Map<string, PendingKillCleanupEntry>;
+  drainInflightPromptDispatches?: (colonyId: string) => Promise<void>;
   switchMemberModelInPlace: (
     colonyId: string,
     memberName: string,
@@ -139,7 +140,12 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         const member = db.getActiveMemberBySession(sessionIdArg) ?? db.getLatestMemberBySession(sessionIdArg);
         if (member) {
           const candidate = db.getColony(member.colony_id);
-          if (candidate && (candidate.status === "running" || !deps.isSessionColonyExited?.(sessionIdArg, candidate.id))) {
+          if (
+            candidate &&
+            (candidate.status === "running" ||
+              candidate.status === "completing" ||
+              !deps.isSessionColonyExited?.(sessionIdArg, candidate.id))
+          ) {
             colony = candidate;
           }
         }
@@ -295,7 +301,10 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
       const coordMember = db.listMembers(colony.id, true).find((m) => m.role === "coordinator");
       const coordSessionId = coordMember?.session_id ?? sessionId;
 
-      if (exitSession && colony.status !== "running") {
+      // Immediate exit is only for genuinely terminal colonies. A
+      // `completing` colony is still active and must go through authorized
+      // completion/barrier retry below, not a false-success exit.
+      if (exitSession && (colony.status === "completed" || colony.status === "interrupted")) {
         if (!coordMember || coordMember.session_id !== callerSessionId) {
           return { ok: false, error: "Only @coordinator may complete the colony." };
         }
@@ -339,18 +348,55 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
       const recordFailure = (step: string, err: unknown) => {
         failures.push(`${step}: ${err instanceof Error ? err.message : String(err)}`);
       };
-      try {
+      const handledMemberIds = new Set<string>();
+      const killFailedMemberIds = new Set<string>();
+      let terminalEstablished = false;
+      // Bug #4: the member snapshot below is only safe once the colony is
+      // observably `completing` (inserts are rejected from that point). If
+      // the transition cannot be established (e.g. sustained SQLite writer
+      // contention), teardown still proceeds (recorded as partial), but a
+      // reconcile sweep before finalization must kill any member inserted
+      // after the snapshot while the colony still reported `running`.
+      let completingEstablished = false;
+      for (let attempt = 0; attempt < 2 && !completingEstablished; attempt++) {
         try {
-          db.setColonyStatus(colony.id, "completing");
+          completingEstablished = db.setColonyStatus(colony.id, "completing");
+          if (!completingEstablished) break;
         } catch (err) {
-          recordFailure("setColonyStatus(completing)", err);
+          if (attempt === 1) {
+            recordFailure("setColonyStatus(completing)", err);
+          } else {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
         }
+      }
+      if (!completingEstablished) {
+        let current: ReturnType<ColonyBoardDB["getColony"]>;
+        try {
+          current = db.getColony(colony.id);
+        } catch (err) {
+          recordFailure("getColonyAfterCompletingFailure", err);
+        }
+        // Another actor may already have completed the colony during the
+        // retry delay; fall through to normal teardown/finalization so
+        // exitSession handling in the finally block still runs.
+        if (current?.status === "completed" || current?.status === "completing") {
+          completingEstablished = true;
+        }
+      }
+      try {
+        await deps.drainInflightPromptDispatches?.(colony.id);
+      } catch (err) {
+        recordFailure("drainInflightPromptDispatches", err);
+      }
+      try {
         let allMembers: ReturnType<ColonyBoardDB["listMembers"]> = [];
         try {
           // Include already-killed members: a kill whose cleanup was deferred
           // (pendingKillCleanup) left their workspace in place, and
           // listMembers(..., false) would skip reclaiming it here.
           allMembers = db.listMembers(colony.id, true);
+          allMembers.forEach((m) => handledMemberIds.add(m.id));
         } catch (err) {
           recordFailure("listMembers", err);
         }
@@ -399,10 +445,16 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
           } catch {
             // Ignore
           }
-          try {
-            db.setMemberState(m.id, "killed");
-          } catch (err) {
-            recordFailure(`setMemberState(${m.name})`, err);
+          // Coordinator DB termination is deferred to the finalizeColony
+          // barrier transaction: if the barrier cannot be established, the
+          // coordinator stays live and authorized to retry completion.
+          if (m.role !== "coordinator") {
+            try {
+              db.setMemberState(m.id, "killed");
+            } catch (err) {
+              killFailedMemberIds.add(m.id);
+              recordFailure(`setMemberState(${m.name})`, err);
+            }
           }
           cleanupWorkspace(m);
         }
@@ -413,20 +465,140 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         for (const m of allMembers.filter((m) => m.state === "killed" && m.role !== "coordinator")) {
           cleanupWorkspace(m);
         }
+        // Reconcile (unestablished-`completing` case only): repeatedly
+        // re-establish the transition (contention may have cleared) and
+        // tear down members inserted after the snapshot — queued adds can
+        // resume during a sweep's interrupt awaits — until a sweep finds
+        // none. Then the finally block releases locks and marks the colony
+        // completed with no intervening await in this process.
+        if (!completingEstablished) {
+          const handledIds = handledMemberIds;
+          for (let sweep = 0; sweep < 10; sweep++) {
+            if (!completingEstablished) {
+              try {
+                completingEstablished = db.setColonyStatus(colony.id, "completing");
+              } catch {
+                // Contention may persist; sweep anyway.
+              }
+              if (!completingEstablished) {
+                try {
+                  const s = db.getColony(colony.id)?.status;
+                  completingEstablished = s === "completing" || s === "completed";
+                } catch {
+                  // Ignore; sweep anyway.
+                }
+              }
+            }
+            let lateMembers: ReturnType<ColonyBoardDB["listMembers"]>;
+            try {
+              lateMembers = db.listMembers(colony.id, true).filter((m) => !handledIds.has(m.id));
+            } catch (err) {
+              recordFailure("reconcileLateMembers", err);
+              break;
+            }
+            if (lateMembers.length === 0) break;
+            for (const m of lateMembers) {
+              handledIds.add(m.id);
+              const entry = deps.pendingKillCleanup?.get(m.id);
+              if (entry) {
+                if (entry.timer) clearTimeout(entry.timer);
+                deps.pendingKillCleanup.delete(m.id);
+              }
+              if (m.state === "killed") {
+                cleanupWorkspace(m);
+                continue;
+              }
+              try {
+                deps.resolveWaiterAborted(m.id);
+              } catch (err) {
+                recordFailure(`resolveWaiterAborted(${m.name})`, err);
+              }
+              try {
+                await ctx.session.interrupt({ sessionID: m.session_id });
+              } catch {
+                // Ignore
+              }
+              try {
+                db.setMemberState(m.id, "killed");
+              } catch (err) {
+                killFailedMemberIds.add(m.id);
+                recordFailure(`setMemberState(${m.name})`, err);
+              }
+              cleanupWorkspace(m);
+            }
+            if (sweep === 9) {
+              recordFailure("reconcileLateMembers", new Error("late members still appearing after 10 sweeps"));
+            }
+          }
+        }
       } catch (err) {
         recordFailure("teardown", err);
       } finally {
-        try {
-          db.releaseAllLocksForColony(colony.id);
-        } catch (err) {
-          recordFailure("releaseAllLocksForColony", err);
+        // Terminal admission barrier: completed + lock release + member
+        // capture in one transaction, so a member inserted from another
+        // connection after the reconcile sweeps is still captured here
+        // (and inserts after the barrier are rejected). Host cleanup for
+        // captured-but-unhandled members runs after the barrier commits.
+        let finalMembers: ReturnType<ColonyBoardDB["listMembers"]> = [];
+        for (let attempt = 0; attempt < 3 && !terminalEstablished; attempt++) {
+          try {
+            finalMembers = db.finalizeColony(colony.id, coordMember?.id);
+            terminalEstablished = true;
+          } catch (err) {
+            if (attempt === 2) {
+              recordFailure("finalizeColony", err);
+            } else {
+              await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+          }
         }
-        try {
-          db.setColonyStatus(colony.id, "completed");
-        } catch (err) {
-          recordFailure("setColonyStatus(completed)", err);
+        // If the barrier could not be established, locks/status are left
+        // untouched (no blind fallback between separate statements) and
+        // the actual terminal status is reported below.
+        for (const m of finalMembers) {
+          // Process captured members not handled above, plus handled
+          // members whose teardown kill failed (barrier killed their rows
+          // atomically, but host interrupt/workspace cleanup is still due).
+          if (handledMemberIds.has(m.id) && !killFailedMemberIds.has(m.id)) continue;
+          handledMemberIds.add(m.id);
+          try {
+            deps.resolveWaiterAborted(m.id);
+          } catch (err) {
+            recordFailure(`resolveWaiterAborted(${m.name})`, err);
+          }
+          try {
+            await ctx.session.interrupt({ sessionID: m.session_id });
+          } catch {
+            // Ignore
+          }
+          if (m.state !== "killed") {
+            try {
+              db.setMemberState(m.id, "killed");
+            } catch (err) {
+              recordFailure(`setMemberState(${m.name})`, err);
+            }
+          }
+          try {
+            const res = cleanupMemberWorkspace({
+              mode: m.workspace_mode,
+              dir: m.workspace_dir,
+              dataDir: deps.dataDir,
+              colonyId: m.colony_id,
+              memberName: m.name,
+              branch: m.workspace_branch,
+              repoRoot: deps.canonicalWorkspaceRoot,
+            });
+            if (res && !res.ok) {
+              recordFailure(
+                `cleanupMemberWorkspace(${m.name})`,
+                new Error(res.error ?? "workspace cleanup failed"),
+              );
+            }
+          } catch (err) {
+            recordFailure(`cleanupMemberWorkspace(${m.name})`, err);
+          }
         }
-        if (coordSessionId) {
+        if (terminalEstablished && coordSessionId) {
           try {
             await ctx.session.update({ sessionID: coordSessionId, permissions: [] });
           } catch {
@@ -438,12 +610,12 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
             // Best-effort model restore
           }
         }
-        if (exitSession && sessionId) {
+        if (terminalEstablished && exitSession && sessionId) {
           deps.markSessionColonyExited?.(sessionId, colony.id);
         }
         try {
-          deps.emitColonyChanged({ colonyId: colony.id, reason: "colony_completed", summary });
-          if (exitSession) {
+          if (terminalEstablished) deps.emitColonyChanged({ colonyId: colony.id, reason: "colony_completed", summary });
+          if (terminalEstablished && exitSession) {
             deps.emitColonyChanged({
               colonyId: colony.id,
               reason: "session_exited",
@@ -457,11 +629,21 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
       }
 
       if (failures.length > 0) {
+        let terminalStatus: string = "completing";
+        if (terminalEstablished) {
+          terminalStatus = "completed";
+        } else {
+          try {
+            terminalStatus = db.getColony(colony.id)?.status ?? "completing";
+          } catch {
+            // Keep the default above; partial failure is already recorded.
+          }
+        }
         return {
           ok: false,
           error: failures.join("; "),
           colony_id: colony.id,
-          status: "completed",
+          status: terminalStatus,
           partial: true,
         };
       }
@@ -593,7 +775,12 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         const member = db.getActiveMemberBySession(sessionIdArg) ?? db.getLatestMemberBySession(sessionIdArg);
         if (member) {
           const candidate = db.getColony(member.colony_id);
-          if (candidate && (candidate.status === "running" || !deps.isSessionColonyExited?.(sessionIdArg, candidate.id))) {
+          if (
+            candidate &&
+            (candidate.status === "running" ||
+              candidate.status === "completing" ||
+              !deps.isSessionColonyExited?.(sessionIdArg, candidate.id))
+          ) {
             colony = candidate;
           }
         }

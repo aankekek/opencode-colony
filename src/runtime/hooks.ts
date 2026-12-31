@@ -58,6 +58,22 @@ export async function registerPolicyHooks(
     isDbClosed = () => false,
   } = deps;
 
+  // Stale child-session guard: a non-coordinator session whose latest
+  // membership is killed, or belongs to a completed/interrupted colony,
+  // must not execute write/shell tools even when no colony is active
+  // anymore (e.g. a queued opening prompt accepted by the host after
+  // completion returned). Coordinator sessions are exempt: the same
+  // session legitimately starts the next colony after completion.
+  const terminatedChildMember = (sessionId?: string): MemberRow | undefined => {
+    if (!sessionId) return undefined;
+    const member = db.getLatestMemberBySession(sessionId);
+    if (!member || member.role === "coordinator") return undefined;
+    if (member.state === "killed") return member;
+    const colony = db.getColony(member.colony_id);
+    if (colony && (colony.status === "completed" || colony.status === "interrupted")) return member;
+    return undefined;
+  };
+
   // -----------------------------------------------------------------------
   // 3. Tool Execute Hook (Call-ID Cache + Defense-in-Depth)
   // -----------------------------------------------------------------------
@@ -80,6 +96,16 @@ export async function registerPolicyHooks(
         tool: toolName,
         sessionID: event.sessionID,
       });
+    }
+
+    const stale = terminatedChildMember(event.sessionID);
+    if (
+      stale &&
+      (WRITE_TOOLS.has(toolName) || SHELL_TOOLS.has(toolName) || looksLikeWriteTool(toolName))
+    ) {
+      throw new Error(
+        `[COLONY] Blocked '${toolName}': @${stale.name} belongs to a terminated colony and may no longer execute.`,
+      );
     }
 
     const activeColonies = db.getActiveColonies();
@@ -197,6 +223,16 @@ export async function registerPolicyHooks(
     if (action !== "edit" && action !== "shell" && action !== "external_directory") return;
 
     const effectBefore = event.effect;
+    const staleSource = event.source as { id?: string } | undefined;
+    const staleCallId = typeof staleSource?.id === "string" ? staleSource.id : undefined;
+    const staleCached = staleCallId ? pendingCalls.get(staleCallId) : undefined;
+    const stale = terminatedChildMember(event.sessionID || staleCached?.sessionID);
+    if (stale) {
+      event.effect = tightenEffect(event.effect, "deny");
+      event.message = `[COLONY] Blocked '${action}': @${stale.name} belongs to a terminated colony and may no longer execute.`;
+      return;
+    }
+
     const activeColonies = db.getActiveColonies();
     if (activeColonies.length === 0) return;
 

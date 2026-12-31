@@ -44,6 +44,7 @@ export interface ColonyToolsDeps {
   roleModels: Partial<Record<MemberRole, string>>;
   waiters: Map<string, WaiterEntry>;
   pendingKillCleanup: Map<string, PendingKillCleanupEntry>;
+  drainInflightPromptDispatches?: (colonyId: string) => Promise<void>;
   getBoardUrl: () => string;
   emitColonyChanged: (event: ColonyChangedEvent) => void;
   colonyAddLocks: Map<string, Promise<unknown>>;
@@ -602,12 +603,18 @@ export async function registerColonyTools(
                   units.map((u) => u.id),
                 );
               }
+              // A shard killed while a later shard was spawning must not be
+              // reported as spawned (assignment guard only covers planned
+              // units; unplanned batches reach this report directly).
+              const liveSpawnedForReport = spawned.filter(
+                (_, i) => db.getMemberById(spawnedMembers[i].id)?.state !== "killed",
+              );
               const liveWorkersAfter = db.listMembers(colonyId, false).filter((m) => m.role === "worker");
               const counts = db.getTaskCounts(colonyId);
               return toolJson({
                 ok: true,
                 colony_id: colonyId,
-                spawned,
+                spawned: liveSpawnedForReport,
                 workers: liveWorkersAfter.length,
                 cap,
                 open_tracks: liveWorkersAfter.filter((m) => m.track_status === "open").length,
@@ -621,9 +628,15 @@ export async function registerColonyTools(
               });
             } catch (err) {
               for (const m of spawnedMembers) {
+                // A member already killed by killMember/completion is owned
+                // by that teardown (kill-lock grace, deferred workspace
+                // cleanup); batch rollback must not override it.
+                if (db.getMemberById(m.id)?.state === "killed") continue;
                 await ctx.session.interrupt({ sessionID: m.session_id }).catch(() => {});
-                db.setMemberState(m.id, "killed");
-                db.releaseLocksForMember(m.id);
+                // A kill may have landed during the interrupt await; only
+                // the atomic ownership acquirer (kill + lock release in one
+                // transaction) cleans up.
+                if (!db.tryKillAndReleaseLocks(m.id, { requireRunningColony: true })) continue;
                 try {
                   db.releaseTasksForMember(m.id);
                 } catch (releaseErr) {
@@ -938,18 +951,55 @@ export async function registerColonyTools(
           const recordFailure = (step: string, err: unknown) => {
             failures.push(`${step}: ${err instanceof Error ? err.message : String(err)}`);
           };
-          try {
+          const handledMemberIds = new Set<string>();
+          const killFailedMemberIds = new Set<string>();
+          let terminalEstablished = false;
+          // Bug #4: the member snapshot below is only safe once the colony
+          // is observably `completing` (inserts are rejected from that
+          // point). If the transition cannot be established, teardown still
+          // proceeds (recorded as partial), but a reconcile sweep before
+          // finalization must kill any member inserted after the snapshot
+          // while the colony still reported `running`.
+          let completingEstablished = false;
+          for (let attempt = 0; attempt < 2 && !completingEstablished; attempt++) {
             try {
-              db.setColonyStatus(caller.colony_id, "completing");
+              completingEstablished = db.setColonyStatus(caller.colony_id, "completing");
+              if (!completingEstablished) break;
             } catch (err) {
-              recordFailure("setColonyStatus(completing)", err);
+              if (attempt === 1) {
+                recordFailure("setColonyStatus(completing)", err);
+              } else {
+                await new Promise((resolve) => setTimeout(resolve, 50));
+              }
             }
+          }
+          if (!completingEstablished) {
+            let current: ReturnType<ColonyBoardDB["getColony"]>;
+            try {
+              current = db.getColony(caller.colony_id);
+            } catch (err) {
+              recordFailure("getColonyAfterCompletingFailure", err);
+            }
+            // Another actor may already have completed the colony during
+            // the retry delay; fall through to normal teardown/finalization
+            // (teardown is idempotent for already-killed members).
+            if (current?.status === "completed" || current?.status === "completing") {
+              completingEstablished = true;
+            }
+          }
+          try {
+            await deps.drainInflightPromptDispatches?.(caller.colony_id);
+          } catch (err) {
+            recordFailure("drainInflightPromptDispatches", err);
+          }
+          try {
             let allMembers: MemberRow[] = [];
             try {
               // Include already-killed members: a kill whose cleanup was
               // deferred (pendingKillCleanup) left their workspace in place,
               // and listMembers(..., false) would skip reclaiming it here.
               allMembers = db.listMembers(caller.colony_id, true);
+              allMembers.forEach((m) => handledMemberIds.add(m.id));
             } catch (err) {
               recordFailure("listMembers", err);
             }
@@ -978,12 +1028,15 @@ export async function registerColonyTools(
                   repoRoot: deps.canonicalWorkspaceRoot,
                 });
                 if (res?.preserved) {
-                  preservedWorkspaces.push({
-                    name: m.name,
-                    path: res.path ?? m.workspace_dir,
-                    reason: res.reason ?? "workspace preserved",
-                    branch: m.workspace_branch,
-                  });
+                  const preservedPath = res.path ?? m.workspace_dir;
+                  if (!preservedWorkspaces.some((p) => p.name === m.name && p.path === preservedPath)) {
+                    preservedWorkspaces.push({
+                      name: m.name,
+                      path: preservedPath,
+                      reason: res.reason ?? "workspace preserved",
+                      branch: m.workspace_branch,
+                    });
+                  }
                 }
                 if (res && !res.ok) {
                   recordFailure(
@@ -1010,6 +1063,7 @@ export async function registerColonyTools(
               try {
                 db.setMemberState(c.id, "killed");
               } catch (err) {
+                killFailedMemberIds.add(c.id);
                 recordFailure(`setMemberState(${c.name})`, err);
               }
               cleanupWorkspace(c);
@@ -1020,54 +1074,195 @@ export async function registerColonyTools(
             for (const m of allMembers.filter((m) => m.state === "killed" && m.role !== "coordinator")) {
               cleanupWorkspace(m);
             }
+            // Reconcile (unestablished-`completing` case only): repeatedly
+            // re-establish the transition (contention may have cleared)
+            // and tear down members inserted after the snapshot — queued
+            // adds can resume during a sweep's interrupt awaits — until a
+            // sweep finds none, before the finally block finalizes.
+            if (!completingEstablished) {
+              const handledIds = handledMemberIds;
+              for (let sweep = 0; sweep < 10; sweep++) {
+                if (!completingEstablished) {
+                  try {
+                    completingEstablished = db.setColonyStatus(caller.colony_id, "completing");
+                  } catch {
+                    // Contention may persist; sweep anyway.
+                  }
+                  if (!completingEstablished) {
+                    try {
+                      const s = db.getColony(caller.colony_id)?.status;
+                      completingEstablished = s === "completing" || s === "completed";
+                    } catch {
+                      // Ignore; sweep anyway.
+                    }
+                  }
+                }
+                let lateMembers: MemberRow[];
+                try {
+                  lateMembers = db.listMembers(caller.colony_id, true).filter((m) => !handledIds.has(m.id));
+                } catch (err) {
+                  recordFailure("reconcileLateMembers", err);
+                  break;
+                }
+                if (lateMembers.length === 0) break;
+                for (const m of lateMembers) {
+                  handledIds.add(m.id);
+                  const entry = deps.pendingKillCleanup?.get(m.id);
+                  if (entry) {
+                    if (entry.timer) clearTimeout(entry.timer);
+                    deps.pendingKillCleanup.delete(m.id);
+                  }
+                  if (m.state === "killed") {
+                    cleanupWorkspace(m);
+                    continue;
+                  }
+                  try {
+                    deps.resolveWaiterAborted(m.id);
+                  } catch (err) {
+                    recordFailure(`resolveWaiterAborted(${m.name})`, err);
+                  }
+                  try {
+                    await ctx.session.interrupt({ sessionID: m.session_id });
+                  } catch {
+                    // Ignore
+                  }
+                  try {
+                    db.setMemberState(m.id, "killed");
+                  } catch (err) {
+                    killFailedMemberIds.add(m.id);
+                    recordFailure(`setMemberState(${m.name})`, err);
+                  }
+                  cleanupWorkspace(m);
+                }
+                if (sweep === 9) {
+                  recordFailure("reconcileLateMembers", new Error("late members still appearing after 10 sweeps"));
+                }
+              }
+            }
           } catch (err) {
             recordFailure("teardown", err);
           } finally {
-            try {
-              db.setMemberState(caller.id, "killed");
-            } catch (err) {
-              recordFailure("setMemberState(coordinator)", err);
+            // Terminal admission barrier: completed + lock release +
+            // member capture in one transaction, so a member inserted from
+            // another connection after the reconcile sweeps is still
+            // captured here (inserts after the barrier are rejected).
+            let finalMembers: MemberRow[] = [];
+            for (let attempt = 0; attempt < 3 && !terminalEstablished; attempt++) {
+              try {
+                finalMembers = db.finalizeColony(caller.colony_id, caller.id);
+                terminalEstablished = true;
+              } catch (err) {
+                if (attempt === 2) {
+                  recordFailure("finalizeColony", err);
+                } else {
+                  await new Promise((resolve) => setTimeout(resolve, 50));
+                }
+              }
             }
-            try {
-              db.releaseAllLocksForColony(caller.colony_id);
-            } catch (err) {
-              recordFailure("releaseAllLocksForColony", err);
+            // If the barrier could not be established, locks/status are
+            // left untouched (no blind fallback between separate
+            // statements) and the actual status is reported below.
+            for (const m of finalMembers) {
+              // Process captured members not handled above, plus handled
+              // members whose teardown kill failed (barrier killed their
+              // rows atomically, but host interrupt/workspace cleanup is
+              // still due).
+              if (handledMemberIds.has(m.id) && !killFailedMemberIds.has(m.id)) continue;
+              handledMemberIds.add(m.id);
+              try {
+                deps.resolveWaiterAborted(m.id);
+              } catch (err) {
+                recordFailure(`resolveWaiterAborted(${m.name})`, err);
+              }
+              try {
+                await ctx.session.interrupt({ sessionID: m.session_id });
+              } catch {
+                // Ignore
+              }
+              if (m.state !== "killed") {
+                try {
+                  db.setMemberState(m.id, "killed");
+                } catch (err) {
+                  recordFailure(`setMemberState(${m.name})`, err);
+                }
+              }
+              try {
+                const res = cleanupMemberWorkspace({
+                  mode: m.workspace_mode,
+                  dir: m.workspace_dir,
+                  dataDir: deps.dataDir,
+                  colonyId: m.colony_id,
+                  memberName: m.name,
+                  branch: m.workspace_branch,
+                  repoRoot: deps.canonicalWorkspaceRoot,
+                });
+                if (res?.preserved) {
+                  const preservedPath = res.path ?? m.workspace_dir;
+                  if (!preservedWorkspaces.some((p) => p.name === m.name && p.path === preservedPath)) {
+                    preservedWorkspaces.push({
+                      name: m.name,
+                      path: preservedPath,
+                      reason: res.reason ?? "workspace preserved",
+                      branch: m.workspace_branch,
+                    });
+                  }
+                }
+                if (res && !res.ok) {
+                  recordFailure(
+                    `cleanupMemberWorkspace(${m.name})`,
+                    new Error(res.error ?? "workspace cleanup failed"),
+                  );
+                }
+              } catch (err) {
+                recordFailure(`cleanupMemberWorkspace(${m.name})`, err);
+              }
             }
-            try {
-              db.setColonyStatus(caller.colony_id, "completed");
-            } catch (err) {
-              recordFailure("setColonyStatus(completed)", err);
-            }
-            try {
-              emitColonyChanged({ colonyId: caller.colony_id, reason: "colony_completed" });
-            } catch (err) {
-              recordFailure("emitColonyChanged", err);
-            }
+            // Coordinator termination committed inside the barrier
+            // transaction; completion event and coordinator exit handling
+            // run only when the barrier was established. On failure the
+            // coordinator stays live and authorized to retry completion.
+            if (terminalEstablished) {
+              try {
+                emitColonyChanged({ colonyId: caller.colony_id, reason: "colony_completed" });
+              } catch (err) {
+                recordFailure("emitColonyChanged", err);
+              }
 
-            // SEC-H7: Clear/restore coordinator session permissions
-            try {
-              await ctx.session.update({
-                sessionID: caller.session_id,
-                permissions: [],
-              });
-            } catch {
-              // Ignore if session update unsupported
-            }
-            try {
-              await deps.restoreCoordinatorSessionModel?.(caller.session_id);
-            } catch {
-              // Best-effort model restore
+              // SEC-H7: Clear/restore coordinator session permissions
+              try {
+                await ctx.session.update({
+                  sessionID: caller.session_id,
+                  permissions: [],
+                });
+              } catch {
+                // Ignore if session update unsupported
+              }
+              try {
+                await deps.restoreCoordinatorSessionModel?.(caller.session_id);
+              } catch {
+                // Best-effort model restore
+              }
             }
           }
 
           const boardLink = `colony://board/${caller.colony_id}`;
           const elapsedMs = colony ? Math.max(0, Date.now() - colony.created_at) : 0;
           if (failures.length > 0) {
+            let terminalStatus = "completing";
+            if (terminalEstablished) {
+              terminalStatus = "completed";
+            } else {
+              try {
+                terminalStatus = db.getColony(caller.colony_id)?.status ?? "completing";
+              } catch {
+                // Keep the default above; partial failure is already recorded.
+              }
+            }
             return toolJson({
               ok: false,
               error: failures.join("; "),
               colony_id: caller.colony_id,
-              status: "completed",
+              status: terminalStatus,
               partial: true,
               board_link: boardLink,
               elapsed_ms: elapsedMs,

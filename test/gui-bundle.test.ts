@@ -3192,6 +3192,7 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
           deferred = false;
           return await new Promise((resolve) => { resolveSnapshot = resolve; });
         }
+        if (method === "completeColony") return { ok: true, json: { output: { ok: true, status: "completed", colony_id: "sw_exit" } } };
         return { ok: true, json: { output: {} } };
       },
     });
@@ -3250,6 +3251,79 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
         (toast as { title?: string }).title === "Could not exit Colony mode",
       )).toBe(true);
       expect(harness.titlebarItems[0]!.show()).toBeDefined();
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  for (const [name, completeResponse] of [
+    ["transport failure", { ok: false, status: 503, error: "rpc.unavailable" }],
+    [
+      "completing partial failure",
+      { ok: true, json: { output: { ok: false, status: "completing", partial: true, error: "finalizeColony: database is locked" } } },
+    ],
+    ["malformed empty envelope", { ok: true, json: null }],
+  ] as const) {
+    test(`exit ${name} preserves Colony UI and reports an error`, async () => {
+      const initExport = loadGuiCommonJs(join(GUI_DIR, "init.js"), {
+        "@opencode/plugin": { defineWindow: (fn: (ctx: unknown) => void) => fn },
+        "@opencode/ui": createUiMock(),
+      }) as (ctx: unknown) => void;
+      const harness = createMockWindowContext({
+        session: { id: "ses_exit_guard", directory: "/tmp/test-repo" },
+        rpcHandler: async (_pluginId, method) => {
+          if (method === "listColonies") return { ok: true, json: { output: { colonies: [{ id: "sw_guard", title: "Guard", status: "running" }] } } };
+          if (method === "getColonySnapshot") return { ok: true, json: { output: {
+            colony: { id: "sw_guard", title: "Guard", status: "running" },
+            boardUrl: "http://127.0.0.1:43123/", members: [], board_posts: [], file_locks: [],
+          } } };
+          if (method === "completeColony") return completeResponse;
+          return { ok: true, json: { output: {} } };
+        },
+      });
+      try {
+        initExport(harness.ctx);
+        await flushMicrotasks(40);
+        (harness.commands.find((item) => item.id === "exit-session")!.run as () => void)();
+        await flushMicrotasks(40);
+
+        expect(harness.panels.find((item) => item.id === "colony")!.enabled("ses_exit_guard")).toBe(true);
+        expect(harness.toasts.some((toast) =>
+          typeof toast === "object" && toast !== null &&
+          (toast as { title?: string }).title === "Exited Colony mode",
+        )).toBe(false);
+        expect(harness.toasts.some((toast) =>
+          typeof toast === "object" && toast !== null &&
+          (toast as { title?: string }).title === "Could not exit Colony mode",
+        )).toBe(true);
+      } finally {
+        harness.disposing.Fire();
+      }
+    });
+  }
+
+  test("completing colony still offers the Complete action in the panel", async () => {
+    const initExport = loadGuiCommonJs(join(GUI_DIR, "init.js"), {
+      "@opencode/plugin": { defineWindow: (fn: (ctx: unknown) => void) => fn },
+      "@opencode/ui": createUiMock(),
+    }) as (ctx: unknown) => void;
+    const harness = createMockWindowContext({
+      session: { id: "ses_completing_btn", directory: "/tmp/test-repo" },
+      rpcHandler: async (_pluginId, method) => {
+        if (method === "listColonies") return { ok: true, json: { output: { colonies: [{ id: "sw_comp", title: "Comp", status: "completing" }] } } };
+        if (method === "getColonySnapshot") return { ok: true, json: { output: {
+          colony: { id: "sw_comp", title: "Comp", status: "completing" },
+          boardUrl: "http://127.0.0.1:43123/", members: [], board_posts: [], file_locks: [],
+        } } };
+        return { ok: true, json: { output: {} } };
+      },
+    });
+    try {
+      initExport(harness.ctx);
+      await flushMicrotasks(40);
+      const panel = harness.panels.find((item) => item.id === "colony")!;
+      const rendered = JSON.stringify(panel.render({ Handler: (fn: (...args: unknown[]) => unknown) => fn }));
+      expect(rendered).toContain("colony-complete");
     } finally {
       harness.disposing.Fire();
     }

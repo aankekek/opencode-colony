@@ -510,7 +510,7 @@ function registerColonyPanel(deps) {
    */
   async function confirmExitColonyMode(snap) {
     if (!onExitColonyMode) return;
-    if (snap && snap.status === "running") {
+    if (snap && (snap.status === "running" || snap.status === "completing")) {
       const confirmed = await Dialog.ConfirmAsync({
         title: "Stop & Exit Colony Mode?",
         body: "Stop all active workers, release file locks, restore the original composer, and remove all Colony UI from this session?",
@@ -944,7 +944,7 @@ function registerColonyPanel(deps) {
         }),
       );
 
-      if (snap && snap.status === "running") {
+      if (snap && (snap.status === "running" || snap.status === "completing")) {
         headerChildren.push(
           ui.button({
             key: "colony-complete",
@@ -959,7 +959,9 @@ function registerColonyPanel(deps) {
       }
 
       if (onExitColonyMode) {
-        const isNotRunning = Boolean(snap && snap.status !== "running");
+        const isNotRunning = Boolean(
+          snap && snap.status !== "running" && snap.status !== "completing",
+        );
         headerChildren.push(
           ui.button({
             key: "colony-exit",

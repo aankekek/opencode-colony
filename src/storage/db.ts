@@ -315,9 +315,20 @@ export class ColonyBoardDB {
     this.syncMembersJson(colonyId);
   }
 
-  setColonyStatus(colonyId: string, status: ColonyStatus) {
-    this.db.prepare(`UPDATE colonies SET status = ?, updated_at = ? WHERE id = ?`).run(status, Date.now(), colonyId);
+  setColonyStatus(colonyId: string, status: ColonyStatus): boolean {
+    // The `completing` transition is conditional on a non-terminal current
+    // status so a retry cannot reopen a colony another actor has already
+    // completed. Returns whether the row was actually updated.
+    const info =
+      status === "completing"
+        ? this.db
+            .prepare(
+              `UPDATE colonies SET status = ?, updated_at = ? WHERE id = ? AND status IN ('running', 'completing')`,
+            )
+            .run(status, Date.now(), colonyId)
+        : this.db.prepare(`UPDATE colonies SET status = ?, updated_at = ? WHERE id = ?`).run(status, Date.now(), colonyId);
     this.syncMembersJson(colonyId);
+    return info.changes > 0;
   }
 
   updateMonitorNudge(colonyId: string, seq: number, count: number) {
@@ -423,6 +434,16 @@ export class ColonyBoardDB {
     channels?: string[];
   }): MemberRow {
     const member = this.withImmediateTransaction(() => {
+      // Bug #4: a spawn whose session.create() was in flight while the colony
+      // completed must not resurrect a working member (and lock) into a
+      // completed colony. The status check lives inside the same IMMEDIATE
+      // transaction as the INSERT so it cannot race setColonyStatus().
+      const colony = this.getColony(args.colonyId);
+      if (!colony || colony.status !== "running") {
+        throw new Error(
+          `Cannot add member "@${args.name}" to colony "${args.colonyId}": colony is no longer running (status: ${colony?.status ?? "missing"}).`,
+        );
+      }
       const id = `mb_${randomUUID().slice(0, 8)}`;
       const now = Date.now();
       this.db
@@ -549,20 +570,72 @@ export class ColonyBoardDB {
       return false;
     }
     const now = Date.now();
-    this.db
-      .prepare(
-        `UPDATE members
-         SET state = ?,
-             activity = ?,
-             activity_kind = ?,
-             last_error = ?,
-             paused_quota = ?,
-             last_active_at = ?
-         WHERE id = ?`,
-      )
-      .run(state, activity, activityKind, lastError, pausedQuota, now, memberId);
+    // Non-kill transitions are conditional on the persisted state still
+    // being non-killed: a kill committed by another process between the
+    // read above and this update must never be overwritten back to a live
+    // state (stale-writer resurrection).
+    const info =
+      state === "killed"
+        ? this.db
+            .prepare(
+              `UPDATE members
+               SET state = ?,
+                   activity = ?,
+                   activity_kind = ?,
+                   last_error = ?,
+                   paused_quota = ?,
+                   last_active_at = ?
+               WHERE id = ?`,
+            )
+            .run(state, activity, activityKind, lastError, pausedQuota, now, memberId)
+        : this.db
+            .prepare(
+              `UPDATE members
+               SET state = ?,
+                   activity = ?,
+                   activity_kind = ?,
+                   last_error = ?,
+                   paused_quota = ?,
+                   last_active_at = ?
+               WHERE id = ? AND state != 'killed'`,
+            )
+            .run(state, activity, activityKind, lastError, pausedQuota, now, memberId);
     this.syncMembersJson(member.colony_id);
-    return true;
+    return info.changes > 0;
+  }
+
+  /**
+   * Atomically transition a member to `killed` and release its locks,
+   * succeeding only for the first caller. Rollback paths use this to
+   * acquire cleanup ownership: whoever's conditional update wins owns lock
+   * release/workspace cleanup, so a concurrent killMember/completion
+   * (whose deferred cleanup may be deliberately waiting on
+   * quiescence/grace) is never overridden — across processes as well as
+   * in-process awaits, with no gap between acquiring ownership and
+   * releasing the locks.
+   */
+  tryKillAndReleaseLocks(memberId: string, opts?: { requireRunningColony?: boolean }): boolean {
+    const member = this.getMemberById(memberId);
+    if (!member) return false;
+    const changed = this.withImmediateTransaction(() => {
+      // Launched rollbacks pass requireRunningColony: once completion has
+      // begun (colony completing/completed), teardown owns the member and
+      // its workspace/locks even if it has not killed the row yet.
+      const info = this.db
+        .prepare(
+          `UPDATE members SET state = 'killed', last_active_at = ? WHERE id = ? AND state != 'killed'` +
+            (opts?.requireRunningColony
+              ? ` AND EXISTS (SELECT 1 FROM colonies WHERE colonies.id = members.colony_id AND colonies.status = 'running')`
+              : ``),
+        )
+        .run(Date.now(), memberId);
+      if (info.changes > 0) {
+        this.db.prepare(`DELETE FROM file_locks WHERE owner_member_id = ?`).run(memberId);
+      }
+      return info.changes > 0;
+    });
+    if (changed) this.syncMembersJson(member.colony_id);
+    return changed;
   }
 
   setMemberModel(memberId: string, model: ModelSelection) {
@@ -844,6 +917,40 @@ export class ColonyBoardDB {
     this.db.prepare(`DELETE FROM file_locks WHERE colony_id = ?`).run(colonyId);
   }
 
+  /**
+   * Terminal admission barrier for colony completion: in one IMMEDIATE
+   * transaction, mark the colony completed, release all its locks, and
+   * capture the full member list. Members inserted by another connection
+   * before this transaction are captured for host cleanup; inserts after
+   * it are rejected by the insertMember `running` check. Host-side cleanup
+   * of captured members happens after the transaction commits.
+   */
+  finalizeColony(colonyId: string, coordinatorMemberId?: string): MemberRow[] {
+    const members = this.withImmediateTransaction(() => {
+      this.db.prepare(`UPDATE colonies SET status = 'completed', updated_at = ? WHERE id = ?`).run(Date.now(), colonyId);
+      // Coordinator termination commits atomically with the barrier: if
+      // this transaction fails, the coordinator stays live and authorized
+      // to retry completion.
+      if (coordinatorMemberId) {
+        this.db
+          .prepare(`UPDATE members SET state = 'killed', last_active_at = ? WHERE id = ? AND state != 'killed'`)
+          .run(Date.now(), coordinatorMemberId);
+      }
+      // Atomically kill every remaining live member in the barrier
+      // transaction: a teardown kill that failed earlier (e.g. writer
+      // contention) must not leave a working row in a completed colony.
+      // Host interrupts/workspace cleanup for these members run after
+      // commit in the caller's finally block.
+      this.db
+        .prepare(`UPDATE members SET state = 'killed', last_active_at = ? WHERE colony_id = ? AND state != 'killed'`)
+        .run(Date.now(), colonyId);
+      this.db.prepare(`DELETE FROM file_locks WHERE colony_id = ?`).run(colonyId);
+      return this.listMembers(colonyId, true);
+    });
+    this.syncMembersJson(colonyId);
+    return members;
+  }
+
   claimLocksAtomic(
     colonyId: string,
     ownerMemberId: string,
@@ -855,6 +962,21 @@ export class ColonyBoardDB {
     const normalized = Array.from(new Set(rawGlobs.map(validateAndNormalizeGlob)));
 
     return this.withImmediateTransaction(() => {
+      // Bug #4: never claim locks for a completed/completing colony or a
+      // killed/missing owner. Completion releases all locks, so a spawn that
+      // resumes after teardown must fail here instead of re-claiming.
+      const colony = this.getColony(colonyId);
+      if (!colony || colony.status !== "running") {
+        throw new Error(
+          `Cannot claim locks in colony "${colonyId}": colony is no longer running (status: ${colony?.status ?? "missing"}).`,
+        );
+      }
+      const ownerMember = this.getMemberById(ownerMemberId);
+      if (!ownerMember || ownerMember.colony_id !== colonyId || ownerMember.state === "killed") {
+        throw new Error(
+          `Cannot claim locks for member "@${owner}" in colony "${colonyId}": owner is no longer a live member of the colony.`,
+        );
+      }
       const conflicts: Array<{ requested: string; existing: string; owner: string }> = [];
       const existing = this.listLocks(colonyId);
       // RT-H4: clean up only truly orphaned locks. Member rows are retained
@@ -1096,6 +1218,21 @@ export class ColonyBoardDB {
     if (ids.length === 0) throw new Error("At least one task id is required.");
 
     return this.withImmediateTransaction(() => {
+      // Bug #4 follow-up: never assign tasks into a torn-down colony or to
+      // a killed assignee (completion can interleave between a spawn
+      // returning and the caller assigning its planned units).
+      const colony = this.getColony(colonyId);
+      if (!colony || colony.status !== "running") {
+        throw new Error(
+          `Cannot assign tasks in colony "${colonyId}": colony is no longer running (status: ${colony?.status ?? "missing"}).`,
+        );
+      }
+      const assignee = this.getMemberById(memberId);
+      if (!assignee || assignee.colony_id !== colonyId || assignee.state === "killed") {
+        throw new Error(
+          `Cannot assign tasks to member "@${memberName}" in colony "${colonyId}": member is no longer a live member of the colony.`,
+        );
+      }
       const now = Date.now();
       const update = this.db.prepare(
         `UPDATE colony_tasks
