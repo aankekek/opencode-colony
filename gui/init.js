@@ -602,7 +602,8 @@ module.exports = plugin.defineWindow((ctx) => {
         snap &&
         dismissed &&
         (dismissed === "*" || dismissed === snap.colonyId) &&
-        snap.status !== "running"
+        snap.status !== "running" &&
+        snap.status !== "completing"
       ) {
         return;
       }
@@ -950,6 +951,30 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!sid) return;
     const activeId = sessionColonyId || (snapshot && snapshot.colonyId) || "";
     let rejectedError = "";
+    // Genuine already-ended evidence only: complete recognized messages in
+    // which the colony itself is reported absent/ended. Generic transport
+    // text (RPC method/plugin not found — note the plugin id
+    // local.opencode-colony contains a word-boundary "colony" — bare HTTP
+    // 404, "RPC request already completed", incidental "file not found")
+    // must not masquerade as colony end.
+    let exitConfirmed = false;
+    let exitedColonyId = activeId;
+    let responseColonyMismatch = false;
+    /**
+     * @param {string} text
+     * @param {string} targetId
+     * @returns {boolean}
+     */
+    const isAlreadyEndedMessage = (text, targetId) => {
+      const trimmed = text.trim();
+      // Quoted missing-colony recognition requires the targeted ID when
+      // one is known; with no target (pending snapshot) it never matches,
+      // so plugin-qualified or unrelated quoted IDs cannot dismiss.
+      const quoted =
+        Boolean(targetId) &&
+        new RegExp(`^colony\\s+'${targetId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'\\s+not found\\.?$`, "i").test(trimmed);
+      return quoted || /^(this\s+)?colony\s+(already\s+)?(ended|completed)\.?$/i.test(trimmed);
+    };
     try {
       const res = await callRpc("completeColony", {
         colonyId: activeId,
@@ -958,13 +983,72 @@ module.exports = plugin.defineWindow((ctx) => {
         sessionId: sid,
         summary: "Exited Colony mode",
       });
-      const error = res && typeof res.error === "string" ? res.error : "";
-      const alreadyEnded = /not found|already ended|already completed/i.test(error);
-      if (res && res.ok === false && snapshot && snapshot.status === "running" && !alreadyEnded) {
-        rejectedError = error || "Failed to stop colony.";
+      if (res && typeof res.colony_id === "string" && res.colony_id) {
+        if (activeId && res.colony_id !== activeId) responseColonyMismatch = true;
+        exitedColonyId = res.colony_id;
       }
-    } catch {
-      // Still clear local GUI state even if RPC failed or colony already ended
+      const error = res && typeof res.error === "string" ? res.error : "";
+      const alreadyEnded = isAlreadyEndedMessage(error, activeId);
+      const resStatus = res && typeof res.status === "string" ? res.status : "";
+      // Confirmation/rejection evidence comes from the response itself.
+      // Snapshot status never confirms exit: genuine completeColony
+      // responses always carry res.status, and a locally completed
+      // snapshot must not override an explicit server rejection.
+      const explicitNonterminal = resStatus === "running" || resStatus === "completing";
+      const resTerminal = resStatus === "completed" || resStatus === "interrupted";
+      // Explicit ok:false rejects by default — including status-less
+      // responses while the initial snapshot is still pending — unless a
+      // terminal response status or genuine already-ended evidence
+      // establishes that shutdown actually happened. An explicit
+      // nonterminal response status takes precedence over error text.
+      if (res && res.ok === false && !resTerminal && (explicitNonterminal || !alreadyEnded)) {
+        rejectedError = error || "Failed to stop colony.";
+      } else if (
+        res &&
+        res.ok === true &&
+        !resTerminal &&
+        resStatus !== "exited" &&
+        (explicitNonterminal || !alreadyEnded)
+      ) {
+        // Malformed/empty successful envelopes establish nothing.
+        rejectedError = error || "Could not confirm colony shutdown.";
+      }
+      if (!rejectedError && res) {
+        if (res.ok === true && (resTerminal || resStatus === "exited")) {
+          exitConfirmed = true;
+        } else if (res.ok === false && ((res.partial === true && resTerminal) || alreadyEnded)) {
+          exitConfirmed = true;
+        }
+      }
+    } catch (err) {
+      // Transport failure leaves completion uncertain: preserve the UI and
+      // report the error instead of claiming a successful exit, unless the
+      // colony is known to have already ended.
+      const message = err instanceof Error ? err.message : "";
+      if (isAlreadyEndedMessage(message, activeId)) {
+        exitConfirmed = true;
+      } else {
+        rejectedError = message || "Could not confirm colony shutdown.";
+      }
+    }
+    // The session changed while the RPC was in flight: do not mutate the
+    // new session's UI based on the old session's outcome.
+    if (currentSessionId() !== sid) return;
+    // Same session, replacement colony: a delayed exit for colony A must
+    // not clear or dismiss colony B, which may have started in this
+    // session while A's completion was in flight.
+    const currentColonyId = sessionColonyId || (snapshot && snapshot.colonyId) || "";
+    // A response naming a different colony than the targeted one is a
+    // mismatched response (reject with an error), distinct from a genuine
+    // same-session replacement (silent return below).
+    if (responseColonyMismatch && !rejectedError) {
+      rejectedError = "Could not confirm colony shutdown.";
+    }
+    if (currentColonyId && exitedColonyId !== currentColonyId && !responseColonyMismatch) return;
+    if (!rejectedError && !exitConfirmed) {
+      // Absent/malformed payloads (null envelopes, bare objects without a
+      // schema ok/status) establish nothing about shutdown.
+      rejectedError = "Could not confirm colony shutdown.";
     }
     if (rejectedError) {
       if (opts && opts.throwOnReject) {
@@ -977,7 +1061,7 @@ module.exports = plugin.defineWindow((ctx) => {
       });
       return;
     }
-    clearColonyUiForSession(sid, activeId);
+    clearColonyUiForSession(sid, exitedColonyId);
     Toast.Show({
       title: "Exited Colony mode",
       description: "Colony UI removed for this session. Back to the original composer.",
@@ -1465,8 +1549,16 @@ module.exports = plugin.defineWindow((ctx) => {
     if (ev && ev.reason === "session_exited") {
       const sid = currentSessionId();
       if (!ev.handle || ev.handle === sid) {
-        clearColonyUiForSession(sid, ev.colonyId);
-        return;
+        // Identity protection: a delayed exit event for colony A must not
+        // clear a replacement colony B now active in this session.
+        const currentColony =
+          (typeof sessionColonyId === "string" && sessionColonyId) ||
+          (snapshot && snapshot.colonyId) ||
+          "";
+        if (!currentColony || ev.colonyId === currentColony) {
+          clearColonyUiForSession(sid, ev.colonyId);
+          return;
+        }
       }
     }
     void refresh();

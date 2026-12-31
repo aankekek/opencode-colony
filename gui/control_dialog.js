@@ -617,7 +617,9 @@ function registerControlDialog(deps) {
     const state = getState();
     const { snapshot, counts, isBuzzing } = state;
     const isAlert = counts.paused || counts.stalled;
-    const isRunning = Boolean(snapshot && snapshot.status === "running");
+    const isRunning = Boolean(
+      snapshot && (snapshot.status === "running" || snapshot.status === "completing"),
+    );
     const members = snapshot ? snapshot.members : [];
     const changes = getChangedRoles();
     const hasChanges = changes.length > 0;

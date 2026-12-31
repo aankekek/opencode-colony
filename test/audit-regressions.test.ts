@@ -1691,6 +1691,76 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
     }
   });
 
+  test("Bug #4: spawn suspended in session.create cannot resurrect a working member after completion", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug4-delayed-create-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, prompts } = createHarness(repoDir, dbPath);
+    let releaseCreate: (() => void) | undefined;
+    let signalEntered: (() => void) | undefined;
+    const entered = new Promise<void>((resolve) => {
+      signalEntered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    const origCreate = ctx.session.create;
+    ctx.session.create = async (input: any) => {
+      if (String(input.title).includes("@late-worker")) {
+        signalEntered?.();
+        await gate;
+      }
+      return origCreate(input);
+    };
+
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony")!;
+      const handlers = (ctx as any)._rpcHandlers;
+      await colonyTool.execute({ action: "title", title: "Bug4 delayed create" }, { sessionID: "sess_coord" });
+      const snapBefore = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      const colonyId = snapBefore.colony.id as string;
+
+      const addPromise = colonyTool.execute(
+        {
+          action: "add",
+          name: "late-worker",
+          brief: "Late work",
+          workspace: "inherit",
+          owned_globs: ["src/**"],
+        },
+        { sessionID: "sess_coord" },
+      );
+      await entered;
+      const completed = await handlers.completeColony({
+        colonyId,
+        callerSessionId: "sess_coord",
+        sessionId: "sess_coord",
+      });
+      expect(completed.ok).toBe(true);
+      expect(completed.status).toBe("completed");
+
+      releaseCreate!();
+      const addResult = JSON.parse((await addPromise).content);
+      expect(addResult.ok).toBe(false);
+      expect(addResult.error).toContain("no longer running");
+
+      const snapshot = await handlers.getColonySnapshot({ colonyId });
+      expect(snapshot.colony.status).toBe("completed");
+      expect(snapshot.members.filter((m: any) => m.name === "late-worker")).toHaveLength(0);
+      expect(snapshot.file_locks).toHaveLength(0);
+      expect(prompts.some((p: any) => String(p.text).includes("You are @late-worker"))).toBe(false);
+    } finally {
+      releaseCreate?.();
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
   test("T2: running /colony again in an exited session clears the exit flag and returns the new colony snapshot", async () => {
     const root = mkdtempSync(join(tmpdir(), "colony-t2-reenter-"));
     const repoDir = join(root, "repo");

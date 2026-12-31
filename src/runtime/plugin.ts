@@ -308,6 +308,21 @@ export const colonyRuntimePlugin = Plugin.define({
     const activeToolCalls = new Map<string, { ids: Set<string>; anonymous: number }>();
     const quiesceResolvers = new Map<string, Array<() => void>>();
     const pendingKillCleanup = new Map<string, PendingKillCleanupEntry>();
+    // Opening-prompt dispatches still in flight, per colony. Completion
+    // drains these (bounded) after marking the colony `completing` and
+    // before snapshotting members, so a dispatch accepted by the host is
+    // covered by teardown interrupts instead of landing afterwards.
+    const inflightPromptDispatches = new Map<string, Set<Promise<unknown>>>();
+    const drainInflightPromptDispatches = async (colonyId: string) => {
+      const inflight = inflightPromptDispatches.get(colonyId);
+      if (!inflight || inflight.size === 0) return;
+      await Promise.race([
+        Promise.allSettled([...inflight]),
+        // A queue call should settle promptly; bound the wait so a gated
+        // or wedged host dispatch cannot hang completion indefinitely.
+        new Promise((resolve) => setTimeout(resolve, 5000)),
+      ]);
+    };
     const inFlightCoordinatorInits = new Map<string, Promise<{ colonyId: string; coordinator: MemberRow }>>();
 
     function hasPendingKillForSession(sessionId: string): boolean {
@@ -595,6 +610,23 @@ export const colonyRuntimePlugin = Plugin.define({
       const existing = db.getActiveMemberBySession(sessionId);
       if (existing) {
         return { colonyId: existing.colony_id, coordinator: existing };
+      }
+      // A terminated child session (latest membership killed, or in a
+      // completed/interrupted colony) must not promote itself to
+      // coordinator of a new colony. Coordinator sessions are exempt so
+      // legitimate coordinator reuse after completion keeps working.
+      const latestMembership = db.getLatestMemberBySession(sessionId);
+      if (latestMembership && latestMembership.role !== "coordinator") {
+        const latestColony = db.getColony(latestMembership.colony_id);
+        if (
+          latestMembership.state === "killed" ||
+          latestColony?.status === "completed" ||
+          latestColony?.status === "interrupted"
+        ) {
+          throw new Error(
+            `[COLONY] Blocked: session belongs to terminated child @${latestMembership.name} and cannot create a colony as coordinator.`,
+          );
+        }
       }
       const inFlight = inFlightCoordinatorInits.get(sessionId);
       if (inFlight) return inFlight;
@@ -917,12 +949,41 @@ export const colonyRuntimePlugin = Plugin.define({
       }
       spawningMembers.add(spawnKey);
 
+      // Bug #4: this spawn spans several host awaits (session.create/move,
+      // postToBoard wake, session.prompt) during which completeColony or
+      // killMember can tear the member/colony down. Recheck lifecycle state
+      // at entry, around the board post, immediately before and after the
+      // opening prompt, and after the auto-monitor recursion. Throwing
+      // routes into the catch below, which either rolls back provisioning
+      // (never launched) or defers to the external teardown owner.
+      const assertSpawnStillLive = (memberId?: string) => {
+        const colony = db.getColony(args.colonyId);
+        if (!colony || colony.status !== "running") {
+          throw new Error(
+            `Colony "${args.colonyId}" is no longer running (status: ${colony?.status ?? "missing"}); aborting spawn of "@${cleanName}".`,
+          );
+        }
+        if (memberId) {
+          const member = db.getMemberById(memberId);
+          if (!member || member.state === "killed") {
+            throw new Error(
+              `Member "@${cleanName}" is no longer live in colony "${args.colonyId}"; aborting spawn.`,
+            );
+          }
+        }
+      };
+
       let provisioned: ProvisionedWorkspace | undefined;
       let insertedMember: MemberRow | undefined;
       let childSessionId: string | undefined;
       let pendingProvisionId: number | undefined;
+      // True once the opening prompt has been dispatched; from then on the
+      // member may have started executing, so abort handling must not run
+      // destructive provisioning rollback (see catch).
+      let launched = false;
 
       try {
+        assertSpawnStillLive();
         const existing = db.getMemberByName(args.colonyId, cleanName);
         if (existing) {
           throw new Error(
@@ -1172,6 +1233,7 @@ export const colonyRuntimePlugin = Plugin.define({
           }
         }
 
+        assertSpawnStillLive(insertedMember.id);
         const primaryChannel = channels[0] ?? "main";
         const spawnPost = await postToBoard(
           args.colonyId,
@@ -1180,6 +1242,10 @@ export const colonyRuntimePlugin = Plugin.define({
           `@${cleanName} ${args.brief}`,
           new Set([insertedMember.id]),
         );
+        // postToBoard can park on a wake prompt; completion may have run
+        // during that wait and killed this member. Abort before recording
+        // wake/cursor state or queueing the opening prompt.
+        assertSpawnStillLive(insertedMember.id);
         wake.recordWakeSeq(insertedMember.id, spawnPost.colony_seq);
         db.advanceReadCursor(insertedMember.id, spawnPost.colony_seq);
         emitColonyChanged({ colonyId: args.colonyId, reason: "member_spawned", handle: cleanName });
@@ -1196,11 +1262,32 @@ export const colonyRuntimePlugin = Plugin.define({
           ...(args.shard ? { shard: args.shard } : {}),
         });
 
-        await ctx.session.prompt({
+        // Final check immediately before dispatch (no await between here
+        // and the prompt call in this process), then mark launched.
+        assertSpawnStillLive(insertedMember.id);
+        launched = true;
+        let dispatchSet = inflightPromptDispatches.get(args.colonyId);
+        if (!dispatchSet) {
+          dispatchSet = new Set();
+          inflightPromptDispatches.set(args.colonyId, dispatchSet);
+        }
+        const dispatchPromise = ctx.session.prompt({
           sessionID: childSessionId,
           text: openingPrompt,
           delivery: "queue",
         });
+        dispatchSet.add(dispatchPromise);
+        try {
+          await dispatchPromise;
+        } finally {
+          dispatchSet.delete(dispatchPromise);
+          if (dispatchSet.size === 0) inflightPromptDispatches.delete(args.colonyId);
+        }
+
+        // Completion may have interleaved while the prompt was in flight;
+        // rollback then interrupts/removes the child session so the queued
+        // opening prompt cannot start work in a completed colony.
+        assertSpawnStillLive(insertedMember.id);
 
         if (args.role === "worker" && workspacePolicy.autoSpawnMonitor === true) {
           const monitorAlreadyPresent =
@@ -1234,21 +1321,74 @@ export const colonyRuntimePlugin = Plugin.define({
           }
         }
 
+        // The recursive monitor spawn above can park while completion
+        // tears the colony down; its failure is swallowed, so revalidate
+        // this worker before returning a stale row to the caller (which
+        // would otherwise assign tasks to a killed member).
+        assertSpawnStillLive(insertedMember.id);
+
         return insertedMember;
       } catch (err) {
+        // External teardown ownership: if the member was killed by
+        // completeColony/killMember, or (once launched) the colony is being
+        // torn down, that owner already handled member state, locks, and
+        // workspace cleanup — including kill-lock grace/quiescence deferral
+        // and dirty-workspace preservation. Forced provisioning rollback
+        // here would override those decisions (releasing locks early,
+        // deleting preserved workspaces/branches). Only cancel a possibly
+        // queued opening prompt when colony teardown owns the abort.
+        // The entry check decides external ownership up front; the
+        // provisioning path below instead acquires ownership atomically
+        // (db.tryKillAndReleaseLocks) after its interrupt await, so
+        // intervention during that await is still honored.
+        const memberKilledNow = () =>
+          insertedMember ? db.getMemberById(insertedMember.id)?.state === "killed" : false;
+        const colonyTornDownNow = () => {
+          const c = db.getColony(args.colonyId);
+          return !c || c.status !== "running";
+        };
+        const externallyOwnedNow = () => memberKilledNow() || (launched && colonyTornDownNow());
+        if (externallyOwnedNow()) {
+          if (launched && colonyTornDownNow() && childSessionId) {
+            await ctx.session.interrupt({ sessionID: childSessionId }).catch(() => {});
+            const sessionApi = ctx.session as unknown as {
+              remove?: (a: { sessionID: string }) => Promise<unknown>;
+              delete?: (a: { sessionID: string }) => Promise<unknown>;
+            };
+            await (sessionApi.remove?.({ sessionID: childSessionId }) ?? sessionApi.delete?.({ sessionID: childSessionId }))?.catch?.(() => {});
+          }
+          throw err;
+        }
         if (childSessionId) {
           await ctx.session.interrupt({ sessionID: childSessionId }).catch(() => {});
+        }
+        // Atomically acquire kill ownership; only the acquirer releases
+        // locks, removes the session, and force-cleans the workspace. The
+        // acquired flag (not a state re-read) gates cleanup below, so our
+        // own kill is never mistaken for external ownership.
+        let rollbackOwnsMember = !insertedMember;
+        if (insertedMember) {
+          // Atomic acquire + lock release in one transaction: a kill
+          // committed by any process before this point wins and we skip
+          // every destructive step below.
+          rollbackOwnsMember = db.tryKillAndReleaseLocks(insertedMember.id, {
+            requireRunningColony: launched,
+          });
+        }
+        if (rollbackOwnsMember && childSessionId) {
           const sessionApi = ctx.session as unknown as {
             remove?: (a: { sessionID: string }) => Promise<unknown>;
             delete?: (a: { sessionID: string }) => Promise<unknown>;
           };
           await (sessionApi.remove?.({ sessionID: childSessionId }) ?? sessionApi.delete?.({ sessionID: childSessionId }))?.catch?.(() => {});
         }
-        if (insertedMember) {
-          db.setMemberState(insertedMember.id, "killed");
-          db.releaseLocksForMember(insertedMember.id);
-        }
-        if (provisioned) {
+        if (provisioned && rollbackOwnsMember) {
+          // Forced branch/workspace deletion is reserved for genuinely
+          // unlaunched provisioning. Once launched, the member may have
+          // executed and produced work — and completion may explicitly
+          // preserve its dirty workspace — so use preservation-aware
+          // ordinary cleanup (deletes clean worktrees, preserves dirty
+          // ones), matching batch rollback.
           const cleanupRes = cleanupMemberWorkspace({
             mode: provisioned.mode,
             dir: provisioned.dir,
@@ -1258,8 +1398,7 @@ export const colonyRuntimePlugin = Plugin.define({
             memberName: cleanName,
             branch: provisioned.branch,
             repoRoot: canonicalWorkspaceRoot,
-            deleteBranch: true,
-            force: true,
+            ...(launched ? {} : { deleteBranch: true, force: true }),
           });
           if (!cleanupRes.ok) {
             console.warn(
@@ -1314,6 +1453,7 @@ export const colonyRuntimePlugin = Plugin.define({
         maybeWakeIdleCoordinator,
         waitForQuiesce,
         pendingKillCleanup,
+        drainInflightPromptDispatches,
         switchMemberModelInPlace,
         restoreCoordinatorSessionModel,
         markSessionColonyExited: (sid, swId) => {
@@ -1480,6 +1620,7 @@ export const colonyRuntimePlugin = Plugin.define({
       roleModels,
       waiters,
       pendingKillCleanup,
+      drainInflightPromptDispatches,
       getBoardUrl,
       emitColonyChanged,
       colonyAddLocks,
