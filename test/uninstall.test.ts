@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -457,6 +457,686 @@ describe("Colony Uninstall Checklist & Complete Removal", () => {
       const checks = await verifyUninstall(plan, { pluginRegistration: true }, env);
       expect(checks.every((c) => c.passed)).toBe(true);
     } finally {
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("uninstall preserves settings added after preview to a delete-file project config (Bug #3)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-bug3-"));
+    const homeDir = join(root, "home");
+    const tempDir = join(root, "temp");
+    const workspaceRoot = join(root, "project");
+    const cfgPath = join(workspaceRoot, ".opencode", "opencode.json");
+    try {
+      mkdirSync(join(homeDir, ".config", "opencode"), { recursive: true });
+      mkdirSync(tempDir, { recursive: true });
+      mkdirSync(dirname(cfgPath), { recursive: true });
+      writeFileSync(cfgPath, JSON.stringify({ plugin: ["opencode-colony"] }, null, 2) + "\n", "utf8");
+
+      const env = {
+        homeDir,
+        tempDir,
+        workspaceRoot,
+        pluginRoot: workspaceRoot,
+        globalConfigDirs: [join(homeDir, ".config", "opencode")],
+      };
+      const plan = buildUninstallPlan(env);
+      const reg = plan.categories.find((c) => c.id === "pluginRegistration")!;
+      expect(reg.items).toHaveLength(1);
+      expect(reg.items[0].kind).toBe("delete-file");
+
+      // Concurrent edit after preview, before confirmation executes the plan.
+      writeFileSync(
+        cfgPath,
+        JSON.stringify(
+          { plugin: ["opencode-colony", "opencode-linear"], model: "anthropic/claude-sonnet-4-5" },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+
+      const result = await executeUninstallPlan(plan, { pluginRegistration: true }, { env });
+      expect(result.ok).toBe(true);
+      expect(result.errors).toEqual([]);
+      expect(result.edited).toEqual([cfgPath]);
+      expect(result.removed).not.toContain(cfgPath);
+      expect(existsSync(cfgPath)).toBe(true);
+      const after = JSON.parse(readFileSync(cfgPath, "utf8"));
+      expect(after.plugin).toEqual(["opencode-linear"]);
+      expect(after.model).toBe("anthropic/claude-sonnet-4-5");
+
+      const checks = await verifyUninstall(plan, { pluginRegistration: true }, env);
+      expect(checks.every((c) => c.passed)).toBe(true);
+    } finally {
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("uninstall backs up comment/$schema-only changes made after preview before deleting (Bug #3)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-bug3-meta-"));
+    const homeDir = join(root, "home");
+    const tempDir = join(root, "temp");
+    const workspaceRoot = join(root, "project");
+    const cfgPath = join(workspaceRoot, ".opencode", "opencode.json");
+    try {
+      mkdirSync(join(homeDir, ".config", "opencode"), { recursive: true });
+      mkdirSync(tempDir, { recursive: true });
+      mkdirSync(dirname(cfgPath), { recursive: true });
+      writeFileSync(
+        cfgPath,
+        '{\n  "$schema": "https://opencode.ai/config.json",\n  "plugin": ["opencode-colony"]\n}\n',
+        "utf8",
+      );
+
+      const env = {
+        homeDir,
+        tempDir,
+        workspaceRoot,
+        pluginRoot: workspaceRoot,
+        globalConfigDirs: [join(homeDir, ".config", "opencode")],
+      };
+      const plan = buildUninstallPlan(env);
+      const reg = plan.categories.find((c) => c.id === "pluginRegistration")!;
+      expect(reg.items).toHaveLength(1);
+      expect(reg.items[0].kind).toBe("delete-file");
+
+      // Only comment + $schema changes after preview: still emptyAfter, so the
+      // file is deleted, but the exact bytes must survive in .bak.
+      const mutated =
+        '{\n  // user note added during uninstall\n  "$schema": "https://example.com/new-schema.json",\n  "plugin": ["opencode-colony"]\n}\n';
+      writeFileSync(cfgPath, mutated, "utf8");
+
+      const result = await executeUninstallPlan(plan, { pluginRegistration: true }, { env });
+      expect(result.ok).toBe(true);
+      expect(result.errors).toEqual([]);
+      expect(existsSync(cfgPath)).toBe(false);
+      expect(readFileSync(`${cfgPath}.bak`, "utf8")).toBe(mutated);
+    } finally {
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("uninstall treats a config deleted after preview as already absent (Bug #3)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-bug3-absent-"));
+    const homeDir = join(root, "home");
+    const tempDir = join(root, "temp");
+    const workspaceRoot = join(root, "project");
+    const cfgPath = join(workspaceRoot, ".opencode", "opencode.json");
+    try {
+      mkdirSync(join(homeDir, ".config", "opencode"), { recursive: true });
+      mkdirSync(tempDir, { recursive: true });
+      mkdirSync(dirname(cfgPath), { recursive: true });
+      writeFileSync(cfgPath, JSON.stringify({ plugin: ["opencode-colony"] }, null, 2) + "\n", "utf8");
+
+      const env = {
+        homeDir,
+        tempDir,
+        workspaceRoot,
+        pluginRoot: workspaceRoot,
+        globalConfigDirs: [join(homeDir, ".config", "opencode")],
+      };
+      const plan = buildUninstallPlan(env);
+      rmSync(cfgPath);
+
+      const result = await executeUninstallPlan(plan, { pluginRegistration: true }, { env });
+      expect(result.ok).toBe(true);
+      expect(result.errors).toEqual([]);
+      expect(result.removed).toEqual([]);
+      expect(result.edited).toEqual([]);
+    } finally {
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("uninstall never overwrites an existing backup when preserving post-preview changes (Bug #3)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-bug3-bakcollide-"));
+    const homeDir = join(root, "home");
+    const tempDir = join(root, "temp");
+    const workspaceRoot = join(root, "project");
+    const cfgPath = join(workspaceRoot, ".opencode", "opencode.json");
+    try {
+      mkdirSync(join(homeDir, ".config", "opencode"), { recursive: true });
+      mkdirSync(tempDir, { recursive: true });
+      mkdirSync(dirname(cfgPath), { recursive: true });
+      writeFileSync(cfgPath, '{\n  "plugin": ["opencode-colony"]\n}\n', "utf8");
+      writeFileSync(`${cfgPath}.bak`, "PREEXISTING BACKUP\n", "utf8");
+
+      const env = {
+        homeDir,
+        tempDir,
+        workspaceRoot,
+        pluginRoot: workspaceRoot,
+        globalConfigDirs: [join(homeDir, ".config", "opencode")],
+      };
+      const plan = buildUninstallPlan(env);
+      const mutated = '{\n  // added after preview\n  "plugin": ["opencode-colony"]\n}\n';
+      writeFileSync(cfgPath, mutated, "utf8");
+
+      const result = await executeUninstallPlan(plan, { pluginRegistration: true }, { env });
+      expect(result.ok).toBe(true);
+      expect(existsSync(cfgPath)).toBe(false);
+      expect(readFileSync(`${cfgPath}.bak`, "utf8")).toBe("PREEXISTING BACKUP\n");
+      expect(readFileSync(`${cfgPath}.bak.1`, "utf8")).toBe(mutated);
+    } finally {
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("uninstall backup on delete preserves exact bytes including non-UTF8 comment bytes (Bug #3)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-bug3-bytes-"));
+    const homeDir = join(root, "home");
+    const tempDir = join(root, "temp");
+    const workspaceRoot = join(root, "project");
+    const cfgPath = join(workspaceRoot, ".opencode", "opencode.json");
+    try {
+      mkdirSync(join(homeDir, ".config", "opencode"), { recursive: true });
+      mkdirSync(tempDir, { recursive: true });
+      mkdirSync(dirname(cfgPath), { recursive: true });
+      writeFileSync(cfgPath, '{\n  "plugin": ["opencode-colony"]\n}\n', "utf8");
+
+      const env = {
+        homeDir,
+        tempDir,
+        workspaceRoot,
+        pluginRoot: workspaceRoot,
+        globalConfigDirs: [join(homeDir, ".config", "opencode")],
+      };
+      const plan = buildUninstallPlan(env);
+
+      const mutated = Buffer.concat([
+        Buffer.from('{\n  // bad byte: ', "utf8"),
+        Buffer.from([0xff]),
+        Buffer.from('\n  "plugin": ["opencode-colony"]\n}\n', "utf8"),
+      ]);
+      writeFileSync(cfgPath, mutated);
+
+      const result = await executeUninstallPlan(plan, { pluginRegistration: true }, { env });
+      expect(result.ok).toBe(true);
+      expect(existsSync(cfgPath)).toBe(false);
+      expect(readFileSync(`${cfgPath}.bak`).equals(mutated)).toBe(true);
+    } finally {
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("uninstall backs up conservatively before deleting when the plan has no content fingerprint (Bug #3)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-bug3-nohash-"));
+    const homeDir = join(root, "home");
+    const tempDir = join(root, "temp");
+    const workspaceRoot = join(root, "project");
+    const cfgPath = join(workspaceRoot, ".opencode", "opencode.json");
+    try {
+      mkdirSync(join(homeDir, ".config", "opencode"), { recursive: true });
+      mkdirSync(tempDir, { recursive: true });
+      mkdirSync(dirname(cfgPath), { recursive: true });
+      writeFileSync(
+        cfgPath,
+        '{\n  "$schema": "https://opencode.ai/config.json",\n  "plugin": ["opencode-colony"]\n}\n',
+        "utf8",
+      );
+
+      const env = {
+        homeDir,
+        tempDir,
+        workspaceRoot,
+        pluginRoot: workspaceRoot,
+        globalConfigDirs: [join(homeDir, ".config", "opencode")],
+      };
+      const plan = buildUninstallPlan(env);
+      const reg = plan.categories.find((c) => c.id === "pluginRegistration")!;
+      // Simulate a legacy/forged plan built before content fingerprints existed.
+      delete reg.items[0].contentHash;
+
+      const mutated =
+        '{\n  "$schema": "https://example.com/new-schema.json",\n  "plugin": ["opencode-colony"]\n}\n';
+      writeFileSync(cfgPath, mutated, "utf8");
+
+      const result = await executeUninstallPlan(plan, { pluginRegistration: true }, { env });
+      expect(result.ok).toBe(true);
+      expect(existsSync(cfgPath)).toBe(false);
+      expect(readFileSync(`${cfgPath}.bak`, "utf8")).toBe(mutated);
+    } finally {
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("uninstall edit-path backup preserves exact bytes including non-UTF8 comment bytes (Bug #3)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-bug3-editbytes-"));
+    const homeDir = join(root, "home");
+    const tempDir = join(root, "temp");
+    const workspaceRoot = join(root, "project");
+    const cfgPath = join(workspaceRoot, ".opencode", "opencode.json");
+    try {
+      mkdirSync(join(homeDir, ".config", "opencode"), { recursive: true });
+      mkdirSync(tempDir, { recursive: true });
+      mkdirSync(dirname(cfgPath), { recursive: true });
+      const original = Buffer.concat([
+        Buffer.from('{\n  // bad byte: ', "utf8"),
+        Buffer.from([0xff]),
+        Buffer.from('\n  "plugin": ["opencode-colony", "opencode-linear"]\n}\n', "utf8"),
+      ]);
+      writeFileSync(cfgPath, original);
+
+      const env = {
+        homeDir,
+        tempDir,
+        workspaceRoot,
+        pluginRoot: workspaceRoot,
+        globalConfigDirs: [join(homeDir, ".config", "opencode")],
+      };
+      const plan = buildUninstallPlan(env);
+      const reg = plan.categories.find((c) => c.id === "pluginRegistration")!;
+      expect(reg.items[0].kind).toBe("edit-config");
+
+      const result = await executeUninstallPlan(plan, { pluginRegistration: true }, { env });
+      expect(result.ok).toBe(true);
+      expect(result.edited).toEqual([cfgPath]);
+      expect(JSON.parse(readFileSync(cfgPath, "utf8")).plugin).toEqual(["opencode-linear"]);
+      expect(readFileSync(`${cfgPath}.bak`).equals(original)).toBe(true);
+    } finally {
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("uninstall creates exactly one backup for a commented edit-config (no duplicate .bak/.bak.1) (Bug #3)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-bug3-onebak-"));
+    const homeDir = join(root, "home");
+    const tempDir = join(root, "temp");
+    const workspaceRoot = join(root, "project");
+    const cfgPath = join(workspaceRoot, ".opencode", "opencode.json");
+    try {
+      mkdirSync(join(homeDir, ".config", "opencode"), { recursive: true });
+      mkdirSync(tempDir, { recursive: true });
+      mkdirSync(dirname(cfgPath), { recursive: true });
+      const original = '{\n  // user comment\n  "plugin": ["opencode-colony", "opencode-linear"]\n}\n';
+      writeFileSync(cfgPath, original, "utf8");
+
+      const env = {
+        homeDir,
+        tempDir,
+        workspaceRoot,
+        pluginRoot: workspaceRoot,
+        globalConfigDirs: [join(homeDir, ".config", "opencode")],
+      };
+      const plan = buildUninstallPlan(env);
+      const result = await executeUninstallPlan(plan, { pluginRegistration: true }, { env });
+      expect(result.ok).toBe(true);
+      expect(result.edited).toEqual([cfgPath]);
+      expect(readFileSync(`${cfgPath}.bak`, "utf8")).toBe(original);
+      expect(existsSync(`${cfgPath}.bak.1`)).toBe(false);
+    } finally {
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("uninstall delete-path verification catches an open-fd save during staged read (Bug #3)", async () => {
+    if (process.platform !== "linux") return;
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-bug3-openfd-"));
+    const homeDir = join(root, "home");
+    const tempDir = join(root, "temp");
+    const workspaceRoot = join(root, "project");
+    const cfgPath = join(workspaceRoot, ".opencode", "opencode.json");
+    let writer: ReturnType<typeof spawn> | undefined;
+    try {
+      mkdirSync(join(homeDir, ".config", "opencode"), { recursive: true });
+      mkdirSync(tempDir, { recursive: true });
+      mkdirSync(dirname(cfgPath), { recursive: true });
+      const padding = "x".repeat(32 * 1024 * 1024);
+      writeFileSync(cfgPath, `{\n  //${padding}\n  "plugin": ["opencode-colony"]\n}\n`, "utf8");
+
+      const env = {
+        homeDir,
+        tempDir,
+        workspaceRoot,
+        pluginRoot: workspaceRoot,
+        globalConfigDirs: [join(homeDir, ".config", "opencode")],
+      };
+      const plan = buildUninstallPlan(env);
+      const reg = plan.categories.find((c) => c.id === "pluginRegistration")!;
+      expect(reg.items[0].kind).toBe("delete-file");
+
+      const savedContent =
+        JSON.stringify(
+          { plugin: ["opencode-colony", "opencode-linear"], model: "anthropic/claude-sonnet-4-5" },
+          null,
+          2,
+        ) + "\n";
+      const savedPath = join(root, "saved.json");
+      writeFileSync(savedPath, savedContent, "utf8");
+      const readyPath = join(root, "writer-ready.txt");
+      const markerPath = join(root, "writer-marker.txt");
+      const writerPath = join(root, "writer.ts");
+      // Separate process holds an O_RDWR descriptor on the config from before
+      // execution, then writes through that descriptor as soon as the live
+      // file is captured by the staging rename. Only a read-before-stat
+      // verification (and preservation of the captured inode) can save it.
+      writeFileSync(
+        writerPath,
+        [
+          'import { closeSync, openSync, readFileSync, readdirSync, writeFileSync, writeSync, ftruncateSync } from "node:fs";',
+          "import { basename, dirname } from 'node:path';",
+          "const cfg = process.env.WRITE_CFG!;",
+          "const ready = process.env.WRITE_READY!;",
+          "const savedPath = process.env.WRITE_SAVED!;",
+          "const marker = process.env.WRITE_MARKER!;",
+          "const dir = dirname(cfg);",
+          "const base = basename(cfg);",
+          "const fd = openSync(cfg, 'r+');",
+          "writeFileSync(ready, 'ready');",
+          "const deadline = Date.now() + 25000;",
+          "let staged = false;",
+          "while (Date.now() < deadline && !staged) {",
+          "  try { staged = readdirSync(dir).some((n) => n.startsWith(base + '.uninstall-staging-')); } catch { break; }",
+          "}",
+          "if (!staged) process.exit(1);",
+          "const data = Buffer.from(readFileSync(savedPath, 'utf8'), 'utf8');",
+          "ftruncateSync(fd, 0);",
+          "writeSync(fd, data, 0, data.length, 0);",
+          "closeSync(fd);",
+          "writeFileSync(marker, 'open-fd-save-done');",
+          "process.exit(0);",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writer = spawn(process.execPath, [writerPath], {
+        env: {
+          ...process.env,
+          WRITE_CFG: cfgPath,
+          WRITE_READY: readyPath,
+          WRITE_SAVED: savedPath,
+          WRITE_MARKER: markerPath,
+        },
+        stdio: "ignore",
+      });
+      const writerDone = new Promise<number>((resolve) => {
+        writer!.on("exit", (code) => resolve(code ?? -1));
+      });
+      const readyDeadline = Date.now() + 5000;
+      while (!existsSync(readyPath) && Date.now() < readyDeadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(existsSync(readyPath)).toBe(true);
+
+      const result = await executeUninstallPlan(plan, { pluginRegistration: true }, { env });
+      const writerCode = await Promise.race([
+        writerDone,
+        new Promise<number>((resolve) => setTimeout(() => resolve(-2), 15000)),
+      ]);
+      if (writerCode === -2) writer.kill();
+      expect(writerCode).toBe(0);
+      expect(readFileSync(markerPath, "utf8")).toBe("open-fd-save-done");
+      // The open-fd save must survive (and the interference be reported).
+      expect(existsSync(cfgPath)).toBe(true);
+      expect(readFileSync(cfgPath, "utf8")).toBe(savedContent);
+      expect(result.ok).toBe(false);
+      expect(result.errors.join(" ")).toContain("changed during uninstall");
+    } finally {
+      try {
+        writer?.kill();
+      } catch {}
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("uninstall publish-time EEXIST with exhausted backup slots reports honestly (Bug #3)", async () => {
+    if (process.platform !== "linux") return;
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-bug3-eexist-"));
+    const homeDir = join(root, "home");
+    const tempDir = join(root, "temp");
+    const workspaceRoot = join(root, "project");
+    const cfgPath = join(workspaceRoot, ".opencode", "opencode.json");
+    let watcher: ReturnType<typeof spawn> | undefined;
+    try {
+      mkdirSync(join(homeDir, ".config", "opencode"), { recursive: true });
+      mkdirSync(tempDir, { recursive: true });
+      mkdirSync(dirname(cfgPath), { recursive: true });
+      const padding = "x".repeat(16 * 1024 * 1024);
+      const original = `{\n  //${padding}\n  "plugin": ["opencode-colony", "opencode-linear"]\n}\n`;
+      writeFileSync(cfgPath, original, "utf8");
+      // Occupy .bak through .bak.98 (99 slots): retention takes .bak.99,
+      // then preserving the edited bytes exhausts all 100 slots.
+      for (let i = 0; i < 99; i++) {
+        writeFileSync(i === 0 ? `${cfgPath}.bak` : `${cfgPath}.bak.${i}`, `SLOT-${i}\n`, "utf8");
+      }
+
+      const env = {
+        homeDir,
+        tempDir,
+        workspaceRoot,
+        pluginRoot: workspaceRoot,
+        globalConfigDirs: [join(homeDir, ".config", "opencode")],
+      };
+      const plan = buildUninstallPlan(env);
+      const reg = plan.categories.find((c) => c.id === "pluginRegistration")!;
+      expect(reg.items[0].kind).toBe("edit-config");
+
+      const readyPath = join(root, "watcher-ready.txt");
+      const replacement = "CONCURRENT-REPLACEMENT\n";
+      const watcherPath = join(root, "watcher.ts");
+      // Reoccupy the live path as soon as the config is captured by staging,
+      // so the publish link fails with EEXIST.
+      writeFileSync(
+        watcherPath,
+        [
+          'import { readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";',
+          "import { basename, dirname } from 'node:path';",
+          "const cfg = process.env.WATCH_CFG!;",
+          "const ready = process.env.WATCH_READY!;",
+          "const dir = dirname(cfg);",
+          "const base = basename(cfg);",
+          "writeFileSync(ready, 'ready');",
+          "const deadline = Date.now() + 25000;",
+          "let staged = false;",
+          "while (Date.now() < deadline && !staged) {",
+          "  try { staged = readdirSync(dir).some((n) => n.startsWith(base + '.uninstall-staging-')); } catch { break; }",
+          "}",
+          "if (!staged) process.exit(1);",
+          "const tmp = cfg + '.watcher-tmp';",
+          "writeFileSync(tmp, process.env.WATCH_REPLACEMENT!);",
+          "renameSync(tmp, cfg);",
+          "process.exit(0);",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      watcher = spawn(process.execPath, [watcherPath], {
+        env: { ...process.env, WATCH_CFG: cfgPath, WATCH_READY: readyPath, WATCH_REPLACEMENT: replacement },
+        stdio: "ignore",
+      });
+      const watcherDone = new Promise<number>((resolve) => {
+        watcher!.on("exit", (code) => resolve(code ?? -1));
+      });
+      const readyDeadline = Date.now() + 5000;
+      while (!existsSync(readyPath) && Date.now() < readyDeadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(existsSync(readyPath)).toBe(true);
+
+      const result = await executeUninstallPlan(plan, { pluginRegistration: true }, { env });
+      const watcherCode = await Promise.race([
+        watcherDone,
+        new Promise<number>((resolve) => setTimeout(() => resolve(-2), 15000)),
+      ]);
+      if (watcherCode === -2) watcher.kill();
+      expect(watcherCode).toBe(0);
+
+      // Live replacement untouched; original retained in .bak.99; edited
+      // bytes preserved in the reported temp file. Error message must not
+      // claim the (now removed) staging file still exists.
+      expect(readFileSync(cfgPath, "utf8")).toBe(replacement);
+      expect(existsSync(`${cfgPath}.bak.99`)).toBe(true);
+      expect(readFileSync(`${cfgPath}.bak.99`, "utf8")).toBe(original);
+      expect(result.ok).toBe(false);
+      const errorText = result.errors.join(" ");
+      expect(errorText).toContain("edited bytes preserved at");
+      expect(errorText).not.toContain("captured file preserved at");
+      const tmpPath = errorText.match(/edited bytes preserved at ([^\s)]+)/)?.[1];
+      expect(tmpPath).toBeTruthy();
+      expect(existsSync(tmpPath!)).toBe(true);
+      expect(JSON.parse(readFileSync(tmpPath!, "utf8")).plugin).toEqual(["opencode-linear"]);
+    } finally {
+      try {
+        watcher?.kill();
+      } catch {}
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("uninstall preserves an atomic save landing after the final read opens the config (Bug #3)", async () => {
+    // The watcher synchronizes via Linux /proc/<pid>/fd; skip elsewhere
+    // (Windows CI cannot enumerate it). The staged-guard behavior itself is
+    // covered portably by the other Bug #3 tests.
+    if (process.platform !== "linux") return;
+    const root = mkdtempSync(join(tmpdir(), "colony-uninstall-bug3-atomic-"));
+    const homeDir = join(root, "home");
+    const tempDir = join(root, "temp");
+    const workspaceRoot = join(root, "project");
+    const cfgPath = join(workspaceRoot, ".opencode", "opencode.json");
+    let watcher: ReturnType<typeof spawn> | undefined;
+    try {
+      mkdirSync(join(homeDir, ".config", "opencode"), { recursive: true });
+      mkdirSync(tempDir, { recursive: true });
+      mkdirSync(dirname(cfgPath), { recursive: true });
+      // Large comment widens the final-read window so the separate watcher
+      // process can rename-replace the config while it is being read.
+      const padding = "x".repeat(32 * 1024 * 1024);
+      writeFileSync(cfgPath, `{\n  //${padding}\n  "plugin": ["opencode-colony"]\n}\n`, "utf8");
+
+      const env = {
+        homeDir,
+        tempDir,
+        workspaceRoot,
+        pluginRoot: workspaceRoot,
+        globalConfigDirs: [join(homeDir, ".config", "opencode")],
+      };
+      const plan = buildUninstallPlan(env);
+      const reg = plan.categories.find((c) => c.id === "pluginRegistration")!;
+      expect(reg.items[0].kind).toBe("delete-file");
+
+      // Post-preview change so execution has a config whose plan hash differs.
+      writeFileSync(cfgPath, `{\n  //changed${padding}\n  "plugin": ["opencode-colony"]\n}\n`, "utf8");
+
+      const savedContent =
+        JSON.stringify(
+          { plugin: ["opencode-colony", "opencode-linear"], model: "anthropic/claude-sonnet-4-5" },
+          null,
+          2,
+        ) + "\n";
+      const savedPath = join(root, "saved.json");
+      writeFileSync(savedPath, savedContent, "utf8");
+      const watcherPath = join(root, "watcher.ts");
+      const markerPath = join(root, "watcher-marker.txt");
+      const readyPath = join(root, "watcher-ready.txt");
+      const canonicalCfg = realpathSync(cfgPath);
+      // Barrier: the watcher signals readiness, then counts parent-process
+      // open episodes of the config via /proc/<ppid>/fd. Execution opens the
+      // config three times for this delete path: initial read, stability
+      // re-read, then the final guard fd. On the 3rd episode (final guard)
+      // it records a marker and rename-replaces the config while the final
+      // read is in flight, so only the identity guard can catch it.
+      writeFileSync(
+        watcherPath,
+        [
+          'import { readFileSync, readdirSync, readlinkSync, renameSync, writeFileSync } from "node:fs";',
+          "const cfg = process.env.WATCH_CFG!;",
+          "const ready = process.env.WATCH_READY!;",
+          "const savedPath = process.env.WATCH_SAVED!;",
+          "const marker = process.env.WATCH_MARKER!;",
+          "const fdDir = `/proc/${process.ppid}/fd`;",
+          "writeFileSync(ready, 'ready');",
+          "const deadline = Date.now() + 25000;",
+          "let episodes = 0;",
+          "let seen = false;",
+          "while (Date.now() < deadline && episodes < 3) {",
+          "  let found = false;",
+          "  try {",
+          "    for (const name of readdirSync(fdDir)) {",
+          "      try { if (readlinkSync(`${fdDir}/${name}`) === cfg) { found = true; break; } } catch {}",
+          "    }",
+          "  } catch { break; }",
+          "  if (found && !seen) {",
+          "    episodes++;",
+          "    seen = true;",
+          "    if (episodes === 3) break;",
+          "  }",
+          "  if (!found) seen = false;",
+          "}",
+          "if (episodes < 3) process.exit(1);",
+          "writeFileSync(marker, 'final-open-observed');",
+          "const tmp = cfg + '.watcher-tmp';",
+          "writeFileSync(tmp, readFileSync(savedPath));",
+          "renameSync(tmp, cfg);",
+          "process.exit(0);",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      watcher = spawn(process.execPath, [watcherPath], {
+        env: {
+          ...process.env,
+          WATCH_CFG: canonicalCfg,
+          WATCH_READY: readyPath,
+          WATCH_SAVED: savedPath,
+          WATCH_MARKER: markerPath,
+        },
+        stdio: "ignore",
+      });
+      const watcherDone = new Promise<number>((resolve) => {
+        watcher!.on("exit", (code) => resolve(code ?? -1));
+      });
+      // Wait for the watcher to be ready before starting execution.
+      const readyDeadline = Date.now() + 5000;
+      while (!existsSync(readyPath) && Date.now() < readyDeadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(existsSync(readyPath)).toBe(true);
+
+      const result = await executeUninstallPlan(plan, { pluginRegistration: true }, { env });
+      const watcherCode = await Promise.race([
+        watcherDone,
+        new Promise<number>((resolve) => setTimeout(() => resolve(-2), 15000)),
+      ]);
+      if (watcherCode === -2) watcher.kill();
+      expect(watcherCode).toBe(0);
+      // The replacement demonstrably landed after the final guard opened
+      // the config (watcher marker), not before that open.
+      expect(readFileSync(markerPath, "utf8")).toBe("final-open-observed");
+
+      // The intervening atomic save must survive and the interference must
+      // be reported, never silently discarded with ok:true.
+      expect(existsSync(cfgPath)).toBe(true);
+      expect(readFileSync(cfgPath, "utf8")).toBe(savedContent);
+      expect(result.ok).toBe(false);
+      expect(result.errors.join(" ")).toContain("changed during uninstall");
+      expect(result.removed).not.toContain(cfgPath);
+    } finally {
+      try {
+        watcher?.kill();
+      } catch {}
       try {
         rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       } catch {}

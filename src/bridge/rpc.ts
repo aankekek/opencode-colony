@@ -142,6 +142,10 @@ export interface UninstallPlanItem {
   kind: "edit-config" | "delete-file" | "delete-dir" | "git-worktree" | "git-branch";
   detail: string;
   sizeBytes?: number;
+  /** SHA-256 of a config file's preview-time contents (config items only).
+   * Lets execution detect post-preview changes that parsed-settings
+   * classification cannot see (comments, $schema, formatting). */
+  contentHash?: string;
 }
 
 export interface UninstallPlanCategory {

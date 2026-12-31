@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes, createHash } from "node:crypto";
+import { closeSync, existsSync, fstatSync, linkSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -142,13 +143,36 @@ export function hasJsonComments(raw: string): boolean {
   return false;
 }
 
-export function backupConfigIfCommented(configPath: string, raw: string): string | null {
+export function sha256Hex(raw: string | Buffer): string {
+  return createHash("sha256").update(raw).digest("hex");
+}
+
+/** Write a backup without overwriting an existing file: tries `<path>.bak`,
+ * then `<path>.bak.1`, `.2`, ... exclusively (flag "wx"). */
+export function writeBackupExclusive(backupPath: string, data: string | Buffer): string {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const candidate = attempt === 0 ? backupPath : `${backupPath}.${attempt}`;
+    try {
+      writeFileSync(candidate, data, { flag: "wx" });
+      return candidate;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+    }
+  }
+  throw new Error(`Could not create backup ${backupPath}: too many existing backups`);
+}
+
+export function backupConfigIfCommented(
+  configPath: string,
+  raw: string,
+  rawBytes?: Buffer,
+): string | null {
   if (!configPath.toLowerCase().endsWith(".jsonc") && !hasJsonComments(raw)) {
     return null;
   }
-  const backupPath = `${configPath}.bak`;
-  writeFileSync(backupPath, raw, "utf8");
-  return backupPath;
+  // Write the original bytes when available so non-UTF8 comment bytes are
+  // preserved exactly; decoded text is only for comment detection.
+  return writeBackupExclusive(`${configPath}.bak`, rawBytes ?? raw);
 }
 
 export function formatLockedFolderHint(
@@ -549,7 +573,8 @@ export function buildUninstallPlan(env?: UninstallEnvOptions): UninstallPlan {
 
   for (const cfgPath of projectFiles) {
     try {
-      const raw = readFileSync(cfgPath, "utf8");
+      const rawBytes = readFileSync(cfgPath);
+      const raw = rawBytes.toString("utf8");
       const res = removeColonyFromConfigContent(raw, { configPath: cfgPath, pluginRoot });
       if (res.changed) {
         regItems.push({
@@ -558,6 +583,7 @@ export function buildUninstallPlan(env?: UninstallEnvOptions): UninstallPlan {
           detail: res.emptyAfter
             ? "Delete project colony config (and remove empty .opencode/ directory)"
             : "Remove opencode-colony entry from project config",
+          ...(res.emptyAfter ? { contentHash: sha256Hex(rawBytes) } : {}),
         });
       }
     } catch (err) {
@@ -912,31 +938,536 @@ export async function executeUninstallPlan(
       for (const item of regCat.items) {
         if (!existsSync(item.path)) continue;
         try {
-          if (item.kind === "delete-file") {
-            rmSync(item.path, { force: true });
-            removed.push(item.path);
-            const parentDir = dirname(item.path);
-            if (basename(parentDir) === ".opencode") {
-              try {
-                if (readdirSync(parentDir).length === 0) {
-                  rmSync(parentDir, { recursive: true, force: true });
-                  removed.push(parentDir);
-                }
-              } catch {
-                // Ignore non-empty dir
-              }
+          // Recompute from current contents: the plan's delete-file/edit-config
+          // classification may be stale (e.g. config changed after preview).
+          // Re-read until stable (bounded) so a concurrent write landing
+          // between the first read and the mutation is recomputed, not lost.
+          // Reads are byte-based so hashing/backups never mangle bytes that
+          // UTF-8 decoding would alter; ENOENT on a read means the config
+          // vanished mid-flight and is treated as already absent. The ENOENT
+          // exemption is scoped to these reads only — backup/write failures
+          // are recorded as errors below.
+          const readConfigBytes = (): Buffer | null => {
+            try {
+              return readFileSync(item.path);
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+              throw err;
             }
-          } else {
-            const raw = readFileSync(item.path, "utf8");
-            const res = removeColonyFromConfigContent(raw, {
+          };
+          let rawBytes = readConfigBytes();
+          if (!rawBytes) continue;
+          let raw = rawBytes.toString("utf8");
+          let res = removeColonyFromConfigContent(raw, {
+            configPath: item.path,
+            pluginRoot: plan.pluginRoot,
+          });
+          let stable = false;
+          let vanished = false;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            if (!res.changed) {
+              stable = true;
+              break;
+            }
+            const currentBytes = readConfigBytes();
+            if (!currentBytes) {
+              vanished = true;
+              break;
+            }
+            if (currentBytes.equals(rawBytes)) {
+              stable = true;
+              break;
+            }
+            rawBytes = currentBytes;
+            raw = currentBytes.toString("utf8");
+            res = removeColonyFromConfigContent(raw, {
               configPath: item.path,
               pluginRoot: plan.pluginRoot,
             });
-            if (res.changed) {
-              backupConfigIfCommented(item.path, raw);
-              writeFileSync(item.path, res.nextContent, "utf8");
-              edited.push(item.path);
+          }
+          if (vanished) continue;
+          if (!res.changed) continue;
+          if (!stable) {
+            errors.push(`Config ${item.path}: changed repeatedly during uninstall; left untouched`);
+            continue;
+          }
+          // Decide whether this is a deletion or an edit. Preservation
+          // backups are created only once the mutation is actually staged
+          // (see below), so a fail-safe "left untouched" outcome never
+          // leaves a stray backup and a slow pre-guard copy cannot hide a
+          // concurrent save from the guard.
+          const isDelete = item.kind === "delete-file" && res.emptyAfter;
+          // Post-preview changes that emptyAfter cannot see (comments,
+          // $schema, formatting, non-UTF8 bytes) still warrant a backup when
+          // deleting. Unchanged files delete cleanly (no stray backup, so an
+          // emptied .opencode directory can be pruned). Plans without a
+          // preview fingerprint back up conservatively.
+          const changedSincePreview =
+            isDelete && (!item.contentHash || sha256Hex(rawBytes) !== item.contentHash);
+          // Final guard immediately before mutating: read through an open
+          // fd, then verify the live path still names that same file with
+          // unchanged metadata. This catches an atomic save that replaces
+          // the path while the final read is in flight (bytes read from the
+          // old inode would otherwise match while mutation hits the new
+          // file), as well as in-place changes during the read. Mutation
+          // then stages the live file via a same-directory rename and
+          // re-verifies the captured inode, so a save landing after this
+          // guard (replacement or in-place) is captured and preserved
+          // instead of being destroyed by a path-based unlink/rewrite.
+          let finalFd: number;
+          try {
+            finalFd = openSync(item.path, "r");
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+            throw err;
+          }
+          let finalChanged = false;
+          let finalVanished = false;
+          let fdClosed = false;
+          let fdStat: ReturnType<typeof fstatSync>;
+          try {
+            fdStat = fstatSync(finalFd);
+            const chunks: Buffer[] = [];
+            const buf = Buffer.alloc(64 * 1024);
+            let bytesRead = 0;
+            while ((bytesRead = readSync(finalFd, buf, 0, buf.length, null)) > 0) {
+              chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
             }
+            const finalBytes = Buffer.concat(chunks);
+            let liveStat: ReturnType<typeof statSync> | null = null;
+            try {
+              liveStat = statSync(item.path);
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+                finalVanished = true;
+              } else {
+                throw err;
+              }
+            }
+            if (!finalVanished && liveStat) {
+              finalChanged =
+                !finalBytes.equals(rawBytes) ||
+                liveStat.dev !== fdStat.dev ||
+                liveStat.ino !== fdStat.ino ||
+                liveStat.size !== fdStat.size ||
+                liveStat.mtimeMs !== fdStat.mtimeMs ||
+                liveStat.ctimeMs !== fdStat.ctimeMs;
+            }
+            // Close before staging renames/links below (some platforms
+            // restrict renaming/deleting files open in this process); the
+            // staged verification re-checks identity from saved fdStat.
+            closeSync(finalFd);
+            fdClosed = true;
+            if (!finalVanished && !finalChanged) {
+              const RETRY = { maxRetries: 3, retryDelay: 50 } as const;
+              // Retain the captured inode under an exclusive backup name.
+              // Hardlink preferred: writers holding the inode open keep
+              // writing into the preserved file instead of an unlinked inode.
+              // Falls back to a byte copy where hardlinks are unavailable.
+              // Re-read the captured file when possible. Returns `fallback`
+              // when it cannot be read; callers without a post-staging
+              // snapshot pass null so a pre-staging snapshot is never
+              // mistaken for the captured file's current content.
+              const freshCapturedBytes = (stagingPath: string, fallback: Buffer | null): Buffer | null => {
+                try {
+                  return readFileSync(stagingPath);
+                } catch {
+                  return fallback;
+                }
+              };
+              const retainCapturedAsBackup = (stagingPath: string, stagedBytes: Buffer | null): boolean => {
+                for (let attempt = 0; attempt < 100; attempt++) {
+                  const candidate = attempt === 0 ? `${item.path}.bak` : `${item.path}.bak.${attempt}`;
+                  try {
+                    linkSync(stagingPath, candidate);
+                    return true;
+                  } catch (err) {
+                    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") continue;
+                    break;
+                  }
+                }
+                try {
+                  // Re-read the captured file so a copy fallback (hardlinks
+                  // unavailable) never writes bytes older than a save that
+                  // landed after the caller's snapshot. If unreadable, refuse
+                  // to back up: the caller must leave the staged file in
+                  // place rather than unlink it.
+                  const bytes = freshCapturedBytes(stagingPath, stagedBytes);
+                  if (bytes === null) return false;
+                  writeBackupExclusive(`${item.path}.bak`, bytes);
+                  return true;
+                } catch {
+                  return false;
+                }
+              };
+              // Put a captured file back WITHOUT ever overwriting a file that
+              // occupies the live path: restore via hardlink (or exclusive
+              // byte write where hardlinks are unavailable) only if vacant;
+              // otherwise retain the captured file as an exclusive backup.
+              // Returns null on success, or the error (staging file left in
+              // place, preserved) on failure.
+              const preserveCaptured = (stagingPath: string, stagedBytes: Buffer | null): Error | null => {
+                try {
+                  // Restore step is isolated from cleanup: a cleanup failure
+                  // after a successful restore must not fall through to a
+                  // second (redundant) restore/backup attempt.
+                  let restored = false;
+                  let restoredViaWrite = false;
+                  try {
+                    linkSync(stagingPath, item.path);
+                    restored = true;
+                  } catch (linkErr) {
+                    const code = (linkErr as NodeJS.ErrnoException)?.code;
+                    if (code !== "EEXIST") {
+                      // Re-read the captured file before any byte-copy
+                      // restore. If it cannot be read, NEVER write stale
+                      // bytes and NEVER unlink the staged file: leave it
+                      // preserved in place and report the error.
+                      const bytes = freshCapturedBytes(stagingPath, stagedBytes);
+                      if (bytes === null) throw linkErr;
+                      try {
+                        writeFileSync(item.path, bytes, { flag: "wx" });
+                        restored = true;
+                        restoredViaWrite = true;
+                      } catch (writeErr) {
+                        if ((writeErr as NodeJS.ErrnoException)?.code !== "EEXIST") throw writeErr;
+                      }
+                    }
+                  }
+                  if (restored) {
+                    // Keep the captured inode alive as a backup where possible
+                    // (only meaningful when restored via byte copy; the
+                    // hardlink restore already shares the inode). A retention
+                    // failure leaves the original at stagingPath, reported.
+                    let stagingRemovable = true;
+                    if (restoredViaWrite && !retainCapturedAsBackup(stagingPath, stagedBytes)) {
+                      stagingRemovable = false;
+                    }
+                    if (stagingRemovable) {
+                      try {
+                        rmSync(stagingPath, { force: true, ...RETRY });
+                        return null;
+                      } catch (cleanupErr) {
+                        return cleanupErr instanceof Error ? cleanupErr : new Error(String(cleanupErr));
+                      }
+                    }
+                    return new Error("live config restored; backup retention failed");
+                  }
+                  if (!retainCapturedAsBackup(stagingPath, stagedBytes)) {
+                    throw new Error("could not preserve captured file as a backup");
+                  }
+                  rmSync(stagingPath, { force: true, ...RETRY });
+                  return null;
+                } catch (err) {
+                  return err instanceof Error ? err : new Error(String(err));
+                }
+              };
+              const reportChanged = (stagingPath: string, recoveryError: Error | null) => {
+                if (recoveryError) {
+                  errors.push(
+                    `Config ${item.path}: changed during uninstall; captured file preserved at ${stagingPath} (${recoveryError.message})`,
+                  );
+                } else {
+                  errors.push(`Config ${item.path}: changed during uninstall; left untouched`);
+                }
+              };
+              const stageLivePath = (): string | null => {
+                const stagingPath = `${item.path}.uninstall-staging-${randomBytes(8).toString("hex")}`;
+                try {
+                  renameSync(item.path, stagingPath);
+                  return stagingPath;
+                } catch (err) {
+                  if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+                    finalVanished = true;
+                    return null;
+                  }
+                  throw err;
+                }
+              };
+              // Callers MUST read the bytes BEFORE calling this so the stat is
+              // taken after the read: an in-place write completing during the
+              // read then changes mtime/size (or bytes) and is detected. No
+              // ctime comparison — the staging rename itself updates ctime.
+              const stagedMatchesFd = (stagingPath: string, stagedBytes: Buffer): boolean => {
+                const stagedStat = statSync(stagingPath);
+                return (
+                  stagedStat.dev === fdStat.dev &&
+                  stagedStat.ino === fdStat.ino &&
+                  stagedStat.size === fdStat.size &&
+                  stagedStat.mtimeMs === fdStat.mtimeMs &&
+                  stagedBytes.equals(rawBytes)
+                );
+              };
+              const pruneEmptiedOpencodeDir = () => {
+                const parentDir = dirname(item.path);
+                if (basename(parentDir) === ".opencode") {
+                  try {
+                    // Non-recursive: fails if a file appeared after our
+                    // checks, instead of recursively deleting it.
+                    rmdirSync(parentDir);
+                    removed.push(parentDir);
+                  } catch {
+                    // Ignore non-empty dir
+                  }
+                }
+              };
+              if (isDelete) {
+                let stagingPath: string | null = null;
+                try {
+                  stagingPath = stageLivePath();
+                  if (stagingPath) {
+                    // Read BEFORE stat (see stagedMatchesFd).
+                    const stagedBytes = readFileSync(stagingPath);
+                    if (!stagedMatchesFd(stagingPath, stagedBytes)) {
+                      const recoveryError = preserveCaptured(stagingPath, stagedBytes);
+                      reportChanged(stagingPath, recoveryError);
+                    } else {
+                      // Re-verify immediately before discarding: a writer
+                      // holding the captured inode open may have finished a
+                      // save after the first verification.
+                      const restagedBytes = readFileSync(stagingPath);
+                      if (!stagedMatchesFd(stagingPath, restagedBytes)) {
+                        const recoveryError = preserveCaptured(stagingPath, restagedBytes);
+                        reportChanged(stagingPath, recoveryError);
+                      } else {
+                        // Retain captured bytes via hardlink backup for
+                        // post-preview changes so writers holding the captured
+                        // inode open keep writing into the preserved backup
+                        // and cannot lose saves to nlink == 0.
+                        const retainedBackup = changedSincePreview
+                          ? retainCapturedAsBackup(stagingPath, restagedBytes)
+                          : null;
+                        if (retainedBackup === false) {
+                          const recoveryError = preserveCaptured(stagingPath, restagedBytes);
+                          reportChanged(stagingPath, recoveryError);
+                        } else {
+                          // Before discarding, re-check the live path: a
+                          // concurrent process may have recreated a file
+                          // there while the original was staged. Leave it
+                          // untouched and report the interference instead of
+                          // claiming the path was removed.
+                          if (existsSync(item.path)) {
+                            if (retainedBackup === null) {
+                              if (retainCapturedAsBackup(stagingPath, restagedBytes)) {
+                                rmSync(stagingPath, { force: true, ...RETRY });
+                                errors.push(
+                                  `Config ${item.path}: changed during uninstall; concurrent file at live path left untouched`,
+                                );
+                              } else {
+                                errors.push(
+                                  `Config ${item.path}: changed during uninstall; live path reoccupied; captured file preserved at ${stagingPath}`,
+                                );
+                              }
+                            } else {
+                              rmSync(stagingPath, { force: true, ...RETRY });
+                              errors.push(
+                                `Config ${item.path}: changed during uninstall; concurrent file at live path left untouched`,
+                              );
+                            }
+                          } else {
+                            // Unchanged colony-only project configs delete
+                            // cleanly with no stray backup so an emptied
+                            // .opencode dir can be pruned. Documented POSIX
+                            // limitation: a process that still holds this
+                            // inode open via fd and writes AFTER unlink
+                            // writes to an unlinked inode; preserving that
+                            // would require always leaving a hardlink backup
+                            // behind (rejected: stray backups for every clean
+                            // delete would also block .opencode cleanup).
+                            // Edits and post-preview changes DO keep a
+                            // hardlink backup.
+                            rmSync(stagingPath, { force: true, ...RETRY });
+                            removed.push(item.path);
+                            pruneEmptiedOpencodeDir();
+                          }
+                        }
+                      }
+                    }
+                  }
+                } catch (err) {
+                  // Restore the captured file if the live path is vacant;
+                  // otherwise report where the captured file was preserved.
+                  let note = "";
+                  try {
+                    if (stagingPath && existsSync(stagingPath)) {
+                      if (!existsSync(item.path)) {
+                        // Pass null (no post-staging snapshot): preserveCaptured
+                        // first tries a hardlink restore (works even when the
+                        // staging file is unreadable), and byte-copies only
+                        // after a fresh read — never stale pre-staging bytes.
+                        const recoveryError = preserveCaptured(stagingPath, null);
+                        note = recoveryError
+                          ? `; captured file preserved at ${stagingPath} (${recoveryError.message})`
+                          : "";
+                      } else {
+                        note = `; captured file preserved at ${stagingPath}`;
+                      }
+                    }
+                  } catch {
+                    if (stagingPath) note = `; captured file preserved at ${stagingPath}`;
+                  }
+                  errors.push(`Config ${item.path}: ${err instanceof Error ? err.message : String(err)}${note}`);
+                }
+              } else {
+                // Staged edit: capture the live file by rename and verify it
+                // is still the file the decision was computed from. Publish
+                // by exclusively creating the live path from a prepared temp
+                // file, so neither a replacement nor an in-place save at the
+                // live path can be overwritten. The captured inode is retained
+                // under an exclusive backup name (exactly one backup — no
+                // duplicate .bak/.bak.1) so writers holding it open keep
+                // writing to preserved content.
+                const stagingPath = stageLivePath();
+                if (stagingPath) {
+                  let tmpPath: string | null = null;
+                  try {
+                    const stagedBytes = readFileSync(stagingPath);
+                    if (!stagedMatchesFd(stagingPath, stagedBytes)) {
+                      const recoveryError = preserveCaptured(stagingPath, stagedBytes);
+                      reportChanged(stagingPath, recoveryError);
+                    } else {
+                      const nextBytes = Buffer.from(res.nextContent, "utf8");
+                      tmpPath = `${item.path}.uninstall-edit-${randomBytes(8).toString("hex")}`;
+                      writeFileSync(tmpPath, nextBytes, { flag: "wx" });
+                      // Publish only if the live path is vacant. Hardlink is
+                      // atomic/exclusive; on filesystems without hardlinks fall
+                      // back to an exclusive-create byte write (still never
+                      // overwrites a concurrent file).
+                      let published = false;
+                      try {
+                        linkSync(tmpPath, item.path);
+                        published = true;
+                      } catch (err) {
+                        const code = (err as NodeJS.ErrnoException)?.code;
+                        if (code !== "EEXIST") {
+                          try {
+                            writeFileSync(item.path, nextBytes, { flag: "wx" });
+                            published = true;
+                          } catch (wxErr) {
+                            if ((wxErr as NodeJS.ErrnoException)?.code !== "EEXIST") throw wxErr;
+                          }
+                        }
+                      }
+                      if (!published) {
+                        // A concurrent file now lives at the live path:
+                        // preserve the captured original and the edited bytes
+                        // as backups, leave the live file untouched, report.
+                        const retained = retainCapturedAsBackup(stagingPath, stagedBytes);
+                        let editedPreserved = true;
+                        try {
+                          writeBackupExclusive(`${item.path}.bak`, nextBytes);
+                        } catch {
+                          editedPreserved = false;
+                        }
+                        let cleanupError: Error | null = null;
+                        if (retained) {
+                          try {
+                            rmSync(stagingPath, { force: true, ...RETRY });
+                          } catch (err) {
+                            cleanupError = err instanceof Error ? err : new Error(String(err));
+                          }
+                        }
+                        let tmpCleanupError: Error | null = null;
+                        if (editedPreserved) {
+                          try {
+                            rmSync(tmpPath, { force: true, ...RETRY });
+                            tmpPath = null;
+                          } catch (err) {
+                            // Keep tmpPath on disk and report it below.
+                            tmpCleanupError = err instanceof Error ? err : new Error(String(err));
+                          }
+                        }
+                        if (retained && editedPreserved && !cleanupError && !tmpCleanupError) {
+                          reportChanged(stagingPath, null);
+                        } else {
+                          const notes: string[] = [];
+                          if (!retained) notes.push(`captured original preserved at ${stagingPath}`);
+                          else if (cleanupError) {
+                            notes.push(
+                              `captured original preserved as backup; staging cleanup failed (${cleanupError.message}) at ${stagingPath}`,
+                            );
+                          }
+                          if (!editedPreserved) notes.push(`edited bytes preserved at ${tmpPath}`);
+                          else if (tmpCleanupError) {
+                            notes.push(
+                              `edited bytes preserved as backup; temp cleanup failed (${tmpCleanupError.message}) at ${tmpPath}`,
+                            );
+                          }
+                          errors.push(
+                            `Config ${item.path}: changed during uninstall; left untouched (${notes.join("; ")})`,
+                          );
+                        }
+                      } else {
+                        // Published: live path now carries the edited bytes.
+                        // Record the edit first so cleanup failures cannot
+                        // hide accounting, then retain the captured inode.
+                        edited.push(item.path);
+                        if (tmpPath) {
+                          try {
+                            rmSync(tmpPath, { force: true, ...RETRY });
+                            tmpPath = null;
+                          } catch {
+                            // Best-effort temp cleanup; tmp duplicates
+                            // published content and is not user data.
+                          }
+                        }
+                        if (retainCapturedAsBackup(stagingPath, stagedBytes)) {
+                          try {
+                            rmSync(stagingPath, { force: true, ...RETRY });
+                          } catch (err) {
+                            errors.push(
+                              `Config ${item.path}: edited content published; captured original preserved at ${stagingPath} (${err instanceof Error ? err.message : String(err)})`,
+                            );
+                          }
+                        } else {
+                          errors.push(
+                            `Config ${item.path}: edited content published; captured original preserved at ${stagingPath}`,
+                          );
+                        }
+                      }
+                    }
+                  } catch (err) {
+                    // Unexpected failure after the live file was captured by
+                    // rename: restore it if the live path is vacant, clean the
+                    // temp file, and report where the captured file is.
+                    let note = "";
+                    try {
+                      if (!existsSync(item.path) && existsSync(stagingPath)) {
+                        // Pass null (no post-staging snapshot): preserveCaptured
+                        // first tries a hardlink restore (works even when the
+                        // staging file is unreadable), and byte-copies only
+                        // after a fresh read — never stale pre-staging bytes.
+                        const recoveryError = preserveCaptured(stagingPath, null);
+                        note = recoveryError
+                          ? `; captured file preserved at ${stagingPath} (${recoveryError.message})`
+                          : "";
+                      } else if (existsSync(stagingPath)) {
+                        note = `; captured file preserved at ${stagingPath}`;
+                      }
+                    } catch {
+                      note = `; captured file preserved at ${stagingPath}`;
+                    }
+                    if (tmpPath) {
+                      try {
+                        rmSync(tmpPath, { force: true, ...RETRY });
+                      } catch {
+                        note += `; temp file preserved at ${tmpPath}`;
+                      }
+                    }
+                    errors.push(
+                      `Config ${item.path}: ${err instanceof Error ? err.message : String(err)}${note}`,
+                    );
+                  }
+                }
+              }
+            }
+          } finally {
+            if (!fdClosed) closeSync(finalFd);
+          }
+          if (finalVanished) continue;
+          if (finalChanged) {
+            errors.push(`Config ${item.path}: changed during uninstall; left untouched`);
+            continue;
           }
         } catch (err) {
           errors.push(`Config ${item.path}: ${err instanceof Error ? err.message : String(err)}`);

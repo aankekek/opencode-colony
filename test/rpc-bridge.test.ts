@@ -567,6 +567,124 @@ describe("COLONY_RPC_DEF and RPC bridge", () => {
     });
   });
 
+  test("uninstall RPC preserves post-preview comment/$schema changes via the preview fingerprint (Bug #3)", async () => {
+    await withBridgeHarness(async ({ registeredHandlers }, tempDir) => {
+      const cfgDir = join(tempDir, ".opencode");
+      const cfgPath = join(cfgDir, "opencode.json");
+      mkdirSync(cfgDir, { recursive: true });
+      writeFileSync(
+        cfgPath,
+        '{\n  "$schema": "https://opencode.ai/config.json",\n  "plugin": ["opencode-colony"]\n}\n',
+        "utf8",
+      );
+
+      const preview = (await registeredHandlers.previewUninstall({})) as { confirmationNonce: string };
+
+      // Comment + $schema changes after preview, before confirmation. RPC
+      // execution rebuilds the plan, so this only survives if the preview
+      // fingerprint is carried server-side with the nonce.
+      const mutated =
+        '{\n  // added between preview and confirm\n  "$schema": "https://example.com/new-schema.json",\n  "plugin": ["opencode-colony"]\n}\n';
+      writeFileSync(cfgPath, mutated, "utf8");
+
+      const result = (await registeredHandlers.executeUninstall({
+        confirmationNonce: preview.confirmationNonce,
+        categories: {
+          pluginRegistration: true,
+          gitWorktreesAndBranches: false,
+          runtimeData: false,
+          buildArtifacts: false,
+          tempFiles: false,
+        },
+      })) as { ok: boolean; errors: string[] };
+      expect(result.ok).toBe(true);
+      expect(result.errors).toEqual([]);
+      expect(existsSync(cfgPath)).toBe(false);
+      expect(readFileSync(`${cfgPath}.bak`, "utf8")).toBe(mutated);
+    });
+  });
+
+  test("uninstall RPC does not delete a path previewed as edit-config when the rebuilt plan reclassifies it (Bug #3)", async () => {
+    await withBridgeHarness(async ({ registeredHandlers }, tempDir) => {
+      const cfgDir = join(tempDir, ".opencode");
+      const cfgPath = join(cfgDir, "opencode.json");
+      mkdirSync(cfgDir, { recursive: true });
+      // Previewed as edit-config: another plugin keeps it non-empty.
+      writeFileSync(
+        cfgPath,
+        JSON.stringify(
+          { $schema: "https://opencode.ai/config.json", plugin: ["opencode-colony", "opencode-linear"] },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+
+      const preview = (await registeredHandlers.previewUninstall({})) as { confirmationNonce: string };
+
+      // Between preview and confirm the other plugin is removed, so a freshly
+      // rebuilt plan alone would classify this as delete-file.
+      writeFileSync(
+        cfgPath,
+        '{\n  // note added after preview\n  "$schema": "https://example.com/new-schema.json",\n  "plugin": ["opencode-colony"]\n}\n',
+        "utf8",
+      );
+
+      const result = (await registeredHandlers.executeUninstall({
+        confirmationNonce: preview.confirmationNonce,
+        categories: {
+          pluginRegistration: true,
+          gitWorktreesAndBranches: false,
+          runtimeData: false,
+          buildArtifacts: false,
+          tempFiles: false,
+        },
+      })) as { ok: boolean; errors: string[]; edited: string[] };
+      expect(result.ok).toBe(true);
+      expect(result.errors).toEqual([]);
+      // Downgraded to an edit: file survives with Colony removed, $schema kept.
+      expect(existsSync(cfgPath)).toBe(true);
+      expect(result.edited).toContain(cfgPath);
+      const after = JSON.parse(readFileSync(cfgPath, "utf8"));
+      expect(after.plugin).toEqual([]);
+      expect(after.$schema).toBe("https://example.com/new-schema.json");
+    });
+  });
+
+  test("uninstall RPC does not delete a config path that was not in the preview (Bug #3)", async () => {
+    await withBridgeHarness(async ({ registeredHandlers }, tempDir) => {
+      const preview = (await registeredHandlers.previewUninstall({})) as { confirmationNonce: string };
+
+      // Config appears only after preview; the rebuilt plan would delete it.
+      const cfgDir = join(tempDir, ".opencode");
+      const cfgPath = join(cfgDir, "opencode.json");
+      mkdirSync(cfgDir, { recursive: true });
+      const written =
+        '{\n  // appeared after preview\n  "$schema": "https://example.com/new-schema.json",\n  "plugin": ["opencode-colony"]\n}\n';
+      writeFileSync(cfgPath, written, "utf8");
+
+      const result = (await registeredHandlers.executeUninstall({
+        confirmationNonce: preview.confirmationNonce,
+        categories: {
+          pluginRegistration: true,
+          gitWorktreesAndBranches: false,
+          runtimeData: false,
+          buildArtifacts: false,
+          tempFiles: false,
+        },
+      })) as { ok: boolean; errors: string[]; edited: string[] };
+      expect(result.ok).toBe(true);
+      expect(result.errors).toEqual([]);
+      expect(existsSync(cfgPath)).toBe(true);
+      expect(result.edited).toContain(cfgPath);
+      const after = JSON.parse(readFileSync(cfgPath, "utf8"));
+      expect(after.plugin).toEqual([]);
+      expect(after.$schema).toBe("https://example.com/new-schema.json");
+      // Commented content preserved in the edit-path backup.
+      expect(readFileSync(`${cfgPath}.bak`, "utf8")).toBe(written);
+    });
+  });
+
   test("executeUninstall input only accepts boolean allowlisted categories", () => {
     const input = COLONY_RPC_DEF.methods.executeUninstall.input["~standard"].validate;
     const rejected = input({ confirmationNonce: "abc", categories: { removeSource: true } });
