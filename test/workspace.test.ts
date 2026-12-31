@@ -350,9 +350,15 @@ describe("provisionMemberWorkspace (Bug #29)", () => {
       expect(existsSync(expectedApi)).toBe(false);
       expect(branchExists(repoDir, web.branch!)).toBe(true);
       expect(branchExists(repoDir, api.branch!)).toBe(false);
-      const worktrees = git(["worktree", "list", "--porcelain"], repoDir);
-      expect(worktrees).not.toContain(expectedApi);
-      expect(worktrees).toContain(expectedWeb);
+      // Git prints long-form forward-slash paths (e.g. C:/Users/runneradmin/…)
+      // while tmpdir() may give the Windows 8.3 short form (RUNNER~1), so
+      // compare by colony/member suffix instead of exact path spelling.
+      const listedWorktrees = git(["worktree", "list", "--porcelain"], repoDir)
+        .split("\n")
+        .filter((line) => line.startsWith("worktree "))
+        .map((line) => line.slice("worktree ".length).trim().replace(/\\/g, "/"));
+      expect(listedWorktrees.some((p) => p.endsWith(`/${colonyId}/api`))).toBe(false);
+      expect(listedWorktrees.some((p) => p.endsWith(`/${colonyId}/web`))).toBe(true);
     } finally {
       cleanupRoot(root);
     }
