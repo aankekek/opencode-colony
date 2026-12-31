@@ -83,7 +83,13 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
   const setAutoAllowShell = deps.setAutoAllowShell ?? (() => false);
   const getAutoSpawnMonitor = deps.getAutoSpawnMonitor ?? (() => false);
   const setAutoSpawnMonitor = deps.setAutoSpawnMonitor ?? (() => false);
-  let uninstallConfirmation: { nonce: string; expiresAt: number } | undefined;
+  let uninstallConfirmation:
+    | {
+        nonce: string;
+        expiresAt: number;
+        previewItems: Record<string, { kind: string; contentHash?: string }>;
+      }
+    | undefined;
 
   const uninstallRejected = (error: string): UninstallResult => ({
     ok: false,
@@ -867,12 +873,29 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
     previewUninstall: async () => {
       const boardUrl = deps.getBoardUrl();
       const nonce = randomBytes(18).toString("hex");
-      uninstallConfirmation = { nonce, expiresAt: Date.now() + UNINSTALL_CONFIRMATION_TTL_MS };
+      const plan = buildUninstallPlan({
+        workspaceRoot: deps.canonicalWorkspaceRoot,
+        boardUrl: boardUrl || undefined,
+      });
+      // Keep preview-time registration paths/kinds and content fingerprints
+      // server-side with the nonce so execution (which rebuilds the plan)
+      // can still detect post-preview changes that parsed-settings
+      // classification cannot see, and can refuse to delete paths that were
+      // not previewed for deletion.
+      const previewItems: Record<string, { kind: string; contentHash?: string }> = {};
+      for (const cat of plan.categories) {
+        if (cat.id !== "pluginRegistration") continue;
+        for (const item of cat.items) {
+          previewItems[item.path] = { kind: item.kind, contentHash: item.contentHash };
+        }
+      }
+      uninstallConfirmation = {
+        nonce,
+        expiresAt: Date.now() + UNINSTALL_CONFIRMATION_TTL_MS,
+        previewItems,
+      };
       return {
-        ...buildUninstallPlan({
-          workspaceRoot: deps.canonicalWorkspaceRoot,
-          boardUrl: boardUrl || undefined,
-        }),
+        ...plan,
         confirmationNonce: nonce,
       };
     },
@@ -886,6 +909,7 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         return uninstallRejected("The uninstall confirmation has expired. Preview the uninstall again.");
       }
       // Single-use: consume before any destructive work.
+      const previewItems = uninstallConfirmation.previewItems;
       uninstallConfirmation = undefined;
 
       const rawCategories =
@@ -908,6 +932,23 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         workspaceRoot: deps.canonicalWorkspaceRoot,
         boardUrl: prevBoardUrl,
       });
+      // Carry preview kinds/fingerprints into the rebuilt plan (server-side
+      // only; the client cannot forge them). A path previewed as an edit, or
+      // not previewed at all, must not be deleted on the strength of the
+      // rebuilt plan alone — downgrade it to an edit so the file (and any
+      // post-preview metadata) survives for a fresh preview.
+      for (const cat of plan.categories) {
+        if (cat.id !== "pluginRegistration") continue;
+        for (const item of cat.items) {
+          const previewItem = previewItems[item.path];
+          if (!previewItem || previewItem.kind !== "delete-file") {
+            if (item.kind === "delete-file") item.kind = "edit-config";
+            delete item.contentHash;
+          } else if (previewItem.contentHash) {
+            item.contentHash = previewItem.contentHash;
+          }
+        }
+      }
       return await executeUninstallPlan(plan, categories, {
         env: {
           workspaceRoot: deps.canonicalWorkspaceRoot,
