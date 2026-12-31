@@ -22,8 +22,6 @@ export interface UninstallEnvOptions {
   boardUrl?: string;
 }
 
-const COLONY_MATCH_RE = /(?:^|[\\/])opencode-colony(?:$|[\\/])|local\.opencode-colony/i;
-
 export function stripJsonComments(raw: string): string {
   const input = raw.replace(/^\uFEFF/, "");
   let out = "";
@@ -226,6 +224,19 @@ function isStrictSubpath(parentDir: string, candidatePath: string): boolean {
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !rel.startsWith("../") && !isAbsolute(rel);
 }
 
+/**
+ * A Colony registration points at the package root itself: a legacy root
+ * whose final path segment is `opencode-colony`, or (via the resolved
+ * check in `isColonyPluginEntry`) exactly `pluginRoot` under any name.
+ * Matching any ancestor segment instead would misclassify unrelated
+ * plugins registered inside a checkout named `opencode-colony`.
+ */
+function isColonyRootName(pathLike: string): boolean {
+  const trimmed = pathLike.trim().replace(/[\\/]+$/, "");
+  const segment = trimmed.split(/[\\/]/).pop() ?? "";
+  return segment.toLowerCase() === "opencode-colony";
+}
+
 function isColonyPluginEntry(
   entry: unknown,
   opts?: { configPath?: string; pluginRoot?: string },
@@ -237,25 +248,46 @@ function isColonyPluginEntry(
         ? ((entry as { package?: unknown; id?: unknown }).package ?? (entry as { id?: unknown }).id)
         : undefined;
   if (typeof raw !== "string") return false;
-  if (COLONY_MATCH_RE.test(raw)) return true;
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase().replace(/[\\/]+$/, "");
+  if (lower === "opencode-colony" || lower === "local.opencode-colony") return true;
 
-  if (opts?.configPath) {
-    const trimmed = raw.trim();
-    const looksLikePath =
-      trimmed === "." ||
-      trimmed === ".." ||
-      trimmed.startsWith("./") ||
-      trimmed.startsWith("../") ||
-      trimmed.startsWith(".\\") ||
-      trimmed.startsWith("..\\") ||
-      trimmed.startsWith("/") ||
-      /^[a-zA-Z]:[\\/]/.test(trimmed);
-    if (looksLikePath) {
-      const resolvedPkg = resolve(dirname(opts.configPath), trimmed);
-      if (COLONY_MATCH_RE.test(resolvedPkg)) return true;
-      if (opts.pluginRoot && samePath(resolvedPkg, opts.pluginRoot)) return true;
+  const isFileUrl = /^file:\//i.test(trimmed);
+  if (isFileUrl) {
+    let resolvedPkg: string;
+    try {
+      resolvedPkg = resolve(fileURLToPath(trimmed));
+    } catch {
+      return false;
     }
+    if (opts?.pluginRoot && samePath(resolvedPkg, opts.pluginRoot)) return true;
+    return isColonyRootName(resolvedPkg);
   }
+
+  const isAbsolutePath =
+    trimmed.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("\\\\");
+  if (isAbsolutePath) {
+    const resolvedPkg = resolve(trimmed);
+    if (opts?.pluginRoot && samePath(resolvedPkg, opts.pluginRoot)) return true;
+    return isColonyRootName(resolvedPkg);
+  }
+
+  const isRelativePath =
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.startsWith("./") ||
+    trimmed.startsWith("../") ||
+    trimmed.startsWith(".\\") ||
+    trimmed.startsWith("..\\");
+  if (isRelativePath) {
+    if (opts?.configPath) {
+      const resolvedPkg = resolve(dirname(opts.configPath), trimmed);
+      if (opts.pluginRoot && samePath(resolvedPkg, opts.pluginRoot)) return true;
+      return isColonyRootName(resolvedPkg);
+    }
+    return isColonyRootName(trimmed);
+  }
+
   return false;
 }
 
