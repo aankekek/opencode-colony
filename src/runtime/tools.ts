@@ -63,6 +63,7 @@ export interface ColonyToolsDeps {
     channels?: string[];
     ownedGlobs?: string[];
     groupPrefix?: string;
+    taskIds?: number[];
     shard?: { index: number; total: number; groupPrefix: string };
   }) => Promise<MemberRow>;
   switchMemberModelInPlace: (
@@ -553,6 +554,10 @@ export async function registerColonyTools(
                     channels: effectiveChannels,
                     ownedGlobs: input.owned_globs as string[] | undefined,
                     groupPrefix: normalizedPrefix,
+                    // Bug #5 (bugs.md): hand the shard its plan units so they
+                    // are assigned before the opening prompt, not in a late
+                    // batch loop after every shard has spawned.
+                    ...(unitByIndex[i]?.length ? { taskIds: unitByIndex[i].map((u) => u.id) } : {}),
                     ...(!tasks ? { shard: { index: i + 1, total: count, groupPrefix: normalizedPrefix } } : {}),
                   });
                   spawnedMembers.push(m);
@@ -580,6 +585,7 @@ export async function registerColonyTools(
                   fork: input.fork as string | undefined,
                   channels: effectiveChannels,
                   ownedGlobs: input.owned_globs as string[] | undefined,
+                  ...(unitByIndex[0]?.length ? { taskIds: unitByIndex[0].map((u) => u.id) } : {}),
                 });
                 spawnedMembers.push(m);
                 spawned.push({
@@ -593,19 +599,11 @@ export async function registerColonyTools(
                   workspace: m.workspace_mode,
                 });
               }
-              for (let i = 0; i < spawnedMembers.length; i++) {
-                const units = unitByIndex[i];
-                if (!units || units.length === 0) continue;
-                db.assignTasks(
-                  colonyId,
-                  spawnedMembers[i].id,
-                  spawnedMembers[i].name,
-                  units.map((u) => u.id),
-                );
-              }
+              // Plan units are assigned inside spawnSingleMember before each
+              // shard's opening prompt (Bug #5, bugs.md); no late batch
+              // assignment loop remains here.
               // A shard killed while a later shard was spawning must not be
-              // reported as spawned (assignment guard only covers planned
-              // units; unplanned batches reach this report directly).
+              // reported as spawned.
               const liveSpawnedForReport = spawned.filter(
                 (_, i) => db.getMemberById(spawnedMembers[i].id)?.state !== "killed",
               );
