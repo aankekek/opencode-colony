@@ -8,7 +8,7 @@ const IS_WINDOWS = process.platform === "win32";
 /**
  * Antigravity member name rules:
  * lowercase, starts with [a-z0-9], up to 24 chars of [a-z0-9_-],
- * cannot be all, everyone, coordinator, or coordinator-*.
+ * cannot be all, everyone, coordinator, coordinator-*, or system.
  */
 export function validateMemberName(raw: string, role?: string): string {
   const cleaned = raw.trim().replace(/^@+/, "").toLowerCase();
@@ -21,6 +21,7 @@ export function validateMemberName(raw: string, role?: string): string {
     cleaned === "all" ||
     cleaned === "everyone" ||
     cleaned === "coordinator" ||
+    cleaned === "system" ||
     cleaned.startsWith("coordinator-")
   ) {
     throw new Error(`Reserved member name "${raw}" cannot be used for a worker.`);

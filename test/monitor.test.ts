@@ -519,6 +519,79 @@ describe("hasFreshVerifierPass", () => {
     }
   });
 
+  test("a registered worker named system posting after PASS invalidates it (Bug #6)", async () => {
+    const board = await makeBoard();
+    try {
+      // Legacy row predating the reserved-name check: insertMember does not
+      // run validateMemberName, so a "system" worker can exist in the DB.
+      const sys = board.db.insertMember({
+        colonyId: board.colony.id,
+        name: "system",
+        sessionId: "sess_fresh_system",
+        role: "worker",
+        addedBy: "coordinator",
+        workspaceMode: "inherit",
+        workspaceDir: board.dir,
+        brief: "work",
+        channels: ["main"],
+      });
+
+      board.post("system", "[done] revision 1");
+      board.post("verifier", "PASS");
+      expect(hasFreshVerifierPass(board.db, board.colony.id)).toBe(true);
+
+      board.post("system", "[done] revision 2 complete (new unverified work)");
+      expect(hasFreshVerifierPass(board.db, board.colony.id, board.db.listMembers(board.colony.id, false))).toBe(false);
+      expect(hasFreshVerifierPass(board.db, board.colony.id)).toBe(false);
+
+      // A killed legacy "system" worker still invalidates (byName keeps it).
+      board.post("verifier", "PASS");
+      board.db.setMemberState(sys.id, "killed");
+      board.post("system", "[done] revision 3 complete (new unverified work)");
+      expect(board.db.listMembers(board.colony.id, false).some((m) => m.name === "system")).toBe(false);
+      expect(hasFreshVerifierPass(board.db, board.colony.id, board.db.listMembers(board.colony.id, false))).toBe(false);
+      expect(hasFreshVerifierPass(board.db, board.colony.id)).toBe(false);
+    } finally {
+      board.close();
+    }
+  });
+
+  test("a legacy system member with a non-worker role keeps role-based freshness semantics after PASS (Bug #6)", async () => {
+    // Only a worker-role "system" member invalidates the PASS; monitor /
+    // narrator / coordinator members are skipped by role, and a verifier-role
+    // "system" member's non-verdict post neither breaks nor renews the PASS.
+    const cases: Array<{ role: "monitor" | "narrator" | "coordinator" | "verifier"; body: string }> = [
+      { role: "monitor", body: "[stall] colony looks idle" },
+      { role: "narrator", body: "Overview: all tracks done" },
+      { role: "coordinator", body: "status update: still coordinating" },
+      { role: "verifier", body: "incremental check in progress" },
+    ];
+    for (const c of cases) {
+      const board = await makeBoard();
+      try {
+        board.db.insertMember({
+          colonyId: board.colony.id,
+          name: "system",
+          sessionId: `sess_fresh_system_${c.role}`,
+          role: c.role,
+          addedBy: "coordinator",
+          workspaceMode: "inherit",
+          workspaceDir: board.dir,
+          brief: "work",
+          channels: ["main"],
+        });
+
+        board.post("verifier", "PASS — verified the finished work");
+        board.post("system", c.body);
+
+        expect(hasFreshVerifierPass(board.db, board.colony.id, board.db.listMembers(board.colony.id, false))).toBe(true);
+        expect(hasFreshVerifierPass(board.db, board.colony.id)).toBe(true);
+      } finally {
+        board.close();
+      }
+    }
+  });
+
   test("custom-named monitor/narrator posts after PASS do not invalidate it, even when killed (Bug #38)", async () => {
     const board = await makeBoard();
     try {

@@ -52,6 +52,10 @@ describe("security & path/glob validation", () => {
     expect(validateMemberName("@Parser")).toBe("parser");
     expect(validateMemberName("worker_1-a")).toBe("worker_1-a");
     expect(() => validateMemberName("all")).toThrow();
+    expect(() => validateMemberName("system")).toThrow(/Reserved member name/);
+    expect(() => validateMemberName("@System", "worker")).toThrow(/Reserved member name/);
+    expect(() => validateMemberName("  SYSTEM  ")).toThrow(/Reserved member name/);
+    expect(() => validateMemberName("@@System", "verifier")).toThrow(/Reserved member name/);
     expect(() => validateMemberName("coordinator")).toThrow();
     expect(() => validateMemberName("coordinator-1")).toThrow();
     expect(() => validateMemberName("-bad")).toThrow();

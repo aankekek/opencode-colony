@@ -53,7 +53,10 @@ export function hasFreshVerifierPass(db: ColonyBoardDB, colonyId: string, member
         if (verdict === "PASS") return true;
         continue;
       }
-      if (post.author_name === "system" || post.author_name === "monitor" || post.author_name === "narrator") continue;
+      // Bug #6: skip only genuine system posts; a member owns the handle in
+      // legacy rows, and byName includes killed members.
+      if (post.author_name === "system" && !member) continue;
+      if (post.author_name === "monitor" || post.author_name === "narrator") continue;
       if (member?.role === "monitor" || member?.role === "narrator") continue;
       if (member?.role === "coordinator" || post.author_name === "coordinator") continue;
       if (isPassAcknowledgementPost(post.body)) continue;
