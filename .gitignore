@@ -8,3 +8,5 @@ dist/
 __pycache__/
 *.pyc
 colony-smoke-*.txt
+redundant.md
+plan.md
