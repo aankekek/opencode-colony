@@ -36,7 +36,7 @@ import { registerColonyCommands } from "./commands.js";
 import { registerPolicyHooks, startEventStreamConsumer } from "./hooks.js";
 import { startStallMonitor } from "./monitor.js";
 import { registerColonyTools } from "./tools.js";
-import { createWakeController, type WaiterEntry } from "./wake.js";
+import { AUTO_VERIFIER_CHANNELS, createWakeController, type WaiterEntry } from "./wake.js";
 
 const IS_WINDOWS = process.platform === "win32";
 
@@ -790,7 +790,9 @@ export const colonyRuntimePlugin = Plugin.define({
           ...args,
           role: "verifier",
           workspace: "inherit",
-          channels: ["main"],
+          // Bug #7: honor the channels the wake controller vetted the
+          // handoff against; default to the shared auto-verifier list.
+          channels: args.channels && args.channels.length > 0 ? args.channels : [...AUTO_VERIFIER_CHANNELS],
         }),
     });
     const { maybeWakeIdleCoordinator, postToBoard } = wake;
@@ -1651,6 +1653,8 @@ export const colonyRuntimePlugin = Plugin.define({
       switchMemberModelInPlace,
       postToBoard,
       maybeWakeIdleCoordinator,
+      recheckVerifierAfterSubscribe: wake.recheckVerifierAfterSubscribe,
+      blockedNoticeForPosts: wake.blockedNoticeForPosts,
       cancelQuotaAutoResume,
       getLastWakeSeq: wake.getLastWakeSeq,
       recordWakeSeq: wake.recordWakeSeq,

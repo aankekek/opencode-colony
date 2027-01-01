@@ -6,11 +6,21 @@ import {
   resolveWakeTargets,
 } from "../core/mentions.js";
 import { hasFreshVerifierPass, isVerifierAuthor } from "./monitor.js";
-import { parseVerifierVerdict } from "../core/verdict.js";
+import { isDoneHandoffText, parseVerifierVerdict } from "../core/verdict.js";
 import type { ColonyChangedEvent } from "../bridge/rpc.js";
 import type { BoardPostRow, MemberRow } from "../types.js";
 
 const MAX_AUTO_VERIFIER_SPAWNS = 3;
+
+/**
+ * Channels an auto-spawned verifier is subscribed to (Bug #7, bugs.md).
+ * `read_board` filters by the caller's subscribed channels, so a handoff
+ * posted on any other channel cannot be cited to that verifier: the
+ * visibility check in `ensureVerifierForCompletedWork` must use this same
+ * list for the not-yet-spawned case. `plugin.ts` passes it (or the
+ * explicit channels it receives) to `spawnSingleMember`.
+ */
+export const AUTO_VERIFIER_CHANNELS: readonly string[] = Object.freeze(["main"]);
 
 export interface WaiterEntry {
   resolve: (res: { posts: BoardPostRow[]; aborted?: boolean; handoff?: string }) => void;
@@ -24,7 +34,13 @@ export interface WakeControllerDeps {
   waiters: Map<string, WaiterEntry>;
   promptSession: (args: { sessionID: string; text: string; delivery?: "queue" }) => Promise<unknown>;
   emitColonyChanged: (event: ColonyChangedEvent) => void;
-  spawnVerifier: (args: { colonyId: string; caller: MemberRow; name: string; brief: string }) => Promise<unknown>;
+  spawnVerifier: (args: {
+    colonyId: string;
+    caller: MemberRow;
+    name: string;
+    brief: string;
+    channels?: string[];
+  }) => Promise<unknown>;
 }
 
 export interface VerifyRequestOptions {
@@ -34,7 +50,9 @@ export interface VerifyRequestOptions {
 }
 
 export interface WakeController {
-  wakeMember: (member: MemberRow, triggerPost: BoardPostRow) => Promise<void>;
+  wakeMember: (member: MemberRow, triggerPost: BoardPostRow, opts?: { isDoneHandoff?: boolean }) => Promise<void>;
+  recheckVerifierAfterSubscribe: (colonyId: string) => Promise<void>;
+  blockedNoticeForPosts: (colonyId: string, posts: BoardPostRow[]) => string | undefined;
   maybeWakePendingMember: (memberId: string) => Promise<boolean>;
   ensureVerifierForCompletedWork: (
     colonyId: string,
@@ -49,6 +67,7 @@ export interface WakeController {
     channel: string,
     text: string,
     excludeMemberIds?: Set<string>,
+    opts?: { isDoneHandoff?: boolean },
   ) => Promise<BoardPostRow>;
   getLastWakeSeq: (memberId: string) => number;
   recordWakeSeq: (memberId: string, seq: number) => void;
@@ -63,6 +82,89 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
   const lastWakeSeq = new Map<string, number>();
   const autoVerifierSpawnAttempts = new Map<string, number>();
   const lastVerificationRequest = new Map<string, { seq: number; incremental: boolean }>();
+  // Bug #7: handoffs blocked by the visibility gate, keyed by colony.
+  // maybeWakeIdleCoordinator surfaces the channel-specific remedy in its
+  // wake text (final branch immediately; incremental blocks stay queued
+  // here until the next eligible coordinator wake) instead of letting
+  // plain "unavailable" collapse into generic spawn/repair advice.
+  const blockedVerifierHandoffs = new Map<string, { seq: number; channel: string; authorName: string }>();
+
+  // Channel visibility is fail-closed and exact-match, mirroring read_board:
+  // "main" is always readable; other channels require a subscription.
+  function canReadChannel(colonyId: string, memberId: string, channel: string): boolean {
+    return (
+      channel === "main" ||
+      (typeof db.getMemberChannels === "function" && db.getMemberChannels(colonyId, memberId).includes(channel))
+    );
+  }
+
+  function blockedHandoffText(seq: number, channel: string, authorName: string): string {
+    return `Auto-verifier cannot read handoff #${seq} on channel #${channel} (from @${authorName}): no verifier is subscribed to #${channel}, so verification was NOT requested and is NOT done. Subscribe a verifier to #${channel} via colony{action:"channel", op:"subscribe", channel:"${channel}", name:"verifier"}, spawn one with channels:["${channel}"], or have @${authorName} repost the handoff on #main. Do NOT call colony{action:"complete"} until a verifier posts PASS.`;
+  }
+
+  function clearBlockedIfMatches(colonyId: string, seq: number, authorName: string, incremental: boolean): void {
+    const blocked = blockedVerifierHandoffs.get(colonyId);
+    if (!blocked) return;
+    // Same handoff verified, or a newer visible handoff supersedes it: the
+    // same author reposted visibly, or a final verification covers all work.
+    // A distinct author's earlier incremental block is preserved.
+    if (blocked.seq === seq || (seq > blocked.seq && (blocked.authorName === authorName || !incremental))) {
+      blockedVerifierHandoffs.delete(colonyId);
+    }
+  }
+
+  // For a coordinator parked in colony_wait, postToBoard resolves its waiter
+  // (in wakeMember) BEFORE maybeWakeIdleCoordinator gets to run the gate, so
+  // the remedy must be attached here or it never reaches the coordinator.
+  function blockedNoticeForPosts(
+    colonyId: string,
+    posts: BoardPostRow[],
+    opts?: { doneSeqs?: ReadonlySet<number> },
+  ): string | undefined {
+    try {
+      if (!deps.getAutoSpawnVerifier()) return undefined;
+      if (typeof db.listMembers !== "function") return undefined;
+      const members = db.listMembers(colonyId, false);
+      if (hasFreshVerifierPass(db, colonyId, members)) return undefined;
+      // Resolve author identity including killed members (mirrors
+      // hasFreshVerifierPass): a killed custom-named verifier's FAIL must
+      // still supersede, not just its PASS.
+      const byName = new Map<string, MemberRow>();
+      for (const m of db.listMembers(colonyId, true)) byName.set(m.name, m);
+      for (const m of members) byName.set(m.name, m);
+      const blockedSeq = blockedVerifierHandoffs.get(colonyId)?.seq;
+      const verifiers = members.filter((m) => m.role === "verifier");
+      const anyVerifierCanRead = (channel: string) =>
+        AUTO_VERIFIER_CHANNELS.includes(channel) ||
+        verifiers.some((m) => canReadChannel(colonyId, m.id, channel));
+      const supersededAuthors = new Set<string>();
+      for (let i = posts.length - 1; i >= 0; i--) {
+        const post = posts[i];
+        const author = byName.get(post.author_name);
+        // A newer verifier verdict supersedes any older blocked handoff.
+        if (isVerifierAuthor(post.author_name, author) && parseVerifierVerdict(post.body) !== undefined) {
+          return undefined;
+        }
+        // Implicit done: a post the gate itself recorded as blocked counts
+        // even without literal [done] text (e.g. mark_done-only handoffs
+        // reaching colony_wait's immediate-return path, which has no flag).
+        const isDone =
+          isDoneHandoffText(post.body) ||
+          (opts?.doneSeqs?.has(post.colony_seq) ?? false) ||
+          post.colony_seq === blockedSeq;
+        if (!isDone || author?.role !== "worker") continue;
+        if (anyVerifierCanRead(post.channel)) {
+          supersededAuthors.add(post.author_name);
+          continue;
+        }
+        if (supersededAuthors.has(post.author_name)) continue;
+        return blockedHandoffText(post.colony_seq, post.channel, post.author_name);
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
   // Per-colony in-flight marker so overlapping callers cannot both post [verify]
   // for the same latest post while the first request is still being delivered.
   const verificationRequestsInFlight = new Set<string>();
@@ -88,10 +190,15 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     lastWakeSeq.clear();
     autoVerifierSpawnAttempts.clear();
     lastVerificationRequest.clear();
+    blockedVerifierHandoffs.clear();
     verificationRequestsInFlight.clear();
   }
 
-  async function wakeMember(member: MemberRow, triggerPost: BoardPostRow): Promise<void> {
+  async function wakeMember(
+    member: MemberRow,
+    triggerPost: BoardPostRow,
+    opts?: { isDoneHandoff?: boolean },
+  ): Promise<void> {
     const colony = db.getColony(member.colony_id);
     if (!colony || colony.status !== "running") return;
 
@@ -118,7 +225,15 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
           );
         } finally {
           waiters.delete(member.id);
-          waiter.resolve({ posts: matched });
+          const handoff =
+            member.role === "coordinator"
+              ? blockedNoticeForPosts(
+                  member.colony_id,
+                  matched,
+                  opts?.isDoneHandoff ? { doneSeqs: new Set([triggerPost.colony_seq]) } : undefined,
+                )
+              : undefined;
+          waiter.resolve({ posts: matched, ...(handoff ? { handoff } : {}) });
         }
         return;
       }
@@ -217,7 +332,27 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
         : "";
     const openNames = (opts?.openWorkers ?? []).map((w) => w.name).join(", ");
     const liveVerifiers = db.listMembers(colonyId, false).filter((m) => m.role === "verifier");
+    // Bug #7: never cite a handoff the verifier cannot read. `read_board`
+    // filters by subscribed channels (getMemberChannels always includes
+    // "main"), so a non-main handoff is visible only to verifiers actually
+    // subscribed to its channel. Blocked requests return "unavailable"
+    // before burning a spawn attempt or recording lastVerificationRequest.
+    // Blocked handoffs are recorded in blockedVerifierHandoffs so the
+    // coordinator wake in maybeWakeIdleCoordinator can ask for a
+    // channel-subscribed verifier or a visible-channel handoff.
+    const canVerifierReadHandoff = (memberId: string): boolean =>
+      canReadChannel(colonyId, memberId, latestPost.channel);
+    const markHandoffBlocked = () =>
+      blockedVerifierHandoffs.set(colonyId, {
+        seq: latestPost.colony_seq,
+        channel: latestPost.channel,
+        authorName: latestPost.author_name,
+      });
     if (liveVerifiers.length === 0) {
+      if (!AUTO_VERIFIER_CHANNELS.includes(latestPost.channel)) {
+        markHandoffBlocked();
+        return "unavailable";
+      }
       const attempts = autoVerifierSpawnAttempts.get(colonyId) ?? 0;
       if (attempts >= MAX_AUTO_VERIFIER_SPAWNS) return "unavailable";
       autoVerifierSpawnAttempts.set(colonyId, attempts + 1);
@@ -246,7 +381,9 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
           caller: coord,
           name: verifierName,
           brief,
+          channels: [...AUTO_VERIFIER_CHANNELS],
         });
+        clearBlockedIfMatches(colonyId, latestPost.colony_seq, latestPost.author_name, incremental);
         lastVerificationRequest.set(colonyId, { seq: latestPost.colony_seq, incremental });
         return "spawned";
       } catch (err) {
@@ -258,15 +395,30 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       }
     }
 
-    const anyWorkingVerifier = liveVerifiers.some(
-      (m) => db.getMemberById(m.id)?.state === "working" || m.state === "working",
-    );
+    // Bug #7 (existing verifier): only verifiers that can read the handoff
+    // channel count. A working verifier that cannot see it must not defer
+    // the request ("in_progress"), and a waiting verifier that cannot see
+    // it must not be sent a [verify] citing its seq.
+    const anyWorkingVerifier = liveVerifiers.some((m) => {
+      const fresh = db.getMemberById(m.id) ?? m;
+      return (fresh.state === "working" || m.state === "working") && canVerifierReadHandoff(m.id);
+    });
     if (anyWorkingVerifier) return "in_progress";
     const waitingVerifier = liveVerifiers.find((m) => {
       const fresh = db.getMemberById(m.id) ?? m;
-      return fresh.state === "waiting";
+      return fresh.state === "waiting" && fresh.paused_quota !== 1 && canVerifierReadHandoff(m.id);
     });
-    if (!waitingVerifier) return "unavailable";
+    if (!waitingVerifier) {
+      // Visibility-blocked only when NO live verifier can read the channel;
+      // other unavailable reasons (none waiting, all paused) keep plain semantics.
+      if (
+        latestPost.channel !== "main" &&
+        !liveVerifiers.some((m) => canVerifierReadHandoff(m.id))
+      ) {
+        markHandoffBlocked();
+      }
+      return "unavailable";
+    }
     const fresh = db.getMemberById(waitingVerifier.id) ?? waitingVerifier;
     if (fresh.paused_quota === 1 || fresh.state === "stopped" || fresh.state === "killed") return "unavailable";
     const prevReq = lastVerificationRequest.get(colonyId);
@@ -286,6 +438,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       verifyMsg,
       new Set([coord.id]),
     );
+    clearBlockedIfMatches(colonyId, latestPost.colony_seq, latestPost.author_name, incremental);
     lastVerificationRequest.set(colonyId, { seq: latestPost.colony_seq, incremental });
     return "requested";
     } catch (err) {
@@ -330,6 +483,78 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     }
   }
 
+  function findLatestDoneWorkerPost(
+    colonyId: string,
+    doneWorkers: MemberRow[],
+    triggerPost?: BoardPostRow,
+  ): BoardPostRow | undefined {
+    if (doneWorkers.length === 0) return undefined;
+    const doneNames = new Set(doneWorkers.map((w) => w.name));
+    if (triggerPost && doneNames.has(triggerPost.author_name)) return triggerPost;
+    const { posts } = db.getLatestPostsWindow(colonyId, 200);
+    for (let i = posts.length - 1; i >= 0; i--) {
+      if (doneNames.has(posts[i].author_name)) return posts[i];
+    }
+    return undefined;
+  }
+
+  // Bug #7 remedy path (channel subscribe of a verifier): re-run only the
+  // verification gate for the latest done handoff. Unlike
+  // maybeWakeIdleCoordinator this never prompts the coordinator (the caller
+  // is already acting on the subscribe result) and is not suppressed merely
+  // because the historical latest board post happens to be a monitor post.
+  async function recheckVerifierAfterSubscribe(colonyId: string): Promise<void> {
+    const colony = db.getColony(colonyId);
+    if (!colony || colony.status !== "running") return;
+    if (!deps.getAutoSpawnVerifier()) return;
+    const members = db.listMembers(colonyId, false);
+    const coord = members.find((m) => m.role === "coordinator");
+    if (!coord) return;
+    if (hasFreshVerifierPass(db, colonyId, members)) return;
+    const nonCoord = members.filter(
+      (m) => m.role !== "coordinator" && m.role !== "monitor" && m.role !== "narrator",
+    );
+    const workers = nonCoord.filter((m) => m.role === "worker");
+    const doneWorkers = workers.filter((w) => w.track_status === "done");
+    const openWorkers = workers.filter((w) => w.track_status === "open");
+    if (doneWorkers.length === 0) return;
+    const openPlanUnits = typeof db.getTaskCounts === "function" ? db.getTaskCounts(colonyId).open : 0;
+    const allWorkDone = workers.length > 0 && workers.every((w) => w.track_status === "done") && openPlanUnits === 0;
+    const incremental = !allWorkDone;
+    if (incremental) {
+      if (openWorkers.length === 0) return;
+    } else if (nonCoord.some((m) => m.state === "working")) {
+      return;
+    }
+    const donePost = findLatestDoneWorkerPost(colonyId, doneWorkers);
+    if (!donePost) return;
+    // A verifier verdict newer than this handoff (e.g. from a manually
+    // requested verification ensure never recorded) already covers it;
+    // subscribing must not re-request a duplicate [verify].
+    if (typeof db.getLatestPostsWindow === "function") {
+      try {
+        const byName = new Map<string, MemberRow>();
+        for (const m of db.listMembers(colonyId, true)) byName.set(m.name, m);
+        for (const m of members) byName.set(m.name, m);
+        const { posts } = db.getLatestPostsWindow(colonyId, 200);
+        const verdictAfter = posts.some(
+          (p) =>
+            p.colony_seq > donePost.colony_seq &&
+            isVerifierAuthor(p.author_name, byName.get(p.author_name)) &&
+            parseVerifierVerdict(p.body) !== undefined,
+        );
+        if (verdictAfter) return;
+      } catch {
+        // Window unavailable: fall through to ensure's own dedupe guards.
+      }
+    }
+    await ensureVerifierForCompletedWork(colonyId, coord, donePost, {
+      incremental,
+      doneWorkers,
+      openWorkers: incremental ? openWorkers : [],
+    });
+  }
+
   async function maybeWakeIdleCoordinator(colonyId: string, triggerPost?: BoardPostRow): Promise<void> {
     const colony = db.getColony(colonyId);
     if (!colony || colony.status !== "running") return;
@@ -362,17 +587,6 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       autoVerifierSpawnAttempts.delete(colonyId);
     }
 
-    const findLatestDoneWorkerPost = (): BoardPostRow | undefined => {
-      if (doneWorkers.length === 0) return undefined;
-      const doneNames = new Set(doneWorkers.map((w) => w.name));
-      if (triggerPost && doneNames.has(triggerPost.author_name)) return triggerPost;
-      const { posts } = db.getLatestPostsWindow(colonyId, 200);
-      for (let i = posts.length - 1; i >= 0; i--) {
-        if (doneNames.has(posts[i].author_name)) return posts[i];
-      }
-      return undefined;
-    };
-
     if (
       deps.getAutoSpawnVerifier() &&
       allWorkDone &&
@@ -382,7 +596,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       !hasFreshPass
     ) {
       const verifyTargetPost =
-        findLatestDoneWorkerPost() ??
+        findLatestDoneWorkerPost(colonyId, doneWorkers, triggerPost) ??
         (latestPost && latestPost.author_name !== coord.name ? latestPost : undefined) ??
         latestPost;
       if (verifyTargetPost) {
@@ -402,8 +616,11 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       !isMonitorPost &&
       !hasFreshPass
     ) {
-      const donePost = findLatestDoneWorkerPost();
+      const donePost = findLatestDoneWorkerPost(colonyId, doneWorkers, triggerPost);
       if (donePost) {
+        // Bug #7: a visibility-blocked incremental outcome is recorded in
+        // blockedVerifierHandoffs and surfaced at the next eligible
+        // coordinator wake below (or the final verification attempt).
         await ensureVerifierForCompletedWork(colonyId, coord, donePost, {
           incremental: true,
           doneWorkers,
@@ -495,14 +712,38 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     emitColonyChanged({ colonyId, reason: "member_state", handle: coord.name });
 
     const completeReady = hasFreshPass && allWorkDone && !anyWorking;
+    let blockedHandoff = blockedVerifierHandoffs.get(colonyId);
+    if (blockedHandoff) {
+      // Revalidate before display: branches that skip ensure (verifier
+      // reports, monitor posts) must not surface a remedy that manual
+      // fixes (subscribe/spawn + verdict) have already made false. Re-query
+      // members: the snapshot above predates the awaited ensure pass, which
+      // may have spawned a verifier that can now read the channel.
+      const freshMembers = typeof db.listMembers === "function" ? db.listMembers(colonyId, false) : members;
+      const anyVerifierCanReadBlocked = freshMembers.some(
+        (m) => m.role === "verifier" && canReadChannel(colonyId, m.id, blockedHandoff!.channel),
+      );
+      if (hasFreshPass || isVerifierReport || anyVerifierCanReadBlocked) {
+        blockedVerifierHandoffs.delete(colonyId);
+        blockedHandoff = undefined;
+      }
+    }
 
     const handoffText = completeReady
       ? `All colony members finished (latest #${latestPost.colony_seq} from @${latestPost.author_name}). Read board updates since #${prevReadSeq} with read_board, post [done] <summary> (no @), call colony{action:"complete"} BEFORE writing your final user reply so the workspace releases immediately, and then present the final summary to the user.`
-      : allWorkDone && !anyWorking && !hasFreshPass && !isVerifierReport
+      : blockedHandoff
+        ? blockedHandoffText(blockedHandoff.seq, blockedHandoff.channel, blockedHandoff.authorName) +
+          (blockedHandoff.seq !== latestPost.colony_seq
+            ? ` Also call read_board(since: ${prevReadSeq}) to review board updates through #${latestPost.colony_seq}.`
+            : "")
+        : allWorkDone && !anyWorking && !hasFreshPass && !isVerifierReport
         ? `Colony handoff ready on board (latest #${latestPost.colony_seq} from @${latestPost.author_name}). Verification is NOT done: no verifier PASS yet. Call read_board(since: ${prevReadSeq}) to review, spawn or repair a verifier (@verifier) to independently verify worker output, and do NOT call colony{action:"complete"} until a verifier posts PASS.`
         : allWorkersDone && openPlanUnits > 0 && !anyWorking
           ? `Batch finished (latest #${latestPost.colony_seq} from @${latestPost.author_name}), with ${openPlanUnits} plan unit(s) still open. Call read_board(since: ${prevReadSeq}) to review and assign the remaining open units.`
           : `Colony handoff ready on board (latest #${latestPost.colony_seq} from @${latestPost.author_name}). Call read_board(since: ${prevReadSeq}) to review and coordinate next steps or complete the colony.`;
+    // Consumed once: a still-blocked handoff is re-recorded by the next
+    // ensureVerifierForCompletedWork attempt before any later wake text.
+    if (blockedHandoff) blockedVerifierHandoffs.delete(colonyId);
 
     if (coordWaiter) {
       let posts: BoardPostRow[] = [latestPost];
@@ -550,6 +791,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     channel: string,
     text: string,
     excludeMemberIds?: Set<string>,
+    opts?: { isDoneHandoff?: boolean },
   ): Promise<BoardPostRow> {
     const ch = db.getChannel(colonyId, channel);
     if (!ch) throw new Error(`Unknown channel "#${channel}".`);
@@ -598,7 +840,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       // RT-M5: Monitor nudges bypass paused_quota so stall breaks can proceed
       if (target.paused_quota === 1 && !isMonitorAuthor) continue;
       try {
-        await wakeMember(target, post);
+        await wakeMember(target, post, opts);
       } catch {
         // Wake error recorded on member if needed
       }
@@ -609,6 +851,8 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
 
   return {
     wakeMember,
+    recheckVerifierAfterSubscribe,
+    blockedNoticeForPosts,
     maybeWakePendingMember,
     ensureVerifierForCompletedWork,
     maybeWakeIdleCoordinator,

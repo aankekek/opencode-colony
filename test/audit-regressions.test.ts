@@ -1578,6 +1578,346 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
     }
   });
 
+  test("S6: Bug #7 plumbing — tests-channel handoff verifies when verifier is subscribed to tests", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug7-plumbing-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, pushEvent } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const readTool = tools.get("read_board");
+      const waitTool = tools.get("colony_wait");
+      const handlers = (ctx as any)._rpcHandlers;
+
+      // First add creates the colony/coordinator (channel ops require an
+      // active colony session); then create + subscribe #tests.
+      const addW = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "w1", brief: "Work on tests", channels: ["main"] },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addW.ok).toBe(true);
+      const w1Sess = addW.spawned[0].session_id as string;
+
+      const createRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "channel", op: "create", channel: "tests", topic: "tests" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(createRes.ok).toBe(true);
+
+      const subRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "channel", op: "subscribe", channel: "tests", name: "w1" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(subRes.ok).toBe(true);
+
+      const addV = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "verifier", role: "verifier", brief: "Verify work", channels: ["main", "tests"] },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addV.ok).toBe(true);
+      const verSess = addV.spawned[0].session_id as string;
+
+      // Plugin plumbing persists the non-main subscription for the verifier.
+      const status = JSON.parse(
+        (await colonyTool.execute({ action: "status" }, { sessionID: "sess_coord" })).content,
+      );
+      const verifierMember = status.members.find((m: any) => m.name === "verifier");
+      expect(verifierMember.channels).toContain("tests");
+
+      // Verifier finishes initial turn and parks in colony_wait.
+      pushEvent({ type: "session.status", data: { sessionID: verSess, status: { type: "idle" } } });
+      await new Promise((r) => setTimeout(r, 20));
+      const verWaitPromise = waitTool.execute({}, { sessionID: verSess });
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Worker publishes its final handoff on #tests (not #main).
+      const postRes = JSON.parse(
+        (await postTool.execute({ text: "[done] tests finished", channel: "tests" }, { sessionID: w1Sess }))
+          .content,
+      );
+      expect(postRes.ok).toBe(true);
+      const verWaitRes = JSON.parse((await verWaitPromise).content);
+
+      // Auto-verification cites the handoff and wakes the parked verifier.
+      expect(verWaitRes.woken).toBe(true);
+      expect(verWaitRes.posts.some((p: any) => p.text.includes("[verify]"))).toBe(true);
+
+      // The verifier can actually read the cited #tests handoff by seq.
+      const readRes = JSON.parse(
+        (await readTool.execute({ seqs: [postRes.seq] }, { sessionID: verSess })).content,
+      );
+      expect(readRes.posts).toHaveLength(1);
+      expect(readRes.posts[0].channel).toBe("tests");
+      expect(readRes.posts[0].text).toContain("[done] tests finished");
+
+      const snap = await handlers.getColonySnapshot({ sessionId: "sess_coord" });
+      expect(snap.members.filter((m: any) => m.role === "verifier")).toHaveLength(1);
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("S7: Bug #7 remedies — parked coordinator gets blocked-channel notice, subscribe resumes verification", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug7-remedies-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, pushEvent } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const readTool = tools.get("read_board");
+      const waitTool = tools.get("colony_wait");
+
+      // First add creates the colony/coordinator; then create + subscribe #tests for w1.
+      const addW = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "w1", brief: "Work on tests", channels: ["main"] },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addW.ok).toBe(true);
+      const w1Sess = addW.spawned[0].session_id as string;
+
+      const createRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "channel", op: "create", channel: "tests", topic: "tests" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(createRes.ok).toBe(true);
+      const subW = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "channel", op: "subscribe", channel: "tests", name: "w1" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(subW.ok).toBe(true);
+
+      // Existing verifier subscribed only to #main (cannot read #tests).
+      const addV = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "verifier", role: "verifier", brief: "Verify work", channels: ["main"] },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addV.ok).toBe(true);
+      const verSess = addV.spawned[0].session_id as string;
+
+      // Park verifier, then park coordinator in colony_wait.
+      pushEvent({ type: "session.status", data: { sessionID: verSess, status: { type: "idle" } } });
+      await new Promise((r) => setTimeout(r, 20));
+      const verWaitPromise = waitTool.execute({}, { sessionID: verSess });
+      await new Promise((r) => setTimeout(r, 20));
+      const coordWaitPromise = waitTool.execute({}, { sessionID: "sess_coord" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Worker publishes [done] on #tests mentioning the parked coordinator.
+      const postRes = JSON.parse(
+        (
+          await postTool.execute(
+            { text: "@coordinator [done] tests finished", channel: "tests" },
+            { sessionID: w1Sess },
+          )
+        ).content,
+      );
+      expect(postRes.ok).toBe(true);
+
+      // Parked coordinator receives the blocked-channel remedy, not just raw posts.
+      const coordWaitRes = JSON.parse((await coordWaitPromise).content);
+      expect(coordWaitRes.woken).toBe(true);
+      expect(coordWaitRes.handoff).toContain(`cannot read handoff #${postRes.seq}`);
+      expect(coordWaitRes.handoff).toContain('op:"subscribe", channel:"tests"');
+      expect(coordWaitRes.handoff).toContain('channels:["tests"]');
+
+      // Coordinator applies the subscribe remedy; verification resumes immediately.
+      const subRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "channel", op: "subscribe", channel: "tests", name: "verifier" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(subRes.ok).toBe(true);
+      expect(subRes.channels).toContain("tests");
+
+      const verWaitRes = JSON.parse((await verWaitPromise).content);
+      expect(verWaitRes.woken).toBe(true);
+      expect(verWaitRes.posts.some((p: any) => p.text.includes("[verify]") && p.text.includes(`#${postRes.seq}`))).toBe(
+        true,
+      );
+
+      const readRes = JSON.parse(
+        (await readTool.execute({ seqs: [postRes.seq] }, { sessionID: verSess })).content,
+      );
+      expect(readRes.posts).toHaveLength(1);
+      expect(readRes.posts[0].channel).toBe("tests");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
+  test("S8: Bug #7 — colony_wait immediate-return remedy + subscribe after monitor post resumes verification", async () => {
+    const root = mkdtempSync(join(tmpdir(), "colony-bug7-r3-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "data", "board.db");
+    execFileSync("git", ["init", repoDir], { stdio: "ignore" });
+
+    const { ctx, tools, pushEvent } = createHarness(repoDir, dbPath);
+    const cleanup = (await colonyRuntimePlugin.setup(ctx)) as () => Promise<void>;
+    try {
+      const colonyTool = tools.get("colony");
+      const postTool = tools.get("post_message");
+      const readTool = tools.get("read_board");
+      const waitTool = tools.get("colony_wait");
+
+      const addW = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "w1", brief: "Work on tests", channels: ["main"] },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addW.ok).toBe(true);
+      const w1Sess = addW.spawned[0].session_id as string;
+
+      const createRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "channel", op: "create", channel: "tests", topic: "tests" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(createRes.ok).toBe(true);
+      const subW = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "channel", op: "subscribe", channel: "tests", name: "w1" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(subW.ok).toBe(true);
+
+      const addV = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "verifier", role: "verifier", brief: "Verify work", channels: ["main"] },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addV.ok).toBe(true);
+      const verSess = addV.spawned[0].session_id as string;
+
+      const addMon = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "add", name: "monitor", role: "monitor", brief: "Watch stalls", channels: ["main"] },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(addMon.ok).toBe(true);
+      const monSess = addMon.spawned[0].session_id as string;
+
+      // Park verifier.
+      pushEvent({ type: "session.status", data: { sessionID: verSess, status: { type: "idle" } } });
+      await new Promise((r) => setTimeout(r, 20));
+      const verWaitPromise = waitTool.execute({}, { sessionID: verSess });
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Worker posts [done] on #tests while coordinator is still working (not parked).
+      const postRes = JSON.parse(
+        (
+          await postTool.execute(
+            { text: "@coordinator [done] tests finished", channel: "tests" },
+            { sessionID: w1Sess },
+          )
+        ).content,
+      );
+      expect(postRes.ok).toBe(true);
+
+      // Coordinator now calls colony_wait: immediate-return must carry the remedy.
+      const coordWaitRes = JSON.parse((await waitTool.execute({}, { sessionID: "sess_coord" })).content);
+      expect(coordWaitRes.woken).toBe(true);
+      expect(coordWaitRes.handoff).toContain(`cannot read handoff #${postRes.seq}`);
+      expect(coordWaitRes.handoff).toContain('channels:["tests"]');
+
+      // Monitor nudges on #main before the remedy is applied (latest post becomes monitor's).
+      await postTool.execute({ text: "[stall] checking colony progress", channel: "main" }, { sessionID: monSess });
+
+      // Coordinator subscribes the verifier to #tests; verification must resume
+      // despite the monitor post being the historical latest post.
+      const subRes = JSON.parse(
+        (
+          await colonyTool.execute(
+            { action: "channel", op: "subscribe", channel: "tests", name: "verifier" },
+            { sessionID: "sess_coord" },
+          )
+        ).content,
+      );
+      expect(subRes.ok).toBe(true);
+      expect(subRes.channels).toContain("tests");
+
+      const verWaitRes = JSON.parse((await verWaitPromise).content);
+      expect(verWaitRes.woken).toBe(true);
+      expect(
+        verWaitRes.posts.some((p: any) => p.text.includes("[verify]") && p.text.includes(`#${postRes.seq}`)),
+      ).toBe(true);
+
+      const readRes = JSON.parse(
+        (await readTool.execute({ seqs: [postRes.seq] }, { sessionID: verSess })).content,
+      );
+      expect(readRes.posts).toHaveLength(1);
+      expect(readRes.posts[0].channel).toBe("tests");
+    } finally {
+      await cleanup();
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {}
+    }
+  });
+
   test("S4: missed @mention while worker is working is delivered when worker goes idle", async () => {
     const root = mkdtempSync(join(tmpdir(), "colony-s4-idle-rewake-"));
     const repoDir = join(root, "repo");
