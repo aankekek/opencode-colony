@@ -84,8 +84,11 @@ export interface ColonyToolsDeps {
     channel: string,
     text: string,
     excludeMemberIds?: Set<string>,
+    opts?: { isDoneHandoff?: boolean },
   ) => Promise<BoardPostRow>;
   maybeWakeIdleCoordinator: (colonyId: string, triggerPost?: BoardPostRow) => Promise<void>;
+  recheckVerifierAfterSubscribe?: (colonyId: string) => Promise<void>;
+  blockedNoticeForPosts?: (colonyId: string, posts: BoardPostRow[]) => string | undefined;
   cancelQuotaAutoResume?: (memberId: string, resetAttempts?: boolean) => void;
   getLastWakeSeq: (memberId: string) => number;
   recordWakeSeq: (memberId: string, seq: number) => void;
@@ -885,6 +888,19 @@ export async function registerColonyTools(
                   return toolJson({ ok: false, error: "Only @coordinator may subscribe members to channels." });
                 }
                 db.subscribeMemberToChannel(caller.colony_id, canonicalChannelName, target.id);
+                // Bug #7 remedy path: subscribing a verifier to a previously
+                // blocked handoff channel must re-run verification now, or a
+                // coordinator that re-parks in colony_wait hangs unverified.
+                // Verification-only recheck (never prompts the coordinator,
+                // who is the caller here) and only for live verifiers:
+                // subscribing a worker must not trigger verification spawns.
+                if (target.role === "verifier" && target.state !== "killed" && target.state !== "stopped") {
+                  try {
+                    await deps.recheckVerifierAfterSubscribe?.(caller.colony_id);
+                  } catch (err) {
+                    console.warn("[opencode-colony] verifier recheck failed after channel subscribe:", err);
+                  }
+                }
               } else {
                 if (caller.role !== "coordinator" && target.id !== caller.id) {
                   return toolJson({ ok: false, error: `Only @coordinator or @${target.name} may unsubscribe @${target.name}.` });
@@ -1335,7 +1351,9 @@ export async function registerColonyTools(
 
         let post: BoardPostRow;
         try {
-          post = await deps.postToBoard(caller.colony_id, caller.name, input.channel ?? "main", text);
+          post = await deps.postToBoard(caller.colony_id, caller.name, input.channel ?? "main", text, undefined, {
+            isDoneHandoff: isDonePost,
+          });
         } catch (err) {
           if (recent[recent.length - 1] === now) {
             recent.pop();
@@ -1597,8 +1615,11 @@ export async function registerColonyTools(
           if (!mentionsOnly) {
             db.advanceReadCursor(caller.id, maxSeq);
           }
+          const blockedHandoff =
+            caller.role === "coordinator" ? deps.blockedNoticeForPosts?.(caller.colony_id, immediate) : undefined;
           return toolJson({
             woken: true,
+            ...(blockedHandoff ? { handoff: blockedHandoff } : {}),
             posts: immediate.map((p) => ({
               seq: p.colony_seq,
               channel: p.channel,
@@ -1618,8 +1639,11 @@ export async function registerColonyTools(
             if (!mentionsOnly) {
               db.advanceReadCursor(caller.id, maxSeq);
             }
+            const blockedHandoff =
+              caller.role === "coordinator" ? deps.blockedNoticeForPosts?.(caller.colony_id, missed) : undefined;
             return toolJson({
               woken: true,
+              ...(blockedHandoff ? { handoff: blockedHandoff } : {}),
               guard: "[board] new messages arrived before your requested `since`; read_board before waiting again.",
               posts: missed.map((p) => ({
                 seq: p.colony_seq,
