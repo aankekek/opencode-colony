@@ -4,7 +4,8 @@ Core entities, persistence tables, contracts, and UI surfaces in `opencode-colon
 
 | Noun | Source of Truth | Persistence / Wire Form | Notes |
 | --- | --- | --- | --- |
-| `Colony` | `ColonyRow` in [src/types.ts](../../src/types.ts) | `colonies` table ([src/storage/schema.ts](../../src/storage/schema.ts)) | Status: `running` \| `completing` \| `completed` \| `interrupted`; tracks `owner_pid`, `owner_instance`, monitor nudge counters |
+| `Colony` | `ColonyRow` in [src/types.ts](../../src/types.ts) | `colonies` table ([src/storage/schema.ts](../../src/storage/schema.ts)) | Status: `running` \| `completing` \| `completed` \| `interrupted`; tracks `owner_pid`, `owner_instance`, monitor nudge counters, and durable init readiness (`init_state` `pending` -> `ready` \| `failed`, `init_error`) |
+| `SessionLifecycle` | [src/runtime/session-lifecycle.ts](../../src/runtime/session-lifecycle.ts) | `session_lifecycle` table ([src/storage/schema.ts](../../src/storage/schema.ts)) | Per-session lock with durable lease, monotonic fencing epoch, desired host permissions/model, and dirty reconciliation state; fences stale exits/init settlements against successor operations |
 | `Member` | `MemberRow` in [src/types.ts](../../src/types.ts) | `members` table + `members.json` mirror | Roles: `coordinator`, `worker`, `verifier`, `monitor`, `narrator`; states: `waiting`, `working`, `stopped`, `killed`; `paused_quota`, `track_status` |
 | `Channel` | `ChannelRow` in [src/types.ts](../../src/types.ts) | `channels`, `channel_members` tables | Name matches `[a-z][a-z0-9-]{0,23}` (excludes `main`, `all`); topic capped at `1,024` bytes |
 | `BoardPost` | `BoardPostRow` in [src/types.ts](../../src/types.ts) | `board_posts` table + `board.jsonl` mirror | Monotonic per-colony `colony_seq`; capped at `65,536` bytes and `60` posts/min per member |
