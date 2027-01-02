@@ -4,6 +4,24 @@ All notable changes to opencode-colony are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2027-01-02
+
+### Changed
+
+- Removed the tracked `plan.md` and ignored local planning files (#13).
+
+### Fixed
+
+- Workspace rollback no longer removes sibling worktrees after a failed provisioning attempt, and cleanup root matching canonicalizes alias/8.3 paths (#6).
+- Uninstall config cleanup matches only exact Colony package roots, preserving unrelated plugins in renamed checkouts, `file:` URLs, and mixed plugin registrations (#7).
+- Uninstall execution re-reads configs after preview, preserving post-preview edits (comments, formatting, new settings, non-UTF-8 bytes) and using non-overwriting backups (#8).
+- Colony teardown drains in-flight prompt dispatches, reconciles late members, and guards stale child sessions and exit events so workers cannot spawn after completion (#9).
+- Sharded workers now have plan units assigned before prompts open, with assigned tasks released on kill or completion (#10).
+- Monitor now invalidates stale verifier passes from legacy system workers and reserves the `system` member name for new workers (#11).
+- Verifiers now receive channel-specific remedies for handoffs on unread channels, and verification is rechecked automatically after subscribing a verifier (#12).
+- The Colony panel now keeps its loading placeholder until the cold embed is ready instead of showing a first-open blank panel, and cleans up pending refresh/watchdog state across board switches and disposal (#14).
+- Coordinator lifecycle now uses a per-session lock plus durable SQLite lease/epoch/heartbeat fencing, ready-gated initialization with rollback, dispatch gating, stale-settlement reconciliation, and typed orphan reclamation so stale exits cannot clobber successor colonies; existing board databases migrate in place (#15).
+
 ## [0.3.1] - 2026-12-28
 
 ### Fixed
@@ -97,6 +115,8 @@ First public release under the MIT License.
 
 - Titlebar pill on fresh consent-enable in Side-Tabs layout: restored `ctx.AddTitlebarItem` with `alwaysInTitlebar: true` plus post-mount refresh retries.
 
+[0.3.2]: https://github.com/aankekek/opencode-colony/releases/tag/v0.3.2
+[0.3.1]: https://github.com/aankekek/opencode-colony/releases/tag/v0.3.1
 [0.3.0]: https://github.com/aankekek/opencode-colony/releases/tag/v0.3.0
 [0.2.0]: https://github.com/aankekek/opencode-colony/releases/tag/v0.2.0
 [0.1.0]: https://github.com/aankekek/opencode-colony/releases/tag/v0.1.0
