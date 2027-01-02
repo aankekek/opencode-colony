@@ -49,6 +49,13 @@ import { AUTO_VERIFIER_CHANNELS, createWakeController, type WaiterEntry } from "
 
 const IS_WINDOWS = process.platform === "win32";
 
+// Key under which a plugin instance owns a DB path in the process-wide duplicate-load registry.
+// Windows paths are case-insensitive, so normalize them the same way the repo hash does.
+export function pluginInstanceRegistryKey(dbPath: string, platform: NodeJS.Platform = process.platform): string {
+  const resolved = resolve(dbPath);
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 function toolJson(payload: unknown): { content: string } {
   return { content: JSON.stringify(payload, null, 2) };
 }
@@ -135,7 +142,7 @@ export const colonyRuntimePlugin = Plugin.define({
       ? dirname(resolve(options.dbPath))
       : join(homedir(), ".opencode-colony", repoHash);
     const dbPath = options.dbPath ? resolve(options.dbPath) : join(dataDir, "board.db");
-    const instanceKey = IS_WINDOWS ? dbPath.toLowerCase() : dbPath;
+    const instanceKey = pluginInstanceRegistryKey(dbPath);
     if (activePluginInstances.has(instanceKey)) {
       const prevCleanup = activePluginInstances.get(instanceKey)!;
       activePluginInstances.delete(instanceKey);

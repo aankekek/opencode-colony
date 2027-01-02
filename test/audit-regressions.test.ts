@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import colonyRuntimePlugin from "../index.js";
-import { parseQuotaRetryDelayMs } from "../src/runtime/plugin.js";
+import { parseQuotaRetryDelayMs, pluginInstanceRegistryKey } from "../src/runtime/plugin.js";
 import { buildSortedModelOptions, resolveRecommendedRoleModels } from "../gui/recommended_models.js";
 import { buildVerificationIncompleteNudge, findUnansweredMentionTarget, hasFreshVerifierPass } from "../src/runtime/monitor.js";
 import { parseMentionsFromText } from "../src/core/mentions.js";
@@ -167,6 +167,13 @@ function createHarness(repoDir: string, dbPath: string) {
   };
 
   return { ctx, tools, prompts, pushEvent };
+}
+
+// The duplicate-load registry is keyed by the plugin's canonical DB path (lowercased on Windows).
+// Clear the entry for a shared DB so two harness instances can coexist in one process like two hosts.
+function clearPluginInstanceRegistry(dbPath: string) {
+  const instances = (globalThis as any)[Symbol.for("opencode-colony.instances")] as Map<string, unknown> | undefined;
+  instances?.delete(pluginInstanceRegistryKey(dbPath));
 }
 
 async function waitUntil(condition: () => boolean | Promise<boolean>, timeoutMs = 1500): Promise<void> {
@@ -610,6 +617,14 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
     expect(rec.verifier).toBe("opencode-go/deepseek-v4.1-flash#max");
     expect(rec.worker).toBe("opencode-go/muse-ember-1.1#max");
     expect(rec.monitor).toBe("opencode-go/iceman-contributor-free");
+  });
+
+  test("pluginInstanceRegistryKey lowercases DB paths on Windows only", () => {
+    const dbPath = join(tmpdir(), "Colony-Registry-Key", "Board.db");
+    const windowsKey = pluginInstanceRegistryKey(dbPath, "win32");
+    const linuxKey = pluginInstanceRegistryKey(dbPath, "linux");
+    expect(windowsKey).toBe(linuxKey.toLowerCase());
+    expect(linuxKey).not.toBe(linuxKey.toLowerCase());
   });
 
   test("A: no verifier + worker [done] auto-spawns verifier, no coordinator complete handoff", async () => {
@@ -8080,10 +8095,7 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
     // the same SQLite file but have separate process-local init/fence maps. Clear
     // the duplicate-load registry between setups so both live instances coexist.
     const cleanupB = (await colonyRuntimePlugin.setup(b.ctx)) as () => Promise<void>;
-    const instances = (globalThis as any)[Symbol.for("opencode-colony.instances")] as
-      | Map<string, unknown>
-      | undefined;
-    instances?.delete(resolve(dbPath));
+    clearPluginInstanceRegistry(dbPath);
     const cleanupA = (await colonyRuntimePlugin.setup(a.ctx)) as () => Promise<void>;
     let runA: Promise<unknown> | undefined;
     let runB: Promise<unknown> | undefined;
@@ -8215,10 +8227,7 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
     };
 
     const cleanupB = (await colonyRuntimePlugin.setup(b.ctx)) as () => Promise<void>;
-    const instances = (globalThis as any)[Symbol.for("opencode-colony.instances")] as
-      | Map<string, unknown>
-      | undefined;
-    instances?.delete(resolve(dbPath));
+    clearPluginInstanceRegistry(dbPath);
     const cleanupA = (await colonyRuntimePlugin.setup(a.ctx)) as () => Promise<void>;
     let runA: Promise<unknown> | undefined;
     let runB: Promise<unknown> | undefined;
@@ -8335,10 +8344,7 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
     };
 
     const cleanupB = (await colonyRuntimePlugin.setup(b.ctx)) as () => Promise<void>;
-    const instances = (globalThis as any)[Symbol.for("opencode-colony.instances")] as
-      | Map<string, unknown>
-      | undefined;
-    instances?.delete(resolve(dbPath));
+    clearPluginInstanceRegistry(dbPath);
     const cleanupA = (await colonyRuntimePlugin.setup(a.ctx)) as () => Promise<void>;
     let runA: Promise<unknown> | undefined;
     let runB: Promise<unknown> | undefined;
@@ -8665,10 +8671,7 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       }
     };
     const cleanupB = (await colonyRuntimePlugin.setup(b.ctx)) as () => Promise<void>;
-    const instances = (globalThis as any)[Symbol.for("opencode-colony.instances")] as
-      | Map<string, unknown>
-      | undefined;
-    instances?.delete(resolve(dbPath));
+    clearPluginInstanceRegistry(dbPath);
     const cleanupA = (await colonyRuntimePlugin.setup(a.ctx)) as () => Promise<void>;
     let exitPromise: Promise<any> | undefined;
     let startB: Promise<any> | undefined;
@@ -8797,10 +8800,7 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       }
     };
     const cleanupB = (await colonyRuntimePlugin.setup(b.ctx)) as () => Promise<void>;
-    const instances = (globalThis as any)[Symbol.for("opencode-colony.instances")] as
-      | Map<string, unknown>
-      | undefined;
-    instances?.delete(resolve(dbPath));
+    clearPluginInstanceRegistry(dbPath);
     const cleanupA = (await colonyRuntimePlugin.setup(a.ctx)) as () => Promise<void>;
     let exitPromise: Promise<any> | undefined;
     let startB: Promise<any> | undefined;
@@ -8928,10 +8928,7 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       }
     };
     const cleanupB = (await colonyRuntimePlugin.setup(b.ctx)) as () => Promise<void>;
-    const instances = (globalThis as any)[Symbol.for("opencode-colony.instances")] as
-      | Map<string, unknown>
-      | undefined;
-    instances?.delete(resolve(dbPath));
+    clearPluginInstanceRegistry(dbPath);
     const cleanupA = (await colonyRuntimePlugin.setup(a.ctx)) as () => Promise<void>;
     let completePromise: Promise<any> | undefined;
     let startB: Promise<any> | undefined;
@@ -9051,10 +9048,7 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       }
     };
     const cleanupB = (await colonyRuntimePlugin.setup(b.ctx)) as () => Promise<void>;
-    const instances = (globalThis as any)[Symbol.for("opencode-colony.instances")] as
-      | Map<string, unknown>
-      | undefined;
-    instances?.delete(resolve(dbPath));
+    clearPluginInstanceRegistry(dbPath);
     const cleanupA = (await colonyRuntimePlugin.setup(a.ctx)) as () => Promise<void>;
     let completePromise: Promise<any> | undefined;
     let startB: Promise<any> | undefined;
@@ -9548,10 +9542,7 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       }
     };
     const cleanupB = (await colonyRuntimePlugin.setup(b.ctx)) as () => Promise<void>;
-    const instances = (globalThis as any)[Symbol.for("opencode-colony.instances")] as
-      | Map<string, unknown>
-      | undefined;
-    instances?.delete(resolve(dbPath));
+    clearPluginInstanceRegistry(dbPath);
     const cleanupA = (await colonyRuntimePlugin.setup(a.ctx)) as () => Promise<void>;
     let exitPromise: Promise<any> | undefined;
     let startB: Promise<any> | undefined;
@@ -10042,10 +10033,7 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       if (arg?.sessionID === sessionId && Array.isArray(arg.permissions)) shared.permissions = arg.permissions;
     };
     const cleanupB = (await colonyRuntimePlugin.setup(b.ctx)) as () => Promise<void>;
-    const instances = (globalThis as any)[Symbol.for("opencode-colony.instances")] as
-      | Map<string, unknown>
-      | undefined;
-    instances?.delete(resolve(dbPath));
+    clearPluginInstanceRegistry(dbPath);
     const cleanupA = (await colonyRuntimePlugin.setup(a.ctx)) as () => Promise<void>;
     let exitPromise: Promise<any> | undefined;
     let startB: Promise<any> | undefined;
@@ -10184,10 +10172,7 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
       }
     };
     const cleanupB = (await colonyRuntimePlugin.setup(b.ctx)) as () => Promise<void>;
-    const instances = (globalThis as any)[Symbol.for("opencode-colony.instances")] as
-      | Map<string, unknown>
-      | undefined;
-    instances?.delete(resolve(dbPath));
+    clearPluginInstanceRegistry(dbPath);
     const cleanupA = (await colonyRuntimePlugin.setup(a.ctx)) as () => Promise<void>;
     let exitPromise: Promise<any> | undefined;
     let startB: Promise<any> | undefined;
@@ -13303,10 +13288,7 @@ describe("Concurrency, State & Contract Audit Regressions", () => {
         }
       };
       const cleanupB = (await colonyRuntimePlugin.setup(b.ctx)) as () => Promise<void>;
-      const instances = (globalThis as any)[Symbol.for("opencode-colony.instances")] as
-        | Map<string, unknown>
-        | undefined;
-      instances?.delete(resolve(dbPath));
+      clearPluginInstanceRegistry(dbPath);
       const cleanupA = (await colonyRuntimePlugin.setup(a.ctx)) as () => Promise<void>;
       let exitPromise: Promise<any> | undefined;
       let startB: Promise<any> | undefined;
