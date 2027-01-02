@@ -2,8 +2,16 @@ import type { Plugin } from "@opencode/plugin";
 import { listAvailableModels } from "../core/models.js";
 import { COORDINATOR_PROTOCOL } from "../core/prompts.js";
 import type { ColonyChangedEvent } from "../bridge/rpc.js";
-import type { ColonyBoardDB } from "../storage/db.js";
+import { isColonyReady, isWorkspaceConflictError, type ColonyBoardDB } from "../storage/db.js";
 import type { MemberRow } from "../types.js";
+import {
+  createStandaloneSessionLifecycleContext,
+  isSessionLifecycleSupersededError,
+  isSessionLifecycleTimeoutError,
+  SessionLifecycleSupersededError,
+  type SessionHostCall,
+  type SessionLifecycleContext,
+} from "./session-lifecycle.js";
 
 type Context = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0];
 
@@ -13,7 +21,22 @@ export interface ColonyCommandsDeps {
   exitedSessionColony: Map<string, string>;
   getRpcHandlers: () => Record<string, (args?: Record<string, unknown>) => Promise<unknown>> | undefined;
   ensureCoordinator: (sessionId: string, title?: string, objective?: string) => Promise<{ colonyId: string; coordinator: MemberRow }>;
-  restoreCoordinatorSessionModel?: (sessionId: string) => Promise<void>;
+  dispatchColonyPrompt?: (
+    colonyId: string,
+    args: { sessionID: string; text: string; delivery?: "queue" | "steer" },
+  ) => Promise<unknown>;
+  withSessionLifecycleLock?: <T>(
+    sessionId: string,
+    fn: (lifecycle: SessionLifecycleContext) => Promise<T>,
+    opts?: { allowLiveTakeover?: boolean },
+  ) => Promise<T>;
+  hostCall?: SessionHostCall;
+  reconcileSessionHostState?: (sessionId: string) => Promise<void>;
+  restoreCoordinatorSessionModel?: (
+    sessionId: string,
+    colonyId?: string,
+    lifecycle?: SessionLifecycleContext,
+  ) => Promise<void>;
   getActiveToolCount?: (sessionId: string) => number;
   resolveWaiterAborted?: (memberId: string) => void;
   cancelQuotaAutoResume?: (memberId: string, resetAttempts?: boolean) => void;
@@ -22,6 +45,8 @@ export interface ColonyCommandsDeps {
 
 export async function registerColonyCommands(ctx: Context, deps: ColonyCommandsDeps): Promise<void> {
   const { db, stallTimeoutMs, exitedSessionColony, ensureCoordinator, emitColonyChanged } = deps;
+  const hostCall: SessionHostCall =
+    deps.hostCall ?? ((_operation, call) => call(new AbortController().signal));
 
   // Identify an active colony that blocks this session from becoming a coordinator.
   // A colony blocks us unless its *live* coordinator is this very session. A running
@@ -70,6 +95,16 @@ export async function registerColonyCommands(ctx: Context, deps: ColonyCommandsD
     },
   ): Promise<{ ok: true } | { ok: false; reason: string }> => {
     const colonyId = blocking.colony.id;
+    // Never reclaim a colony whose coordinator initialization is still pending
+    // or durably failed/fenced: permissions were never confirmed, and another
+    // live process may still be initializing it.
+    const targetColony = db.getColony(colonyId);
+    if (!targetColony || !isColonyReady(targetColony)) {
+      return {
+        ok: false,
+        reason: `colony '${colonyId}' coordinator initialization is in progress or incomplete (permissions not confirmed)`,
+      };
+    }
     const liveMembers = db.listMembers(colonyId, false);
     // The coordinator's own `working` state is not a signal: nothing transitions it
     // when its session disappears, so stale rows would never be reclaimable. The
@@ -121,6 +156,58 @@ export async function registerColonyCommands(ctx: Context, deps: ColonyCommandsD
     }
     db.releaseAllLocksForColony(colonyId);
     db.setColonyStatus(colonyId, "interrupted");
+    // Expire the reclaimed colony's desired snapshots (identity-fenced), and
+    // clear the coordinator session's host permissions under the fenced
+    // lifecycle lock; dirty is cleared only after verified host clear.
+    const coordSessionId = blocking.coordinator?.session_id ?? undefined;
+    try {
+      db.expireSessionLifecycleDesiredForColony(colonyId, {
+        markCoordinatorDirty: Boolean(coordSessionId),
+      });
+    } catch (expireErr) {
+      console.warn("[opencode-colony] Failed to expire orphaned colony desired state:", expireErr);
+    }
+    if (coordSessionId) {
+      const markOrphanDirty = () => {
+        try {
+          db.markSessionLifecycleDirtyOrRetry(coordSessionId);
+        } catch {
+          // Pending registry still fails closed.
+        }
+        void deps.reconcileSessionHostState?.(coordSessionId).catch(() => {});
+      };
+      try {
+        if (deps.withSessionLifecycleLock) {
+          await deps.withSessionLifecycleLock(
+            coordSessionId,
+            async (lifecycle) => {
+              const activeNow = db.getActiveMemberBySession(coordSessionId);
+              if (activeNow && activeNow.colony_id !== colonyId) return;
+              if (!lifecycle.setDesired({ colonyId: null, permissions: [], model: null })) {
+                throw new SessionLifecycleSupersededError(coordSessionId, "orphan reclaim cleanup");
+              }
+              await lifecycle.mutate("session.update", (signal) =>
+                ctx.session.update({ sessionID: coordSessionId, permissions: [] }, { signal }),
+              );
+              await lifecycle.reconcile();
+            },
+            { allowLiveTakeover: false },
+          );
+        } else {
+          await ctx.session.update({ sessionID: coordSessionId, permissions: [] });
+          try {
+            db.markSessionLifecycleDirtyOrRetry(coordSessionId);
+          } catch {
+            // Pending registry still fails closed.
+          }
+          await deps.reconcileSessionHostState?.(coordSessionId);
+        }
+      } catch (cleanupErr) {
+        if (!isSessionLifecycleSupersededError(cleanupErr)) {
+          markOrphanDirty();
+        }
+      }
+    }
     const shortSession = blocking.coordinator?.session_id?.slice(0, 12) ?? "unknown";
     db.addPost({
       colonyId,
@@ -153,18 +240,59 @@ export async function registerColonyCommands(ctx: Context, deps: ColonyCommandsD
         return;
       }
     } else {
-      exitedSessionColony.set(sessionID, "*");
+      const cleanup = async (lifecycle: SessionLifecycleContext) => {
+        // Never strip a colony that concurrently started in this session.
+        if (db.getActiveMemberBySession(sessionID)) {
+          throw new Error("A colony is active in this session; complete it instead.");
+        }
+        if (!lifecycle.setDesired({ colonyId: null, permissions: [], model: null })) {
+          throw new SessionLifecycleSupersededError(sessionID, "session exit cleanup");
+        }
+        // Host/reconcile/DB failures propagate (only superseded is benign). A
+        // rejected permissions clear leaves desired=[] with host permissions
+        // possibly leaked, so mark dirty for durable retry/recovery.
+        try {
+          await lifecycle.mutate("session.update", (signal) =>
+            ctx.session.update({ sessionID, permissions: [] }, { signal }),
+          );
+        } catch (clearErr) {
+          if (!isSessionLifecycleSupersededError(clearErr)) {
+            try {
+              db.markSessionLifecycleDirtyOrRetry(sessionID);
+            } catch {
+              // Pending registry still fails closed.
+            }
+          }
+          throw clearErr;
+        }
+        const latestForRestore = db.getLatestMemberBySession(sessionID);
+        await deps.restoreCoordinatorSessionModel?.(sessionID, latestForRestore?.colony_id, lifecycle);
+        if (db.getSessionLifecycleState(sessionID)?.host_state_dirty) {
+          await lifecycle.reconcile();
+        }
+        lifecycle.assertCurrent("session exit event");
+        // Exit marker only after every host/desired step succeeded.
+        exitedSessionColony.set(sessionID, "*");
+        emitColonyChanged({ colonyId: "", reason: "session_exited", handle: sessionID, summary: "Exited Colony mode" });
+      };
       try {
-        await ctx.session.update({ sessionID, permissions: [] });
-      } catch {
-        // Ignore
+        if (deps.withSessionLifecycleLock) {
+          await deps.withSessionLifecycleLock(sessionID, cleanup);
+        } else {
+          await cleanup(createStandaloneSessionLifecycleContext(sessionID, hostCall));
+        }
+      } catch (err) {
+        if (isSessionLifecycleSupersededError(err)) {
+          // A replacement lifecycle operation took over this session; the
+          // stale cleanup was reconciled to the successor's state.
+          return;
+        }
+        await ctx.session.synthetic({
+          sessionID,
+          text: `[colony] Could not exit Colony mode: ${err instanceof Error ? err.message : String(err)}`,
+        });
+        return;
       }
-      try {
-        await deps.restoreCoordinatorSessionModel?.(sessionID);
-      } catch {
-        // Best-effort model restore
-      }
-      emitColonyChanged({ colonyId: "", reason: "session_exited", handle: sessionID, summary: "Exited Colony mode" });
     }
     await ctx.session.synthetic({
       sessionID,
@@ -191,15 +319,24 @@ export async function registerColonyCommands(ctx: Context, deps: ColonyCommandsD
         const cleanTitle = text.trim().split(/\r?\n/)[0]?.slice(0, 64) || "Colony";
         const cleanObjective = text.trim().replace(/\s+/g, " ").slice(0, 240) || cleanTitle;
 
-        // Clear stale rows owned by dead processes before touching coordinator state.
-        // Startup already reclaimed rows from a previous plugin instance; rows left
-        // here are handled by the orphan-reclaim path below, which checks liveness.
-        db.reconcileStaleColoniesOnStartup();
-
+        let initialized: { colonyId: string; coordinator: MemberRow } | undefined;
         try {
-          await ensureCoordinator(invocation.sessionID, cleanTitle, cleanObjective);
+          // Clear stale rows owned by dead processes before touching coordinator
+          // state. Startup already reclaimed rows from a previous plugin instance;
+          // rows left here are handled by the orphan-reclaim path below, which
+          // checks liveness. DB errors here fail the start without reclamation.
+          db.reconcileStaleColoniesOnStartup();
+          initialized = await ensureCoordinator(invocation.sessionID, cleanTitle, cleanObjective);
         } catch (err) {
           const failure = err instanceof Error ? err.message : String(err);
+          // Only a positively identified workspace-conflict error may trigger
+          // orphan reclamation. DB failures (including SQLITE_BUSY), readiness
+          // lookup errors, lifecycle timeouts and all other failures return
+          // the start failure immediately with no interrupt/retry/dispatch.
+          if (!isWorkspaceConflictError(err)) {
+            await sendColonyStartFailure(invocation.sessionID, undefined, failure);
+            return;
+          }
           const blocking = findBlockingColony(invocation.sessionID);
           if (!blocking) {
             await sendColonyStartFailure(invocation.sessionID, undefined, failure);
@@ -211,7 +348,7 @@ export async function registerColonyCommands(ctx: Context, deps: ColonyCommandsD
             return;
           }
           try {
-            await ensureCoordinator(invocation.sessionID, cleanTitle, cleanObjective);
+            initialized = await ensureCoordinator(invocation.sessionID, cleanTitle, cleanObjective);
           } catch (retryErr) {
             const retryFailure = retryErr instanceof Error ? retryErr.message : String(retryErr);
             await sendColonyStartFailure(
@@ -222,12 +359,31 @@ export async function registerColonyCommands(ctx: Context, deps: ColonyCommandsD
             return;
           }
         }
+        if (!initialized) return;
 
-        await ctx.session.prompt({
+        // Fresh authoritative dispatch-readiness check immediately before the
+        // tracked dispatch (no await between this check and registration):
+        // completion, failed/fenced init, missing live coordinator, or dirty
+        // unconfirmed host state may have raced initialization.
+        const readiness = db.getColonyDispatchReadiness(initialized.colonyId);
+        if (!readiness.ready) {
+          await sendColonyStartFailure(
+            invocation.sessionID,
+            undefined,
+            `colony '${initialized.colonyId}' is not ready (${readiness.reason}); refusing to dispatch the coordinator prompt`,
+          );
+          return;
+        }
+        const promptArgs = {
           sessionID: invocation.sessionID,
           text: `${COORDINATOR_PROTOCOL}\n\nUser request:\n${text}`,
           delivery: invocation.delivery,
-        });
+        };
+        if (deps.dispatchColonyPrompt) {
+          await deps.dispatchColonyPrompt(initialized.colonyId, promptArgs);
+        } else {
+          await ctx.session.prompt(promptArgs);
+        }
       },
     });
 

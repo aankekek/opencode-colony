@@ -467,6 +467,7 @@ describe("Adversarial Audit P0 & P1 Regressions", () => {
       coordinatorSessionId: "sess-f",
       workspaceDir: dir,
     });
+    db.markColonyInitializationReady(foreign.colony.id, foreign.coordinator.id);
     sqlite.prepare("UPDATE colonies SET owner_pid = ?, created_at = ? WHERE id = ?").run(process.pid + 12345, Date.now() - 60_000, foreign.colony.id);
 
     const local1 = db.createColonyWithCoordinator({
@@ -475,6 +476,7 @@ describe("Adversarial Audit P0 & P1 Regressions", () => {
       coordinatorSessionId: "sess-l1",
       workspaceDir: dir,
     });
+    db.markColonyInitializationReady(local1.colony.id, local1.coordinator.id);
     sqlite.prepare("UPDATE colonies SET created_at = ? WHERE id = ?").run(Date.now() - 60_000, local1.colony.id);
     sqlite.prepare("UPDATE members SET state = 'waiting', last_active_at = ? WHERE colony_id = ?").run(Date.now() - 60_000, local1.colony.id);
 

@@ -8655,6 +8655,117 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
     }
   });
 
+  test("delayed exit event for colony A keeps replacement colony B active in the same session", async () => {
+    const initExport = loadGuiCommonJs(join(GUI_DIR, "init.js"), {
+      "@opencode/plugin": { defineWindow: (fn: (ctx: unknown) => void) => fn },
+      "@opencode/ui": createUiMock(),
+    }) as (ctx: unknown) => void;
+    let active = { id: "sw_a", title: "Colony A", status: "running" };
+    const harness = createMockWindowContext({
+      session: { id: "ses_reenter", directory: "/tmp/test-repo" },
+      rpcHandler: async (_pluginId, method) => {
+        if (method === "listColonies") return { ok: true, json: { output: { colonies: [active] } } };
+        if (method === "getColonySnapshot") return { ok: true, json: { output: {
+          colony: active,
+          boardUrl: `http://127.0.0.1:43123/${active.id}`,
+          members: [],
+          board_posts: [],
+          file_locks: [],
+        } } };
+        return { ok: true, json: { output: {} } };
+      },
+    });
+    try {
+      initExport(harness.ctx);
+      await flushMicrotasks(40);
+      const panel = harness.panels.find((item) => item.id === "colony")!;
+      expect(JSON.stringify(panel.render({ Handler: (fn: (...args: unknown[]) => unknown) => fn }))).toContain("Colony A");
+
+      // Replacement colony B starts in the same session.
+      active = { id: "sw_b", title: "Colony B", status: "running" };
+      harness.eventSignals.get("rpc.local.opencode-colony.changed")!.Fire({
+        data: { reason: "colony_created", colonyId: "sw_b" },
+      });
+      await flushMicrotasks(40);
+      expect(panel.enabled("ses_reenter")).toBe(true);
+      expect(JSON.stringify(panel.render({ Handler: (fn: (...args: unknown[]) => unknown) => fn }))).toContain("Colony B");
+
+      // Delayed exit event from colony A must not clear or dismiss colony B.
+      harness.eventSignals.get("rpc.local.opencode-colony.changed")!.Fire({
+        data: { data: { reason: "session_exited", colonyId: "sw_a", handle: "ses_reenter" } },
+      });
+      await flushMicrotasks(40);
+
+      expect(harness.hiddenPanels).toHaveLength(0);
+      expect(panel.enabled("ses_reenter")).toBe(true);
+      expect(JSON.stringify(panel.render({ Handler: (fn: (...args: unknown[]) => unknown) => fn }))).toContain("Colony B");
+      expect(harness.titlebarItems[0]!.show()).toBeDefined();
+      expect(harness.composerPills[0]!.show({ directory: "/tmp/test-repo" })).toBeDefined();
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("delayed exit RPC response for colony A keeps replacement colony B active in the same session", async () => {
+    const initExport = loadGuiCommonJs(join(GUI_DIR, "init.js"), {
+      "@opencode/plugin": { defineWindow: (fn: (ctx: unknown) => void) => fn },
+      "@opencode/ui": createUiMock(),
+    }) as (ctx: unknown) => void;
+    let active = { id: "sw_a", title: "Colony A", status: "running" };
+    let resolveExit!: (value: unknown) => void;
+    let exitCalls = 0;
+    const harness = createMockWindowContext({
+      session: { id: "ses_reenter_rpc", directory: "/tmp/test-repo" },
+      rpcHandler: async (_pluginId, method, input) => {
+        if (method === "listColonies") return { ok: true, json: { output: { colonies: [active] } } };
+        if (method === "getColonySnapshot") return { ok: true, json: { output: {
+          colony: active,
+          boardUrl: `http://127.0.0.1:43123/${active.id}`,
+          members: [],
+          board_posts: [],
+          file_locks: [],
+        } } };
+        if (method === "completeColony") {
+          exitCalls += 1;
+          expect(input.colonyId).toBe("sw_a");
+          return await new Promise((resolve) => { resolveExit = resolve; });
+        }
+        return { ok: true, json: { output: {} } };
+      },
+    });
+    try {
+      initExport(harness.ctx);
+      await flushMicrotasks(40);
+      const panel = harness.panels.find((item) => item.id === "colony")!;
+      (harness.commands.find((item) => item.id === "exit-session")!.run as () => void)();
+      await flushMicrotasks();
+      expect(exitCalls).toBe(1);
+
+      // While the exit RPC for A is still in flight, colony B starts in the same session.
+      active = { id: "sw_b", title: "Colony B", status: "running" };
+      harness.eventSignals.get("rpc.local.opencode-colony.changed")!.Fire({
+        data: { reason: "colony_created", colonyId: "sw_b" },
+      });
+      await flushMicrotasks(40);
+      expect(JSON.stringify(panel.render({ Handler: (fn: (...args: unknown[]) => unknown) => fn }))).toContain("Colony B");
+
+      // Now the delayed exit response for A arrives.
+      resolveExit({ ok: true, json: { output: { ok: true, status: "completed", colony_id: "sw_a" } } });
+      await flushMicrotasks(40);
+
+      expect(harness.hiddenPanels).toHaveLength(0);
+      expect(panel.enabled("ses_reenter_rpc")).toBe(true);
+      expect(JSON.stringify(panel.render({ Handler: (fn: (...args: unknown[]) => unknown) => fn }))).toContain("Colony B");
+      expect(harness.titlebarItems[0]!.show()).toBeDefined();
+      expect(harness.toasts.some((toast) =>
+        typeof toast === "object" && toast !== null &&
+        (toast as { title?: string }).title === "Exited Colony mode",
+      )).toBe(false);
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
   for (const [name, completeResponse] of [
     ["transport failure", { ok: false, status: 503, error: "rpc.unavailable" }],
     [

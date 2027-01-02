@@ -69,7 +69,7 @@ function makeDeps(options: StubOptions = {}) {
   });
   const latestPost = makePost({ author_name: "worker" });
   const dbStub = {
-    getColony: () => ({ id: "sw1", status: "running" }),
+    getColony: () => ({ id: "sw1", status: "running", init_state: "ready" }),
     getMemberById: (id: string) => (id === coord.id ? coord : worker),
     getMemberChannels: () => ["main"],
     getMemberByName: (_colonyId: string, name: string) => (name === coord.name ? coord : worker),
@@ -202,7 +202,7 @@ describe("verification requests are serialized per colony", () => {
     const addedPosts: Array<{ body: string; colony_seq: number }> = [];
 
     const dbStub = {
-      getColony: () => ({ id: "sw1", status: "running" }),
+      getColony: () => ({ id: "sw1", status: "running", init_state: "ready" }),
       getMemberById: (id: string) => (id === coord.id ? coord : verifier),
       getMemberByName: (_colonyId: string, name: string) =>
         name === coord.name ? coord : name === verifier.name ? verifier : undefined,
@@ -267,7 +267,7 @@ describe("verification requests are serialized per colony", () => {
     });
     const recordedMentions: string[][] = [];
     const dbStub = {
-      getColony: () => ({ id: "sw1", status: "running" }),
+      getColony: () => ({ id: "sw1", status: "running", init_state: "ready" }),
       getChannel: () => ({ id: "ch_main", colony_id: "sw1", name: "main", archived: 0 }),
       getMemberByName: (_colonyId: string, name: string) =>
         name === coord.name ? coord : name === worker.name ? worker : undefined,
@@ -366,7 +366,7 @@ describe("Bug #7: automatic verifier cannot cite a handoff it cannot read", () =
     const spawnCalls: Array<{ name: string; brief: string; channels?: string[] }> = [];
 
     const dbStub = {
-      getColony: () => ({ id: "sw1", status: "running" }),
+      getColony: () => ({ id: "sw1", status: "running", init_state: "ready" }),
       getMemberById: (id: string) => members.find((m) => m.id === id),
       getMemberByName: (_colonyId: string, name: string) => members.find((m) => m.name === name),
       getMemberChannels: (_colonyId: string, memberId: string) =>
@@ -720,7 +720,7 @@ describe("Bug #30 monitor stall wake targeting", () => {
     const findMember = (id: string) => members.find((m) => m.id === id);
 
     const dbStub = {
-      getColony: () => ({ id: "sw1", status: "running" }),
+      getColony: () => ({ id: "sw1", status: "running", init_state: "ready" }),
       getMemberById: (id: string) => findMember(id),
       getMemberByName: (_colonyId: string, name: string) => members.find((m) => m.name === name),
       getMemberChannels: () => currentVerifierChannels,

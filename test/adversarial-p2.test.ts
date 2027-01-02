@@ -91,6 +91,8 @@ describe("Adversarial Audit P2 Hardening Regressions", () => {
       coordinatorSessionId: "sess-1",
       workspaceDir: dir,
     });
+    // s1 must be monitored (and hang) for this regression; mark its init ready.
+    db.markColonyInitializationReady(s1.colony.id, s1.coordinator.id);
     const staleAt = Date.now() - 60_000;
     const s2Id = "sw_healthy_2";
     sqlite

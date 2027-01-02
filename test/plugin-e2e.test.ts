@@ -18,6 +18,8 @@ async function seedOrphanColony(
     coordinatorSessionId: "sess_orphan",
     workspaceDir: repoDir,
   });
+  // Fixture represents a colony whose initialization completed before it went orphaned.
+  seeded.markColonyInitializationReady(created.colony.id, created.coordinator.id);
   if (opts.coordinatorState && opts.coordinatorState !== "working") {
     seeded.setMemberState(created.coordinator.id, opts.coordinatorState);
   }
