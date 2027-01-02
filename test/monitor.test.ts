@@ -21,6 +21,7 @@ function makeColony(overrides: Partial<ColonyRow> = {}): ColonyRow {
     title: "Monitor Colony",
     objective: "Nudge bookkeeping",
     status: "running",
+    init_state: "ready",
     owner_pid: process.pid,
     created_at: staleAt,
     updated_at: staleAt,
@@ -1118,12 +1119,13 @@ describe("phase 3C monitor refinements", () => {
     const db = new BoardDB(sqlite, dir);
 
     try {
-      const { colony } = db.createColonyWithCoordinator({
+      const { colony, coordinator } = db.createColonyWithCoordinator({
         title: "Channel Stall",
         objective: "Detect unread channel traffic",
         coordinatorSessionId: "sess_ch_coord",
         workspaceDir: dir,
       });
+      db.markColonyInitializationReady(colony.id, coordinator.id);
 
       db.createChannel(colony.id, "backend", "Backend sync", "coordinator");
       db.createChannel(colony.id, "old", "Archived", "coordinator");
@@ -1189,7 +1191,7 @@ describe("phase 3C monitor refinements", () => {
       expect(detected?.waitingSubscribers).toEqual(["api"]);
 
       // Also verify startStallMonitor reports #backend and @api
-      const staleColony = { ...colony, created_at: staleAt, updated_at: staleAt };
+      const staleColony = { ...db.getColony(colony.id)!, created_at: staleAt, updated_at: staleAt };
       const staleLatest = { ...latest, created_at: staleAt };
       const staleWindowPosts = windowPosts.map((p) => ({ ...p, created_at: staleAt }));
       const nudges: string[] = [];

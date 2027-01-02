@@ -11,6 +11,15 @@ import type { ColonyChangedEvent, UninstallCategoryId, UninstallResult, Uninstal
 import type { MemberRole, ModelSelection, PendingKillCleanupEntry } from "../types.js";
 import { buildUninstallPlan, executeUninstallPlan } from "./uninstall.js";
 import { cleanupMemberWorkspace } from "../workspace/workspace.js";
+import {
+  createStandaloneSessionLifecycleContext,
+  isSessionLifecycleSupersededError,
+  isSessionLifecycleTimeoutError,
+  markSessionLifecycleFault,
+  SessionLifecycleSupersededError,
+  type SessionHostCall,
+  type SessionLifecycleContext,
+} from "../runtime/session-lifecycle.js";
 
 type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0];
 
@@ -60,6 +69,13 @@ export interface RpcHandlerDeps {
   waitForQuiesce: (sessionId: string, timeoutMs?: number) => Promise<boolean>;
   pendingKillCleanup: Map<string, PendingKillCleanupEntry>;
   drainInflightPromptDispatches?: (colonyId: string) => Promise<void>;
+  withSessionLifecycleLock?: <T>(
+    sessionId: string,
+    fn: (lifecycle: SessionLifecycleContext) => Promise<T>,
+    opts?: { allowLiveTakeover?: boolean },
+  ) => Promise<T>;
+  reconcileSessionHostState?: (sessionId: string) => Promise<void>;
+  hostCall?: SessionHostCall;
   switchMemberModelInPlace: (
     colonyId: string,
     memberName: string,
@@ -73,7 +89,11 @@ export interface RpcHandlerDeps {
     rerun: boolean;
   }>;
   beforeUninstallRuntimeDataDelete: () => Promise<void>;
-  restoreCoordinatorSessionModel?: (sessionId: string) => Promise<void>;
+  restoreCoordinatorSessionModel?: (
+    sessionId: string,
+    colonyId?: string,
+    lifecycle?: SessionLifecycleContext,
+  ) => Promise<void>;
   markSessionColonyExited?: (sessionId: string, colonyId: string) => void;
   isSessionColonyExited?: (sessionId: string, colonyId: string) => boolean;
 }
@@ -91,6 +111,39 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         previewItems: Record<string, { kind: string; contentHash?: string }>;
       }
     | undefined;
+
+  // Colony identity fence for session-level exit side effects: the session
+  // may have exited colony A and re-entered a newer colony B before a delayed
+  // exit/finalization for A reaches its session cleanup. Only apply session
+  // mutations (permissions, model restore, exit marker, session_exited event)
+  // while the session's membership still belongs to this colony.
+  const sessionOwnsColony = (sessionId: string, colonyId: string): boolean => {
+    const active = db.getActiveMemberBySession(sessionId);
+    if (active) return active.colony_id === colonyId;
+    const latest = db.getLatestMemberBySession(sessionId);
+    return !latest || latest.colony_id === colonyId;
+  };
+  const hostCall: SessionHostCall =
+    deps.hostCall ?? ((_operation, call) => call(new AbortController().signal));
+  // A rejected/timed-out permissions-clear mutation leaves desired=[] while
+  // the host may still carry coordinator permissions. Mark the session dirty
+  // (fail closed) so restart/lazy recovery re-applies the verified clear.
+  const markDirtyOnPermissionsClearFailure = (sessionId: string, err: unknown) => {
+    if (isSessionLifecycleSupersededError(err)) return;
+    try {
+      db.markSessionLifecycleDirtyOrRetry(sessionId);
+    } catch {
+      // Pending registry still fails closed.
+    }
+  };
+  const withSessionLock = <T>(
+    sessionId: string,
+    fn: (lifecycle: SessionLifecycleContext) => Promise<T>,
+    opts?: { allowLiveTakeover?: boolean },
+  ): Promise<T> =>
+    deps.withSessionLifecycleLock
+      ? deps.withSessionLifecycleLock(sessionId, fn, opts)
+      : fn(createStandaloneSessionLifecycleContext(sessionId, hostCall));
 
   const uninstallRejected = (error: string): UninstallResult => ({
     ok: false,
@@ -274,26 +327,63 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
       }
 
       let colony = colonyId ? db.getColony(colonyId) : undefined;
-      if (!colony && exitSession && sessionId) {
+      // Session-membership resolution is only for empty-ID exit requests
+      // (e.g. /colony stop). An explicitly-targeted colony ID that no longer
+      // exists must never resolve to whichever colony the session currently
+      // belongs to.
+      if (!colony && !colonyId && exitSession && sessionId) {
         const member = db.getActiveMemberBySession(sessionId) ?? db.getLatestMemberBySession(sessionId);
         if (member) {
           colony = db.getColony(member.colony_id);
         }
       }
       if (!colony) {
-        if (exitSession && sessionId) {
-          deps.markSessionColonyExited?.(sessionId, "*");
+        if (!colonyId && exitSession && sessionId) {
+          let exited: boolean;
           try {
-            await ctx.session.update({ sessionID: sessionId, permissions: [] });
-          } catch {
-            // Ignore if session update unsupported
+            exited = await withSessionLock(sessionId, async (lifecycle) => {
+              // Serialized with coordinator initialization: a replacement
+              // colony may have claimed this session before we get the lock.
+              if (db.getActiveMemberBySession(sessionId)) return false;
+              if (!lifecycle.setDesired({ colonyId: null, permissions: [], model: null })) {
+                throw new SessionLifecycleSupersededError(sessionId, "session exit cleanup");
+              }
+              // Host update, model restore, and any reconciliation/DB failures
+              // must propagate as failures (only a true superseded outcome is
+              // converted to a benign result below).
+              try {
+                await lifecycle.mutate("session.update", (signal) =>
+                  ctx.session.update({ sessionID: sessionId, permissions: [] }, { signal }),
+                );
+              } catch (clearErr) {
+                markDirtyOnPermissionsClearFailure(sessionId, clearErr);
+                throw clearErr;
+              }
+              const latestForRestore = db.getLatestMemberBySession(sessionId);
+              await deps.restoreCoordinatorSessionModel?.(sessionId, latestForRestore?.colony_id, lifecycle);
+              if (db.getSessionLifecycleState(sessionId)?.host_state_dirty) {
+                await lifecycle.reconcile();
+              }
+              lifecycle.assertCurrent("session exit event");
+              // Exit marker only after every host/desired step succeeded.
+              deps.markSessionColonyExited?.(sessionId, "*");
+              deps.emitColonyChanged({ colonyId: "", reason: "session_exited", handle: sessionId, summary });
+              return true;
+            });
+          } catch (err) {
+            if (isSessionLifecycleTimeoutError(err)) {
+              return { ok: false, error: err.message };
+            }
+            if (isSessionLifecycleSupersededError(err)) {
+              // A replacement lifecycle operation superseded this cleanup;
+              // its state was reconciled and must not be reported as an error.
+              return { ok: true, status: "exited" };
+            }
+            return { ok: false, error: err instanceof Error ? err.message : String(err) };
           }
-          try {
-            await deps.restoreCoordinatorSessionModel?.(sessionId);
-          } catch {
-            // Best-effort model restore
+          if (!exited) {
+            return { ok: false, error: "A colony is active in this session; complete it instead." };
           }
-          deps.emitColonyChanged({ colonyId: "", reason: "session_exited", handle: sessionId, summary });
           return { ok: true, status: "exited" };
         }
         return { ok: false, error: `Colony '${colonyId}' not found.` };
@@ -308,27 +398,64 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         if (!coordMember || coordMember.session_id !== callerSessionId) {
           return { ok: false, error: "Only @coordinator may complete the colony." };
         }
-        if (sessionId) {
-          deps.markSessionColonyExited?.(sessionId, colony.id);
+        // Delayed exit for an already-terminal colony A arriving after the
+        // session re-entered a new colony B: A is already ended, so report
+        // that without stripping B's permissions/model or emitting an exit
+        // event that belongs to the old colony. The whole cleanup runs under
+        // the session lifecycle lock (including host awaits) and re-checks
+        // ownership inside it, so it can neither interleave with B's
+        // initialization nor act on a stale ownership decision.
+        if (!sessionOwnsColony(sessionId, colony.id)) {
+          return { ok: true, colony_id: colony.id, status: colony.status };
         }
-        if (coordSessionId) {
-          try {
-            await ctx.session.update({ sessionID: coordSessionId, permissions: [] });
-          } catch {
-            // Ignore if session update unsupported
+        try {
+          await withSessionLock(sessionId, async (lifecycle) => {
+            if (!sessionOwnsColony(sessionId, colony.id)) return;
+            if (!lifecycle.setDesired({ colonyId: null, permissions: [], model: null })) {
+              throw new SessionLifecycleSupersededError(sessionId, "session exit cleanup");
+            }
+            if (coordSessionId) {
+              try {
+                await lifecycle.mutate("session.update", (signal) =>
+                  ctx.session.update({ sessionID: coordSessionId, permissions: [] }, { signal }),
+                );
+              } catch (clearErr) {
+                markDirtyOnPermissionsClearFailure(coordSessionId, clearErr);
+                throw clearErr;
+              }
+              await deps.restoreCoordinatorSessionModel?.(coordSessionId, colony.id, lifecycle);
+              if (db.getSessionLifecycleState(coordSessionId)?.host_state_dirty) {
+                await lifecycle.reconcile();
+              }
+            }
+            lifecycle.assertCurrent("session exit event");
+            // Exit marker only after every host/desired step succeeded.
+            if (sessionId) {
+              deps.markSessionColonyExited?.(sessionId, colony.id);
+            }
+            deps.emitColonyChanged({
+              colonyId: colony.id,
+              reason: "session_exited",
+              handle: sessionId ?? coordSessionId,
+              summary,
+            });
+          });
+        } catch (err) {
+          if (isSessionLifecycleTimeoutError(err)) {
+            return { ok: false, error: err.message, colony_id: colony.id, status: colony.status };
           }
-          try {
-            await deps.restoreCoordinatorSessionModel?.(coordSessionId);
-          } catch {
-            // Best-effort model restore
+          if (isSessionLifecycleSupersededError(err)) {
+            // Terminal colony A's delayed exit was superseded by a newer
+            // lifecycle operation; successor state was reconciled.
+            return { ok: true, colony_id: colony.id, status: colony.status };
           }
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+            colony_id: colony.id,
+            status: colony.status,
+          };
         }
-        deps.emitColonyChanged({
-          colonyId: colony.id,
-          reason: "session_exited",
-          handle: sessionId ?? coordSessionId,
-          summary,
-        });
         return { ok: true, colony_id: colony.id, status: colony.status };
       }
 
@@ -598,33 +725,73 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
             recordFailure(`cleanupMemberWorkspace(${m.name})`, err);
           }
         }
-        if (terminalEstablished && coordSessionId) {
+        // Session-level exit cleanup is serialized with coordinator
+        // initialization and ownership is re-checked inside the lock:
+        // teardown awaits host cleanup, so the session could have moved on
+        // to a newer colony by the time this runs. Never overwrite a
+        // replacement colony's permissions/model or emit an exit event for it.
+        if (terminalEstablished) {
           try {
-            await ctx.session.update({ sessionID: coordSessionId, permissions: [] });
-          } catch {
-            // Ignore if session update unsupported
-          }
-          try {
-            await deps.restoreCoordinatorSessionModel?.(coordSessionId);
-          } catch {
-            // Best-effort model restore
-          }
-        }
-        if (terminalEstablished && exitSession && sessionId) {
-          deps.markSessionColonyExited?.(sessionId, colony.id);
-        }
-        try {
-          if (terminalEstablished) deps.emitColonyChanged({ colonyId: colony.id, reason: "colony_completed", summary });
-          if (terminalEstablished && exitSession) {
-            deps.emitColonyChanged({
-              colonyId: colony.id,
-              reason: "session_exited",
-              handle: sessionId ?? coordSessionId,
-              summary,
+            await withSessionLock(coordSessionId, async (lifecycle) => {
+              const ownsSession = sessionOwnsColony(coordSessionId, colony.id);
+              try {
+                deps.emitColonyChanged({ colonyId: colony.id, reason: "colony_completed", summary });
+              } catch (err) {
+                recordFailure("emitColonyChanged", err);
+              }
+              if (ownsSession) {
+                if (!lifecycle.setDesired({ colonyId: null, permissions: [], model: null })) {
+                  throw new SessionLifecycleSupersededError(coordSessionId, "session completion cleanup");
+                }
+                // Reconciliation/DB/host failures propagate to the outer
+                // cleanup catch which records a partial-failure result.
+                try {
+                  await lifecycle.mutate("session.update", (signal) =>
+                    ctx.session.update({ sessionID: coordSessionId, permissions: [] }, { signal }),
+                  );
+                } catch (clearErr) {
+                  markDirtyOnPermissionsClearFailure(coordSessionId, clearErr);
+                  throw clearErr;
+                }
+                await deps.restoreCoordinatorSessionModel?.(coordSessionId, colony.id, lifecycle);
+                if (db.getSessionLifecycleState(coordSessionId)?.host_state_dirty) {
+                  await lifecycle.reconcile();
+                }
+                if (exitSession && sessionId) {
+                  // Supersession/DB fence BEFORE the exit marker: a lifecycle
+                  // fault here must never leave the session marked exited.
+                  lifecycle.assertCurrent("session exit event");
+                  deps.markSessionColonyExited?.(sessionId, colony.id);
+                  try {
+                    deps.emitColonyChanged({
+                      colonyId: colony.id,
+                      reason: "session_exited",
+                      handle: sessionId ?? coordSessionId,
+                      summary,
+                    });
+                  } catch (err) {
+                    recordFailure("emitColonyChanged", err);
+                  }
+                }
+              }
             });
+            if (exitSession && sessionId && sessionId !== coordSessionId) {
+              await withSessionLock(sessionId, async () => {
+                if (!sessionOwnsColony(sessionId, colony.id)) return;
+                deps.markSessionColonyExited?.(sessionId, colony.id);
+                deps.emitColonyChanged({
+                  colonyId: colony.id,
+                  reason: "session_exited",
+                  handle: sessionId,
+                  summary,
+                });
+              });
+            }
+          } catch (err) {
+            if (!isSessionLifecycleSupersededError(err)) {
+              recordFailure("sessionExitCleanup", err);
+            }
           }
-        } catch (err) {
-          recordFailure("emitColonyChanged", err);
         }
       }
 
@@ -983,16 +1150,125 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
         Boolean(sessionIdArg) &&
         (!sessionMember || sessionMember.role === "coordinator");
       if (shouldSwitchFocusedSession && sessionIdArg) {
-        await ctx.session
-          .switchModel({
-            sessionID: sessionIdArg,
-            model: {
-              providerID: resolved.providerID,
-              id: resolved.id,
-              ...(resolved.variant ? { variant: resolved.variant } : {}),
+        // Fenced host model switch: serialized with coordinator init/cleanup
+        // via the session lifecycle lock/lease (waits for live holders instead
+        // of superseding them). Re-validates inside the lock that no live
+        // coordinator membership appeared meanwhile.
+        let pendingFocusedModelCompensation:
+          | { sessionId: string; desiredError?: unknown }
+          | undefined;
+        try {
+          await withSessionLock(
+            sessionIdArg,
+            async (lifecycle) => {
+              const activeNow = db.getActiveMemberBySession(sessionIdArg);
+              // Historical membership is used ONLY for the non-coordinator
+              // role guard. A completed/interrupted colony's killed
+              // coordinator must not trigger the active-colony readiness gate
+              // (there is no active colony to be ready).
+              const latestOrActive = activeNow ?? db.getLatestMemberBySession(sessionIdArg);
+              if (latestOrActive && latestOrActive.role !== "coordinator") return;
+              if (activeNow) {
+                // Readiness gate for a coordinator still attached to an active
+                // colony: never switch models on a pending/failed/not-running
+                // colony.
+                const readiness = db.getColonyDispatchReadiness(activeNow.colony_id);
+                if (
+                  !readiness.ready &&
+                  !(readiness.rawInitState === "ready" && readiness.reason === "host_dirty")
+                ) {
+                  throw new Error(
+                    `[COLONY] Colony '${activeNow.colony_id}' is not ready (${readiness.reason}); refusing model switch.`,
+                  );
+                }
+              }
+              const liveCoordinatorExists = db
+                .getActiveColonies()
+                .some((c) => db.listMembers(c.id, false).some((m) => m.role === "coordinator"));
+              if (liveCoordinatorExists) return;
+              await lifecycle.mutate("session.switchModel", (signal) =>
+                ctx.session.switchModel(
+                  {
+                    sessionID: sessionIdArg,
+                    model: {
+                      providerID: resolved.providerID,
+                      id: resolved.id,
+                      ...(resolved.variant ? { variant: resolved.variant } : {}),
+                    },
+                  },
+                  { signal },
+                ),
+              );
+              // Persist the user's chosen focused (pre-colony) model in the
+              // durable desired snapshot under the same fenced lease so later
+              // reconciliation preserves it. Existing desired permissions/
+              // colony membership are preserved; an absent/uninitialized
+              // snapshot defaults to the exited target (permissions []).
+              const desiredNow = lifecycle.getDesired();
+              const desiredPermissions =
+                desiredNow && desiredNow.permissions !== null ? desiredNow.permissions : [];
+              let desiredSet = false;
+              let desiredError: unknown;
+              try {
+                desiredSet = lifecycle.setDesired({
+                  colonyId: desiredNow?.colonyId ?? null,
+                  permissions: desiredPermissions,
+                  model: {
+                    providerID: resolved.providerID,
+                    id: resolved.id,
+                    ...(resolved.variant ? { variant: resolved.variant } : {}),
+                  },
+                });
+              } catch (err) {
+                desiredError = err;
+                desiredSet = false;
+              }
+              if (!desiredSet) {
+                // The host model already switched but the durable desired
+                // snapshot did not commit (lease lost / DB fault). Fail closed
+                // now and compensate under a fresh lease AFTER releasing this
+                // lock; never surface a benign superseded/ok outcome before the
+                // host is reconciled to the current desired state.
+                try {
+                  db.markSessionLifecycleDirtyOrRetry(sessionIdArg);
+                } catch {
+                  // Pending registry still fails closed.
+                }
+                pendingFocusedModelCompensation = { sessionId: sessionIdArg, desiredError };
+                return;
+              }
             },
-          })
-          .catch(() => {});
+            { allowLiveTakeover: false },
+          );
+          if (pendingFocusedModelCompensation) {
+            if (!deps.reconcileSessionHostState) {
+              throw pendingFocusedModelCompensation.desiredError !== undefined
+                ? pendingFocusedModelCompensation.desiredError
+                : markSessionLifecycleFault(
+                    new Error(
+                      `[COLONY] Focused model switch for session '${sessionIdArg}' could not be compensated: host-state reconciliation is unavailable.`,
+                    ),
+                  );
+            }
+            try {
+              await deps.reconcileSessionHostState(pendingFocusedModelCompensation.sessionId);
+            } catch (compensationErr) {
+              // Compensation failure stays fail-closed (dirty remains) and
+              // surfaces as a fault, never a benign superseded/ok outcome.
+              throw markSessionLifecycleFault(compensationErr);
+            }
+            if (pendingFocusedModelCompensation.desiredError !== undefined) {
+              throw pendingFocusedModelCompensation.desiredError;
+            }
+            throw new SessionLifecycleSupersededError(sessionIdArg, "focused model switch desired update");
+          }
+        } catch (err) {
+          // Only a true superseded-after-reconcile outcome is benign here;
+          // timeouts, reconciliation/DB faults and host failures surface.
+          if (!isSessionLifecycleSupersededError(err)) {
+            switchErrors.push(`focused session: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
       }
 
       deps.emitColonyChanged({
@@ -1041,11 +1317,19 @@ export function createRpcHandlers(deps: RpcHandlerDeps): Record<string, (args?: 
       if (typeof args?.enabled !== "boolean") {
         throw new Error("enabled must be a boolean");
       }
-      const next = await setAutoAllowShell(args.enabled);
-      return {
-        ok: true,
-        autoAllowShell: typeof next === "boolean" ? next : getAutoAllowShell(),
-      };
+      try {
+        const next = await setAutoAllowShell(args.enabled);
+        return {
+          ok: true,
+          autoAllowShell: typeof next === "boolean" ? next : getAutoAllowShell(),
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          autoAllowShell: getAutoAllowShell(),
+        };
+      }
     },
     setAutoSpawnMonitor: async (args?: Record<string, unknown>) => {
       if (typeof args?.enabled !== "boolean") {

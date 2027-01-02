@@ -1,4 +1,4 @@
-import type { ColonyBoardDB } from "../storage/db.js";
+import { isColonyDispatchReadyFor, type ColonyBoardDB } from "../storage/db.js";
 import {
   checkPendingWakePosts,
   filterKnownMentions,
@@ -32,8 +32,18 @@ export interface WakeControllerDeps {
   db: ColonyBoardDB;
   getAutoSpawnVerifier: () => boolean;
   waiters: Map<string, WaiterEntry>;
-  promptSession: (args: { sessionID: string; text: string; delivery?: "queue" }) => Promise<unknown>;
+  promptSession: (
+    args: { sessionID: string; text: string; delivery?: "queue" },
+    colonyId: string,
+  ) => Promise<unknown>;
   emitColonyChanged: (event: ColonyChangedEvent) => void;
+  isRuntimeActive?: () => boolean;
+  /**
+   * Lazy colony-wide recovery for dirty member sessions (bounded, fenced per
+   * session). Invoked before a wake dispatch fails closed on a dirty colony so
+   * a dirty worker session can be reconciled and the wake can proceed.
+   */
+  reconcileDirtyMembers?: (colonyId: string) => Promise<void>;
   spawnVerifier: (args: {
     colonyId: string;
     caller: MemberRow;
@@ -78,6 +88,56 @@ export interface WakeController {
 
 export function createWakeController(deps: WakeControllerDeps): WakeController {
   const { db, waiters, emitColonyChanged } = deps;
+  // Single dispatch-readiness predicate (delegates to the authoritative DB
+  // method; legacy fallback only for partial unit-test stubs). Durable ready +
+  // live coordinator + no dirty/unconfirmed host state + running status.
+  const isColonyDispatchReady = (colonyId: string): boolean => {
+    const candidate = db as unknown as { getColonyDispatchReadiness?: (id: string) => { ready: boolean } };
+    if (typeof candidate.getColonyDispatchReadiness === "function") {
+      return candidate.getColonyDispatchReadiness(colonyId).ready;
+    }
+    const legacy = typeof db.getColony === "function" ? db.getColony(colonyId) : null;
+    return isColonyDispatchReadyFor(db, colonyId, legacy);
+  };
+  const isRuntimeActive = (): boolean => {
+    try {
+      return deps.isRuntimeActive ? deps.isRuntimeActive() : true;
+    } catch {
+      return false;
+    }
+  };
+  const ensureDispatchReady = async (colonyId: string): Promise<boolean> => {
+    try {
+      if (isColonyDispatchReady(colonyId)) return true;
+    } catch {
+      return false;
+    }
+    if (!deps.reconcileDirtyMembers) return false;
+    try {
+      await deps.reconcileDirtyMembers(colonyId);
+    } catch {
+      // Fail closed below.
+    }
+    try {
+      return isColonyDispatchReady(colonyId);
+    } catch {
+      return false;
+    }
+  };
+  // Guards post-await continuations of dispatch consumers: a dispatch can be
+  // evicted by completion's bounded drain and settle/reject much later, after
+  // the colony is terminal or the member is killed (or the runtime closed).
+  const isMemberLiveForDispatch = (memberId: string, colonyId: string): boolean => {
+    if (!isRuntimeActive()) return false;
+    try {
+      const colony = db.getColony(colonyId);
+      if (!colony || colony.status !== "running") return false;
+      const fresh = db.getMemberById(memberId);
+      return !!fresh && fresh.state !== "killed" && fresh.state !== "stopped";
+    } catch {
+      return false;
+    }
+  };
   const lastCoordinatorWakeSeq = new Map<string, number>();
   const lastWakeSeq = new Map<string, number>();
   const autoVerifierSpawnAttempts = new Map<string, number>();
@@ -199,8 +259,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     triggerPost: BoardPostRow,
     opts?: { isDoneHandoff?: boolean },
   ): Promise<void> {
-    const colony = db.getColony(member.colony_id);
-    if (!colony || colony.status !== "running") return;
+    if (!(await ensureDispatchReady(member.colony_id))) return;
 
     // If member is parked on colony_wait in-process, resolve its waiter directly
     const waiter = waiters.get(member.id);
@@ -256,6 +315,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     if (!fresh || fresh.state === "killed" || fresh.state === "working" || effectiveWakeSeq >= triggerPost.colony_seq) {
       return;
     }
+    if (!isColonyDispatchReady(fresh.colony_id)) return;
 
     // Medium 7: channel-isolated fallback feed (no cross-channel leaks)
     const isGlobal = fresh.role === "monitor" || fresh.role === "narrator";
@@ -276,17 +336,42 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       `Act on your assignment and report via \`post_message\`.`,
     ].join("\n");
 
+    // Final durable readiness/liveness check BEFORE mutating member state or
+    // advancing wake bookkeeping: a dirty flip between the initial check and
+    // here must leave the member's previous state and wake seq untouched.
+    let dispatchReady = false;
+    try {
+      dispatchReady = isColonyDispatchReady(fresh.colony_id);
+    } catch {
+      dispatchReady = false;
+    }
+    const dispatchMember = db.getMemberById(fresh.id);
+    if (
+      !dispatchReady ||
+      !dispatchMember ||
+      dispatchMember.state === "killed" ||
+      dispatchMember.state === "stopped"
+    ) {
+      return;
+    }
     db.setMemberState(fresh.id, "working");
     emitColonyChanged({ colonyId: fresh.colony_id, reason: "member_state", handle: fresh.name });
     try {
-      await deps.promptSession({
-        sessionID: fresh.session_id,
-        text: promptText,
-        delivery: "queue",
-      });
+      await deps.promptSession(
+        {
+          sessionID: fresh.session_id,
+          text: promptText,
+          delivery: "queue",
+        },
+        fresh.colony_id,
+      );
+      if (!isMemberLiveForDispatch(fresh.id, fresh.colony_id)) return;
       recordWakeSeq(fresh.id, lastSeq);
       db.advanceReadCursor(fresh.id, lastSeq);
     } catch (err) {
+      // Late rejection after eviction/teardown is a no-op: never revive or
+      // emit stale state for a terminal colony or killed member.
+      if (!isMemberLiveForDispatch(fresh.id, fresh.colony_id)) return;
       // Reset state to waiting on prompt failure so member is not stuck in working and can re-deliver
       db.setMemberState(fresh.id, "waiting", {
         error: err instanceof Error ? err.message : String(err),
@@ -301,8 +386,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     if (!fresh || fresh.role === "coordinator" || fresh.state !== "waiting" || fresh.paused_quota === 1 || waiters.has(fresh.id)) {
       return false;
     }
-    const colony = db.getColony(fresh.colony_id);
-    if (!colony || colony.status !== "running") return false;
+    if (!(await ensureDispatchReady(fresh.colony_id))) return false;
     const effectiveWakeSeq = Math.max(fresh.last_read_seq, getLastWakeSeq(fresh.id));
     const pending = checkPendingWakePosts(db, fresh, effectiveWakeSeq, fresh.wake_mode !== "any");
     if (pending.length === 0) return false;
@@ -316,6 +400,9 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     latestPost: BoardPostRow,
     opts?: VerifyRequestOptions,
   ): Promise<"spawned" | "requested" | "in_progress" | "unavailable"> {
+    if (!isColonyDispatchReady(colonyId)) {
+      return "unavailable";
+    }
     if (verificationRequestsInFlight.has(colonyId)) return "in_progress";
     verificationRequestsInFlight.add(colonyId);
     try {
@@ -504,8 +591,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
   // is already acting on the subscribe result) and is not suppressed merely
   // because the historical latest board post happens to be a monitor post.
   async function recheckVerifierAfterSubscribe(colonyId: string): Promise<void> {
-    const colony = db.getColony(colonyId);
-    if (!colony || colony.status !== "running") return;
+    if (!isColonyDispatchReady(colonyId)) return;
     if (!deps.getAutoSpawnVerifier()) return;
     const members = db.listMembers(colonyId, false);
     const coord = members.find((m) => m.role === "coordinator");
@@ -556,8 +642,7 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
   }
 
   async function maybeWakeIdleCoordinator(colonyId: string, triggerPost?: BoardPostRow): Promise<void> {
-    const colony = db.getColony(colonyId);
-    if (!colony || colony.status !== "running") return;
+    if (!(await ensureDispatchReady(colonyId))) return;
 
     const members = db.listMembers(colonyId, false);
     const coord = members.find((m) => m.role === "coordinator");
@@ -628,6 +713,12 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
         });
       }
     }
+
+    // ensureVerifierForCompletedWork above may await a verifier spawn or a
+    // board post; completion can run during that await. Never continue into
+    // a coordinator wake (state change + handoff prompt) for a colony that
+    // is no longer running.
+    if (!isColonyDispatchReady(colonyId)) return;
 
     if (!latestPost) return;
 
@@ -707,9 +798,6 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
 
     const wakeTargetSeq = Math.max(latestPost.colony_seq, highestScannedSeq);
     const prevReadSeq = coord.last_read_seq;
-    lastCoordinatorWakeSeq.set(colonyId, wakeTargetSeq);
-    db.setMemberState(coord.id, "working");
-    emitColonyChanged({ colonyId, reason: "member_state", handle: coord.name });
 
     const completeReady = hasFreshPass && allWorkDone && !anyWorking;
     let blockedHandoff = blockedVerifierHandoffs.get(colonyId);
@@ -745,7 +833,30 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
     // ensureVerifierForCompletedWork attempt before any later wake text.
     if (blockedHandoff) blockedVerifierHandoffs.delete(colonyId);
 
+    // Final durable readiness/liveness check BEFORE mutating coordinator state
+    // (working / wake seq / read cursor): a dirty flip after the earlier check
+    // must leave state and wake seq untouched.
+    let finalReady = false;
+    try {
+      finalReady = isColonyDispatchReady(colonyId);
+    } catch {
+      finalReady = false;
+    }
+    const finalCoord = db.getMemberById(coord.id);
+    const finalCoordLive =
+      !!finalCoord && finalCoord.state !== "killed" && finalCoord.state !== "stopped";
+
     if (coordWaiter) {
+      // Resolve unconditionally even when not ready (aborted) so the waiter is
+      // never orphaned, but never mutate state/wake seq when not ready.
+      if (!finalReady || !finalCoordLive) {
+        waiters.delete(coord.id);
+        coordWaiter.resolve({ posts: [], aborted: true });
+        return;
+      }
+      lastCoordinatorWakeSeq.set(colonyId, wakeTargetSeq);
+      db.setMemberState(coord.id, "working");
+      emitColonyChanged({ colonyId, reason: "member_state", handle: coord.name });
       let posts: BoardPostRow[] = [latestPost];
       // Resolving must be unconditional: if the read cursor or posts query throws,
       // still hand off with the best payload available instead of orphaning the wait.
@@ -769,14 +880,28 @@ export function createWakeController(deps: WakeControllerDeps): WakeController {
       return;
     }
 
+    if (!finalReady || !finalCoordLive) {
+      return;
+    }
+    lastCoordinatorWakeSeq.set(colonyId, wakeTargetSeq);
+    db.setMemberState(coord.id, "working");
+    emitColonyChanged({ colonyId, reason: "member_state", handle: coord.name });
+
     try {
-      await deps.promptSession({
-        sessionID: coord.session_id,
-        text: handoffText,
-        delivery: "queue",
-      });
+      await deps.promptSession(
+        {
+          sessionID: coord.session_id,
+          text: handoffText,
+          delivery: "queue",
+        },
+        colonyId,
+      );
+      if (!isMemberLiveForDispatch(coord.id, colonyId)) return;
       db.advanceReadCursor(coord.id, wakeTargetSeq);
     } catch (err) {
+      // Late rejection after eviction/teardown must not emit stale state or
+      // mutate a terminal colony's coordinator.
+      if (!isMemberLiveForDispatch(coord.id, colonyId)) return;
       lastCoordinatorWakeSeq.set(colonyId, prevCoordinatorWakeSeq);
       db.setMemberState(coord.id, "waiting", {
         error: err instanceof Error ? err.message : String(err),

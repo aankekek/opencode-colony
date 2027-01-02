@@ -9,7 +9,7 @@ import {
 } from "../core/policy.js";
 import { extractTargetPaths, tightenEffect } from "../core/security.js";
 import type { ColonyChangedEvent } from "../bridge/rpc.js";
-import type { ColonyBoardDB } from "../storage/db.js";
+import { isColonyDispatchReadyFor, type ColonyBoardDB } from "../storage/db.js";
 import type { CachedCall, MemberRow, PendingKillCleanupEntry, PluginOptions } from "../types.js";
 import { cleanupMemberWorkspace } from "../workspace/workspace.js";
 
@@ -291,9 +291,21 @@ export async function registerPolicyHooks(
           // Off by default: the plugin must never widen the host's own shell
           // permission unless the user opts in.
           const overrideShell = effectiveOptions.overrideShellAllow ?? false;
+          let colonyReadyForOverride = false;
+          if (action === "shell" && overrideShell) {
+            try {
+              colonyReadyForOverride =
+                typeof db.getColonyDispatchReadiness === "function"
+                  ? db.getColonyDispatchReadiness(member.colony_id).ready
+                  : isColonyDispatchReadyFor(db, member.colony_id, colony);
+            } catch {
+              colonyReadyForOverride = false;
+            }
+          }
           if (
             action === "shell" &&
             overrideShell &&
+            colonyReadyForOverride &&
             event.effect !== "deny" &&
             verdict.decision === "allow" &&
             member.state !== "killed" &&

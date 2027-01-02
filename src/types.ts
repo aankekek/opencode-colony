@@ -4,6 +4,8 @@ export type MemberRole = "coordinator" | "worker" | "verifier" | "monitor" | "na
 export type MemberState = "waiting" | "working" | "stopped" | "killed";
 
 export type ColonyStatus = "running" | "completing" | "completed" | "interrupted";
+/** Durable coordinator-initialization readiness. Only `ready` may be used/dispatched to. */
+export type ColonyInitState = "pending" | "ready" | "failed";
 export type WorkspaceMode = "inherit" | "share" | "branch";
 export type WakeMode = "mentions" | "any";
 export type TrackStatus = "open" | "done";
@@ -79,6 +81,8 @@ export interface PluginOptions {
   maxShardsPerAdd?: number;
   /** Base delay in ms before auto-resuming a quota-paused member (default: 30000). */
   quotaResumeDelayMs?: number;
+  /** Bound in ms for host session calls made while holding the per-session lifecycle lock (default: 5000). */
+  sessionLifecycleTimeoutMs?: number;
   /** Maximum file/directory entries allowed when copying a non-git workspace in "branch" mode (default: 5000). */
   branchCopyMaxEntries?: number;
   /** Maximum total bytes allowed when copying a non-git workspace in "branch" mode (default: 268435456 = 256 MiB). */
@@ -91,6 +95,9 @@ export interface ColonyRow {
   objective: string;
   status: ColonyStatus;
   owner_pid?: number | null;
+  /** Persisted initialization readiness. Missing on legacy rows/stubs means `ready`. */
+  init_state?: ColonyInitState;
+  init_error?: string | null;
   created_at: number;
   updated_at: number;
   last_monitor_nudge_seq: number;

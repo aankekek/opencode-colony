@@ -18,6 +18,14 @@ import type {
 } from "../types.js";
 import type { WaiterEntry } from "./wake.js";
 import { cleanupMemberWorkspace } from "../workspace/workspace.js";
+import {
+  createStandaloneSessionLifecycleContext,
+  isSessionLifecycleSupersededError,
+  isSessionLifecycleTimeoutError,
+  SessionLifecycleSupersededError,
+  type SessionHostCall,
+  type SessionLifecycleContext,
+} from "./session-lifecycle.js";
 
 type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0];
 
@@ -45,11 +53,25 @@ export interface ColonyToolsDeps {
   waiters: Map<string, WaiterEntry>;
   pendingKillCleanup: Map<string, PendingKillCleanupEntry>;
   drainInflightPromptDispatches?: (colonyId: string) => Promise<void>;
+  withSessionLifecycleLock?: <T>(
+    sessionId: string,
+    fn: (lifecycle: SessionLifecycleContext) => Promise<T>,
+    opts?: { allowLiveTakeover?: boolean },
+  ) => Promise<T>;
+  hostCall?: SessionHostCall;
   getBoardUrl: () => string;
   emitColonyChanged: (event: ColonyChangedEvent) => void;
   colonyAddLocks: Map<string, Promise<unknown>>;
   ensureCoordinator: (sessionId: string, title?: string) => Promise<{ colonyId: string; coordinator: MemberRow }>;
-  restoreCoordinatorSessionModel?: (sessionId: string) => Promise<void>;
+  resolveActiveReadyMember?: (
+    sessionId: string,
+    opts?: { allowHistorical?: boolean },
+  ) => Promise<MemberRow | undefined>;
+  restoreCoordinatorSessionModel?: (
+    sessionId: string,
+    colonyId?: string,
+    lifecycle?: SessionLifecycleContext,
+  ) => Promise<void>;
   spawnSingleMember: (args: {
     colonyId: string;
     caller: MemberRow;
@@ -102,6 +124,24 @@ export async function registerColonyTools(
 ): ReturnType<PluginContext["tool"]["transform"]> {
   const { db, waiters, emitColonyChanged } = deps;
   const memberPostTimestamps = new Map<string, number[]>();
+  const hostCall: SessionHostCall =
+    deps.hostCall ?? ((_operation, call) => call(new AbortController().signal));
+  const withSessionLock = <T>(
+    sessionId: string,
+    fn: (lifecycle: SessionLifecycleContext) => Promise<T>,
+  ): Promise<T> =>
+    deps.withSessionLifecycleLock
+      ? deps.withSessionLifecycleLock(sessionId, fn)
+      : fn(createStandaloneSessionLifecycleContext(sessionId, hostCall));
+  // One authoritative readiness resolution per tool entry: durable init state +
+  // active membership, with DB errors propagating (fail closed). Never swallowed.
+  const resolveReadyMember = (
+    sessionId: string,
+    opts?: { allowHistorical?: boolean },
+  ): Promise<MemberRow | undefined> =>
+    deps.resolveActiveReadyMember
+      ? deps.resolveActiveReadyMember(sessionId, opts)
+      : Promise.resolve(opts?.allowHistorical ? db.getLatestMemberBySession(sessionId) : db.getActiveMemberBySession(sessionId));
 
   return ctx.tool.transform((tools) => {
     tools.add({
@@ -169,8 +209,26 @@ export async function registerColonyTools(
         if (action === "title") {
           const title = String(input.title ?? "").trim();
           if (!title) return toolJson({ ok: false, error: "title is required." });
-          const { colonyId, coordinator } = await deps.ensureCoordinator(toolCtx.sessionID, title);
-          const caller = db.getActiveMemberBySession(toolCtx.sessionID) ?? coordinator;
+          let ensured: { colonyId: string; coordinator: MemberRow };
+          try {
+            ensured = await deps.ensureCoordinator(toolCtx.sessionID, title);
+          } catch (err) {
+            return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
+          }
+          const { colonyId, coordinator } = ensured;
+          // ensureCoordinator resolved readiness; re-verify the colony-level
+          // dispatch readiness immediately before mutating (zero mutations when
+          // dirty/unreconciled).
+          const titleReadiness = db.getColonyDispatchReadiness(colonyId);
+          if (!titleReadiness.ready) {
+            return toolJson({
+              ok: false,
+              error:
+                `[COLONY] Colony '${colonyId}' is not ready (${titleReadiness.reason}); ` +
+                "refusing to change the title until host state is reconciled.",
+            });
+          }
+          const caller = coordinator;
           if (caller.role !== "coordinator") {
             return toolJson({ ok: false, error: "Only @coordinator may change the colony title." });
           }
@@ -195,8 +253,26 @@ export async function registerColonyTools(
           if (units.length === 0) {
             return toolJson({ ok: false, error: "tasks must be a non-empty array of unit labels for action:'plan'." });
           }
-          const { colonyId, coordinator } = await deps.ensureCoordinator(toolCtx.sessionID);
-          const caller = db.getActiveMemberBySession(toolCtx.sessionID) ?? coordinator;
+          let ensured: { colonyId: string; coordinator: MemberRow };
+          try {
+            ensured = await deps.ensureCoordinator(toolCtx.sessionID);
+          } catch (err) {
+            return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
+          }
+          const { colonyId, coordinator } = ensured;
+          // ensureCoordinator resolved readiness; re-verify colony-level
+          // dispatch readiness before recording/posting the plan (zero
+          // mutations/posts when dirty/unreconciled).
+          const planReadiness = db.getColonyDispatchReadiness(colonyId);
+          if (!planReadiness.ready) {
+            return toolJson({
+              ok: false,
+              error:
+                `[COLONY] Colony '${colonyId}' is not ready (${planReadiness.reason}); ` +
+                "refusing to record the plan until host state is reconciled.",
+            });
+          }
+          const caller = coordinator;
           if (caller.role !== "coordinator") {
             return toolJson({ ok: false, error: "Only @coordinator may record the colony plan." });
           }
@@ -236,7 +312,12 @@ export async function registerColonyTools(
         }
 
         if (action === "status") {
-          const caller = db.getLatestMemberBySession(toolCtx.sessionID);
+          let caller: MemberRow | undefined;
+          try {
+            caller = await resolveReadyMember(toolCtx.sessionID, { allowHistorical: true });
+          } catch (err) {
+            return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
+          }
           if (!caller) {
             return toolJson({
               ok: true,
@@ -298,16 +379,31 @@ export async function registerColonyTools(
         }
 
         if (action === "add") {
-          const existingCaller = db.getActiveMemberBySession(toolCtx.sessionID);
-          let colonyId: string;
-          let caller: MemberRow;
-          if (existingCaller) {
-            colonyId = existingCaller.colony_id;
-            caller = existingCaller;
-          } else {
-            const ensured = await deps.ensureCoordinator(toolCtx.sessionID);
-            colonyId = ensured.colonyId;
-            caller = db.getActiveMemberBySession(toolCtx.sessionID) ?? ensured.coordinator;
+          // Always resolve through ensureCoordinator: an existing-caller
+          // shortcut alone would let a concurrent add spawn a worker while
+          // the coordinator's mandatory permission installation is still in
+          // flight (or after its init failed and was fenced). ensureCoordinator
+          // returns the shared in-flight promise when init is running and
+          // rejects fail-closed when it failed/rolled back.
+          let ensured: { colonyId: string; coordinator: MemberRow };
+          try {
+            ensured = await deps.ensureCoordinator(toolCtx.sessionID);
+          } catch (err) {
+            return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
+          }
+          // ensureCoordinator already awaited/verified durable readiness and
+          // returned this session's active member (worker or coordinator); no
+          // second independent lookup is performed here.
+          const colonyId = ensured.colonyId;
+          const caller = ensured.coordinator;
+          const addReadiness = db.getColonyDispatchReadiness(colonyId);
+          if (!addReadiness.ready) {
+            return toolJson({
+              ok: false,
+              error:
+                `[COLONY] Colony '${colonyId}' is not ready (${addReadiness.reason}); ` +
+                "refusing to spawn members until host state is reconciled.",
+            });
           }
           if (caller.role !== "coordinator" && caller.role !== "worker") {
             return toolJson({ ok: false, error: "Only @coordinator or a live worker may spawn colony members." });
@@ -695,9 +791,28 @@ export async function registerColonyTools(
           }
         }
 
-        const caller = db.getActiveMemberBySession(toolCtx.sessionID);
-        if (!caller) {
-          return toolJson({ ok: false, error: "Session is not part of an active colony." });
+        let caller: MemberRow | undefined;
+        if (action === "complete") {
+          // Completion is the escape hatch for failed/dirty colonies: resolve
+          // the caller's membership WITHOUT the dispatch-readiness gate, while
+          // preserving the fenced teardown/ownership checks below.
+          try {
+            caller = db.getActiveMemberBySession(toolCtx.sessionID) ?? db.getLatestMemberBySession(toolCtx.sessionID);
+          } catch (err) {
+            return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
+          }
+          if (!caller) {
+            return toolJson({ ok: false, error: "Session is not part of a colony." });
+          }
+        } else {
+          try {
+            caller = await resolveReadyMember(toolCtx.sessionID);
+          } catch (err) {
+            return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
+          }
+          if (!caller) {
+            return toolJson({ ok: false, error: "Session is not part of an active colony." });
+          }
         }
 
         if (action === "model") {
@@ -1235,26 +1350,61 @@ export async function registerColonyTools(
             // transaction; completion event and coordinator exit handling
             // run only when the barrier was established. On failure the
             // coordinator stays live and authorized to retry completion.
+            // Session cleanup is serialized with coordinator initialization
+            // and re-checks ownership inside the lock, so a replacement
+            // colony that started during teardown keeps its permissions/model.
             if (terminalEstablished) {
               try {
-                emitColonyChanged({ colonyId: caller.colony_id, reason: "colony_completed" });
-              } catch (err) {
-                recordFailure("emitColonyChanged", err);
-              }
+                await withSessionLock(caller.session_id, async (lifecycle) => {
+                  const active = db.getActiveMemberBySession(caller.session_id);
+                  const latest = db.getLatestMemberBySession(caller.session_id);
+                  const ownsSession = active
+                    ? active.colony_id === caller.colony_id
+                    : !latest || latest.colony_id === caller.colony_id;
+                  try {
+                    emitColonyChanged({ colonyId: caller.colony_id, reason: "colony_completed" });
+                  } catch (err) {
+                    recordFailure("emitColonyChanged", err);
+                  }
+                  if (!ownsSession) return;
 
-              // SEC-H7: Clear/restore coordinator session permissions
-              try {
-                await ctx.session.update({
-                  sessionID: caller.session_id,
-                  permissions: [],
+                  if (!lifecycle.setDesired({ colonyId: null, permissions: [], model: null })) {
+                    throw new SessionLifecycleSupersededError(caller.session_id, "session completion cleanup");
+                  }
+                  // SEC-H7: Clear/restore coordinator session permissions.
+                  // Reconciliation/DB/host failures propagate to the outer
+                  // catch and are recorded as completion failures. A rejected
+                  // clear leaves desired=[] with host permissions possibly
+                  // leaked, so mark dirty for durable retry/recovery.
+                  try {
+                    await lifecycle.mutate("session.update", (signal) =>
+                      ctx.session.update(
+                        {
+                          sessionID: caller.session_id,
+                          permissions: [],
+                        },
+                        { signal },
+                      ),
+                    );
+                  } catch (clearErr) {
+                    if (!isSessionLifecycleSupersededError(clearErr)) {
+                      try {
+                        db.markSessionLifecycleDirtyOrRetry(caller.session_id);
+                      } catch {
+                        // Pending registry still fails closed.
+                      }
+                    }
+                    throw clearErr;
+                  }
+                  await deps.restoreCoordinatorSessionModel?.(caller.session_id, caller.colony_id, lifecycle);
+                  if (db.getSessionLifecycleState(caller.session_id)?.host_state_dirty) {
+                    await lifecycle.reconcile();
+                  }
                 });
-              } catch {
-                // Ignore if session update unsupported
-              }
-              try {
-                await deps.restoreCoordinatorSessionModel?.(caller.session_id);
-              } catch {
-                // Best-effort model restore
+              } catch (err) {
+                if (!isSessionLifecycleSupersededError(err)) {
+                  recordFailure("sessionExitCleanup", err);
+                }
               }
             }
           }
@@ -1314,7 +1464,12 @@ export async function registerColonyTools(
         if (toolCtx.signal?.aborted) {
           return toolJson({ woken: false, aborted: true, posts: [] });
         }
-        const caller = db.getActiveMemberBySession(toolCtx.sessionID);
+        let caller: MemberRow | undefined;
+        try {
+          caller = await resolveReadyMember(toolCtx.sessionID);
+        } catch (err) {
+          return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
         if (!caller) return toolJson({ ok: false, error: "Session is not an active colony member." });
         if (caller.role === "narrator") {
           return toolJson({
@@ -1443,7 +1598,12 @@ export async function registerColonyTools(
       },
       options: { codemode: false },
       async execute(rawInput, toolCtx) {
-        const caller = db.getLatestMemberBySession(toolCtx.sessionID);
+        let caller: MemberRow | undefined;
+        try {
+          caller = await resolveReadyMember(toolCtx.sessionID, { allowHistorical: true });
+        } catch (err) {
+          return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
         if (!caller) return toolJson({ ok: false, error: "Session is not registered in any colony." });
         const input = (rawInput ?? {}) as {
           since?: number;
@@ -1592,10 +1752,54 @@ export async function registerColonyTools(
       },
       options: { codemode: false },
       async execute(rawInput, toolCtx) {
-        if (toolCtx.signal?.aborted) {
-          return toolJson({ woken: false, aborted: true, posts: [] });
+        const signal = toolCtx.signal;
+        const abortedResult = () => toolJson({ woken: false, aborted: true, posts: [] });
+        if (signal?.aborted) return abortedResult();
+        let caller: MemberRow | undefined;
+        try {
+          if (!signal) {
+            caller = await resolveReadyMember(toolCtx.sessionID);
+          } else {
+            // Abort handling covers the readiness await too: an aborted wait
+            // must settle promptly instead of hanging behind in-flight
+            // coordinator initialization or parking against an already-aborted
+            // signal.
+            const readiness = resolveReadyMember(toolCtx.sessionID).then(
+              (member) => ({ kind: "ready" as const, member }),
+              (error) => ({ kind: "error" as const, error }),
+            );
+            const outcome = await new Promise<
+              | { kind: "ready"; member?: MemberRow }
+              | { kind: "error"; error: unknown }
+              | { kind: "aborted" }
+            >((resolveOutcome) => {
+              let settled = false;
+              const onAbort = () => {
+                if (settled) return;
+                settled = true;
+                resolveOutcome({ kind: "aborted" });
+              };
+              if (signal.aborted) {
+                onAbort();
+                return;
+              }
+              signal.addEventListener("abort", onAbort, { once: true });
+              void readiness.then((res) => {
+                if (settled) return;
+                settled = true;
+                signal.removeEventListener("abort", onAbort);
+                resolveOutcome(res);
+              });
+            });
+            if (outcome.kind === "aborted") return abortedResult();
+            if (outcome.kind === "error") throw outcome.error;
+            caller = outcome.member;
+          }
+        } catch (err) {
+          if (signal?.aborted) return abortedResult();
+          return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err), woken: false, posts: [] });
         }
-        const caller = db.getActiveMemberBySession(toolCtx.sessionID);
+        if (signal?.aborted) return abortedResult();
         if (!caller) return toolJson({ ok: false, error: "Session is not an active colony member." });
         const input = (rawInput ?? {}) as { since?: number; mentions_only?: boolean };
         const mentionsOnly = input.mentions_only ?? true;
@@ -1694,6 +1898,10 @@ export async function registerColonyTools(
           }
         }
 
+        // Re-check immediately before parking: an abort that arrived during
+        // any await above must not mutate member wait state or park a waiter.
+        if (signal?.aborted) return abortedResult();
+
         const prevWaiter = waiters.get(caller.id);
         if (prevWaiter) {
           waiters.delete(caller.id);
@@ -1702,21 +1910,26 @@ export async function registerColonyTools(
 
         const waitPromise = new Promise<{ posts: BoardPostRow[]; aborted?: boolean; handoff?: string }>(
           (resolveWait) => {
+            if (signal?.aborted) {
+              resolveWait({ posts: [], aborted: true });
+              return;
+            }
             const onAbort = () => {
               waiters.delete(caller.id);
               resolveWait({ posts: [], aborted: true });
             };
-            toolCtx.signal?.addEventListener("abort", onAbort, { once: true });
+            signal?.addEventListener("abort", onAbort, { once: true });
             waiters.set(caller.id, {
               sinceSeq,
               mentionsOnly,
               resolve: (res) => {
-                toolCtx.signal?.removeEventListener("abort", onAbort);
+                signal?.removeEventListener("abort", onAbort);
                 resolveWait(res);
               },
             });
           },
         );
+        if (signal?.aborted) return abortedResult();
 
         db.setMemberWait(caller.id, mentionsOnly ? "mentions" : "any", sinceSeq);
         emitColonyChanged({ colonyId: caller.colony_id, reason: "member_state", handle: caller.name });

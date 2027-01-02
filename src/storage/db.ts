@@ -9,6 +9,7 @@ import type {
   MemberRow,
   MemberState,
   ModelSelection,
+  ColonyInitState,
   ColonyRow,
   ColonyStatus,
   ColonyTaskRow,
@@ -35,6 +36,145 @@ import {
 export { openSqliteDatabase, type SqliteDb, type SqliteStmt };
 
 /**
+ * Durable initialization readiness gate. Authorization requires the explicit
+ * durable `ready` state; pending/failed/unknown/missing values all fail closed.
+ * Legacy databases without the column migrate it with DEFAULT 'ready'.
+ */
+export function isColonyReady(colony: { init_state?: string | null } | undefined | null): boolean {
+  return colony?.init_state === "ready";
+}
+
+/**
+ * Dispatch-consumer entry point for the authoritative readiness predicate.
+ * Always delegates to ColonyBoardDB.getColonyDispatchReadiness when present;
+ * the legacy fallback exists only for partial DB stubs in unit tests.
+ */
+export function isColonyDispatchReadyFor(
+  db: { getColonyDispatchReadiness?: (colonyId: string) => ColonyDispatchReadiness } | ColonyBoardDB,
+  colonyId: string,
+  legacyColony?: { status?: string | null; init_state?: string | null } | null,
+): boolean {
+  const candidate = db as { getColonyDispatchReadiness?: (id: string) => ColonyDispatchReadiness };
+  if (typeof candidate.getColonyDispatchReadiness === "function") {
+    return candidate.getColonyDispatchReadiness(colonyId).ready;
+  }
+  return !!legacyColony && legacyColony.status === "running" && isColonyReady(legacyColony);
+}
+
+/**
+ * Typed workspace/session conflict raised by `createColonyWithCoordinator`
+ * when the workspace already has an active colony (or the session already
+ * belongs to one). Only this error may trigger the /colony orphan-reclaim
+ * path; DB/readiness/timeout failures must never be interpreted as a conflict.
+ */
+const PENDING_DIRTY_MARK_RETRY_BASE_MS = 25;
+const PENDING_DIRTY_MARK_RETRY_MAX_MS = 250;
+
+/** Process liveness probe used before handing a speculative lease back. */
+function isProcessAlive(pid: number | null | undefined): boolean {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM means the process exists but belongs to another user.
+    return (err as NodeJS.ErrnoException | undefined)?.code === "EPERM";
+  }
+}
+
+export class WorkspaceConflictError extends Error {
+  readonly code = "COLONY_WORKSPACE_CONFLICT";
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkspaceConflictError";
+  }
+}
+
+export function isWorkspaceConflictError(err: unknown): err is WorkspaceConflictError {
+  if (err instanceof WorkspaceConflictError) return true;
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    (err as { code?: unknown }).code === "COLONY_WORKSPACE_CONFLICT"
+  );
+}
+
+export interface SessionLifecycleLeaseRestore {
+  epoch: number;
+  lease_token: string;
+  lease_pid: number | null;
+  lease_instance: string | null;
+  lease_operation: string | null;
+  lease_colony_id: string | null;
+}
+
+export interface SessionLifecycleLease {
+  sessionId: string;
+  token: string;
+  epoch: number;
+  restore?: SessionLifecycleLeaseRestore;
+}
+
+export interface SessionLifecycleStateRow {
+  session_id: string;
+  epoch: number;
+  next_epoch: number;
+  lease_token: string | null;
+  lease_pid: number | null;
+  lease_instance: string | null;
+  lease_operation: string | null;
+  lease_colony_id: string | null;
+  lease_expires_at: number;
+  desired_colony_id: string | null;
+  desired_permissions_json: string | null;
+  desired_model_json: string | null;
+  desired_version: number;
+  host_state_dirty: number;
+  dirty_version: number;
+  updated_at: number;
+}
+
+export interface SessionLifecycleDesired {
+  colonyId: string | null;
+  permissions: unknown[] | null;
+  model: ModelSelection | null;
+}
+
+export interface ActiveMemberReadinessRow {
+  member: MemberRow;
+  colonyId: string;
+  colonyStatus: ColonyStatus;
+  initState: ColonyInitState;
+  /** Raw durable colonies.init_state mapped to the fail-closed whitelist. */
+  rawInitState: ColonyInitState;
+  /** True while a session's host permissions/model are not confirmed. */
+  hostStateDirty: boolean;
+  ownerPid: number | null;
+  ownerInstance: string | null;
+}
+
+export type ColonyDispatchReadinessReason =
+  | "ok"
+  | "missing"
+  | "not_running"
+  | "init_pending"
+  | "init_failed"
+  | "no_live_coordinator"
+  | "host_dirty";
+
+export interface ColonyDispatchReadiness {
+  ready: boolean;
+  colonyId: string;
+  colony?: ColonyRow;
+  /** Effective readiness state (dirty host state maps to pending). */
+  initState: ColonyInitState;
+  /** Raw durable colonies.init_state (whitelisted, fail-closed). */
+  rawInitState: ColonyInitState;
+  hostStateDirty: boolean;
+  reason: ColonyDispatchReadinessReason;
+}
+
+/**
  * How long a lock owned by a killed member must survive before a claim may
  * reclaim it. `kill` flips the member's state to `killed` *before* its in-flight
  * tool calls finish; releasing the locks that early would let another member
@@ -56,6 +196,19 @@ export interface PendingProvisionRow {
 }
 
 export class ColonyBoardDB {
+  // Per-instance fallback fail-closed registry for sessions whose dirty marker
+  // could not be persisted (e.g. SQLITE_BUSY on the dirty write). Readiness
+  // consumers and lazy/startup recovery consult this so a failed dirty write
+  // can never silently report a session ready; a retry timer persists the
+  // marker as soon as the database is writable again.
+  private pendingSessionLifecycleDirty = new Set<string>();
+  private pendingSessionLifecycleDirtyRetries = new Map<string, ReturnType<typeof setTimeout>>();
+  private pendingSessionLifecycleDirtyAttempts = new Map<string, number>();
+  // Monotonic per-session generation of in-process pending dirty obligations.
+  // Never reset on clear (only cleared on close) so a generation captured by a
+  // reconcile pass can never coincide with a later obligation after reuse.
+  private pendingSessionLifecycleDirtyGenerations = new Map<string, number>();
+
   constructor(
     private db: SqliteDb,
     private dataDir: string,
@@ -64,7 +217,42 @@ export class ColonyBoardDB {
   }
 
   close() {
+    for (const timer of this.pendingSessionLifecycleDirtyRetries.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingSessionLifecycleDirtyRetries.clear();
+    this.pendingSessionLifecycleDirtyAttempts.clear();
+    this.pendingSessionLifecycleDirty.clear();
+    this.pendingSessionLifecycleDirtyGenerations.clear();
     this.db.close();
+  }
+
+  isSessionLifecycleDirtyPending(sessionId: string): boolean {
+    return this.pendingSessionLifecycleDirty.has(sessionId);
+  }
+
+  getSessionLifecycleDirtyPendingGeneration(sessionId: string): number {
+    return this.pendingSessionLifecycleDirtyGenerations.get(sessionId) ?? 0;
+  }
+
+  /**
+   * Retry persisting pending dirty markers. Called from readiness/startup read
+   * paths so a pending fail-closed obligation is retried even after the
+   * background backoff has grown, and a durable marker is written as soon as
+   * SQLite accepts writes. Failures keep the in-process pending registry
+   * fail-closed; the background timer keeps retrying with bounded rate.
+   */
+  flushPendingSessionLifecycleDirtyMarks(): void {
+    if (this.pendingSessionLifecycleDirty.size === 0) return;
+    for (const sessionId of Array.from(this.pendingSessionLifecycleDirty)) {
+      const generation = this.getSessionLifecycleDirtyPendingGeneration(sessionId);
+      try {
+        this.markSessionLifecycleDirty(sessionId);
+        this.clearPendingSessionLifecycleDirty(sessionId, generation);
+      } catch {
+        // Still blocked (SQLITE_BUSY etc.): keep pending fail-closed.
+      }
+    }
   }
 
   getColonyDir(colonyId: string): string {
@@ -104,13 +292,13 @@ export class ColonyBoardDB {
     const result = this.withImmediateTransaction(() => {
       const existingActive = this.getActiveMemberBySession(args.coordinatorSessionId);
       if (existingActive) {
-        throw new Error(
+        throw new WorkspaceConflictError(
           `Session already belongs to active colony '${existingActive.colony_id}' as ${existingActive.name}. Complete it first.`,
         );
       }
       const workspaceActive = this.getActiveColonies();
       if (workspaceActive.length > 0) {
-        throw new Error(
+        throw new WorkspaceConflictError(
           `Workspace already has an active colony '${workspaceActive[0].id}' (${workspaceActive[0].title}). Complete it first with colony{action:"complete"} in its coordinator session or via the Colony Board Complete button.`,
         );
       }
@@ -118,10 +306,13 @@ export class ColonyBoardDB {
       const colonyId = `sw_${randomUUID().slice(0, 8)}`;
       const now = Date.now();
       const pid = process.pid;
+      // Colony row creation alone never implies readiness: it is inserted as
+      // `pending` and only becomes `ready` after the mandatory coordinator
+      // permissions are installed (markColonyInitializationReady).
       this.db
         .prepare(
-          `INSERT INTO colonies (id, title, objective, status, owner_pid, owner_instance, created_at, updated_at, last_monitor_nudge_seq, monitor_nudge_count)
-           VALUES (?, ?, ?, 'running', ?, ?, ?, ?, 0, 0)`,
+          `INSERT INTO colonies (id, title, objective, status, owner_pid, owner_instance, init_state, created_at, updated_at, last_monitor_nudge_seq, monitor_nudge_count)
+           VALUES (?, ?, ?, 'running', ?, ?, 'pending', ?, ?, 0, 0)`,
         )
         .run(colonyId, args.title, args.objective, pid, args.ownerInstance ?? null, now, now);
 
@@ -162,6 +353,52 @@ export class ColonyBoardDB {
 
     this.syncMembersJson(result.colony.id);
     return result;
+  }
+
+  /**
+   * Identity-fenced rollback for a coordinator initialization that failed
+   * after creating its colony row (e.g. model switch / permission update
+   * timed out). Marks the colony interrupted and kills its members only if
+   * this exact freshly created colony is still running, still not ready
+   * (pending or previously failed), with its original coordinator row still
+   * live. A ready colony is never rolled back; a colony already
+   * completed/interrupted, or any successor colony, is never touched.
+   */
+  rollbackIncompleteColonyInitialization(colonyId: string, coordinatorMemberId: string): boolean {
+    const changed = this.withImmediateTransaction(() => {
+      const info = this.db
+        .prepare(
+          `UPDATE colonies
+              SET status = 'interrupted',
+                  init_state = 'failed',
+                  init_error = COALESCE(init_error, 'initialization rolled back'),
+                  updated_at = ?
+           WHERE id = ? AND status = 'running'
+             AND init_state IN ('pending', 'failed')
+             AND EXISTS (
+               SELECT 1 FROM members
+               WHERE id = ? AND colony_id = colonies.id AND role = 'coordinator' AND state != 'killed'
+             )`,
+        )
+        .run(Date.now(), colonyId, coordinatorMemberId);
+      if (info.changes === 0) return false;
+      this.db
+        .prepare(
+          `UPDATE members SET state = 'killed', last_active_at = ?
+           WHERE colony_id = ? AND state != 'killed'`,
+        )
+        .run(Date.now(), colonyId);
+      this.db.prepare(`DELETE FROM file_locks WHERE colony_id = ?`).run(colonyId);
+      this.db
+        .prepare(
+          `UPDATE colony_tasks SET status = 'open', assignee_member_id = NULL, assignee_name = NULL, updated_at = ?
+           WHERE colony_id = ? AND status = 'assigned'`,
+        )
+        .run(Date.now(), colonyId);
+      return true;
+    });
+    if (changed) this.syncMembersJson(colonyId);
+    return changed;
   }
 
   private isPidAlive(pid: number | null | undefined): boolean {
@@ -228,6 +465,13 @@ export class ColonyBoardDB {
           return false;
         }
         const now = Date.now();
+        // Expire this stale colony's session_lifecycle desired snapshots
+        // (identity-fenced by desired_colony_id and by not touching any session
+        // that is an active member of a different live colony) BEFORE startup
+        // dirty reconciliation runs. A coordinator session whose desired state
+        // was expired is marked dirty so its host permissions are cleared only
+        // after a verified reconciliation pass.
+        this.expireSessionLifecycleDesiredForColonyInTx(colony.id, { markCoordinatorDirty: true });
         // RT-H1: Mark members 'killed' so partial index idx_active_member_session no longer blocks reuse
         this.db
           .prepare(
@@ -242,7 +486,19 @@ export class ColonyBoardDB {
              WHERE colony_id = ? AND status = 'assigned'`,
           )
           .run(now, colony.id);
-        this.db.prepare(`UPDATE colonies SET status = 'interrupted', updated_at = ? WHERE id = ?`).run(now, colony.id);
+        // A pending initialization whose owner is gone can never finish: mark
+        // it durably failed alongside the interrupted colony so it is never
+        // left stuck as pending for future consumers.
+        this.db
+          .prepare(
+            `UPDATE colonies
+                SET status = 'interrupted',
+                    init_state = CASE WHEN init_state = 'pending' THEN 'failed' ELSE init_state END,
+                    init_error = CASE WHEN init_state = 'pending' THEN COALESCE(init_error, 'startup reconciliation') ELSE init_error END,
+                    updated_at = ?
+              WHERE id = ?`,
+          )
+          .run(now, colony.id);
         return true;
       });
       if (!transitioned) continue;
@@ -269,7 +525,199 @@ export class ColonyBoardDB {
       }
       stale.push(colony);
     }
+    // Finalize any pending initialization left on an already-terminal colony
+    // (e.g. crash between a rollback status update and the init-state update).
+    try {
+      this.db
+        .prepare(
+          `UPDATE colonies
+              SET init_state = 'failed',
+                  init_error = COALESCE(init_error, 'startup reconciliation'),
+                  updated_at = ?
+            WHERE init_state = 'pending' AND status NOT IN ('running', 'completing')`,
+        )
+        .run(Date.now());
+    } catch (err) {
+      console.warn("[opencode-colony] Failed to finalize stale pending initializations:", err);
+    }
+    // Expire desired snapshots still pointing at terminal/failed colonies left
+    // over from earlier crashes so dirty reconciliation never chases an
+    // ineligible colony forever. Identity-fenced against live successor
+    // membership.
+    try {
+      this.db
+        .prepare(
+          `UPDATE session_lifecycle
+              SET desired_colony_id = NULL,
+                  desired_permissions_json = '[]',
+                  desired_model_json = NULL,
+                  desired_version = desired_version + 1,
+                  updated_at = ?
+            WHERE desired_colony_id IS NOT NULL
+              AND desired_colony_id IN (
+                SELECT id FROM colonies WHERE status != 'running' OR init_state = 'failed'
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM members m
+                JOIN colonies c ON c.id = m.colony_id
+                WHERE m.session_id = session_lifecycle.session_id
+                  AND m.colony_id != session_lifecycle.desired_colony_id
+                  AND m.state NOT IN ('killed', 'stopped')
+                  AND c.status IN ('running', 'completing')
+              )`,
+        )
+        .run(Date.now());
+    } catch (err) {
+      console.warn("[opencode-colony] Failed to expire stale session lifecycle desired state:", err);
+    }
     return stale;
+  }
+
+  private expireSessionLifecycleDesiredForColonyInTx(
+    colonyId: string,
+    opts?: { markCoordinatorDirty?: boolean },
+  ): number {
+    const now = Date.now();
+    if (opts?.markCoordinatorDirty) {
+      this.db
+        .prepare(
+          `UPDATE session_lifecycle
+              SET host_state_dirty = 1, dirty_version = dirty_version + 1, updated_at = ?
+            WHERE desired_colony_id = ?
+              AND session_id IN (
+                SELECT session_id FROM members WHERE colony_id = ? AND role = 'coordinator' AND session_id IS NOT NULL
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM members m
+                JOIN colonies c ON c.id = m.colony_id
+                WHERE m.session_id = session_lifecycle.session_id
+                  AND m.colony_id != ?
+                  AND m.state NOT IN ('killed', 'stopped')
+                  AND c.status IN ('running', 'completing')
+              )`,
+        )
+        .run(now, colonyId, colonyId, colonyId);
+    }
+    const info = this.db
+      .prepare(
+        `UPDATE session_lifecycle
+            SET desired_colony_id = NULL,
+                desired_permissions_json = '[]',
+                desired_model_json = NULL,
+                desired_version = desired_version + 1,
+                updated_at = ?
+          WHERE desired_colony_id = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM members m
+              JOIN colonies c ON c.id = m.colony_id
+              WHERE m.session_id = session_lifecycle.session_id
+                AND m.colony_id != ?
+                AND m.state NOT IN ('killed', 'stopped')
+                AND c.status IN ('running', 'completing')
+            )`,
+      )
+      .run(now, colonyId, colonyId);
+    return info.changes;
+  }
+
+  /**
+   * Expire all session_lifecycle desired snapshots pointing at a colony (used
+   * by orphan reclaim). Identity-fenced against sessions that have since
+   * become active members of another live colony.
+   */
+  expireSessionLifecycleDesiredForColony(
+    colonyId: string,
+    opts?: { markCoordinatorDirty?: boolean },
+  ): number {
+    return this.withImmediateTransaction(() =>
+      this.expireSessionLifecycleDesiredForColonyInTx(colonyId, opts),
+    );
+  }
+
+  /**
+   * Durable readiness transition: pending -> ready only while the colony is
+   * still running and its exact coordinator member is still live. Returns
+   * false when the colony was completed, rolled back, or already failed, so
+   * callers cannot announce/dispatch an initialization that lost the race.
+   */
+  markColonyInitializationReady(
+    colonyId: string,
+    coordinatorMemberId: string,
+    lifecycleLease?: { sessionId: string; token: string; epoch: number },
+  ): boolean {
+    if (lifecycleLease) {
+      // Fenced against cross-process supersession: the ready transition only
+      // commits while this exact session lease/epoch is still current and the
+      // desired host state was recorded for this colony.
+      const info = this.db
+        .prepare(
+          `UPDATE colonies
+              SET init_state = 'ready', init_error = NULL, updated_at = ?
+            WHERE id = ? AND status = 'running' AND init_state = 'pending'
+              AND EXISTS (
+                SELECT 1 FROM members
+                WHERE id = ? AND colony_id = colonies.id AND role = 'coordinator' AND state != 'killed'
+              )
+              AND EXISTS (
+                SELECT 1 FROM session_lifecycle
+                WHERE session_id = ? AND lease_token = ? AND epoch >= ?
+                  AND desired_colony_id = ? AND desired_permissions_json IS NOT NULL
+              )`,
+        )
+        .run(
+          Date.now(),
+          colonyId,
+          coordinatorMemberId,
+          lifecycleLease.sessionId,
+          lifecycleLease.token,
+          lifecycleLease.epoch,
+          colonyId,
+        );
+      return info.changes > 0;
+    }
+    const info = this.db
+      .prepare(
+        `UPDATE colonies
+            SET init_state = 'ready', init_error = NULL, updated_at = ?
+          WHERE id = ? AND status = 'running' AND init_state = 'pending'
+            AND EXISTS (
+              SELECT 1 FROM members
+              WHERE id = ? AND colony_id = colonies.id AND role = 'coordinator' AND state != 'killed'
+            )`,
+      )
+      .run(Date.now(), colonyId, coordinatorMemberId);
+    return info.changes > 0;
+  }
+
+  /**
+   * Persist a failed initialization durably so any live process sharing this
+   * database fails closed on coordinator reuse. Never overwrites a ready state.
+   */
+  markColonyInitializationFailed(
+    colonyId: string,
+    coordinatorMemberId: string | undefined,
+    error?: string,
+  ): boolean {
+    const info = coordinatorMemberId
+      ? this.db
+          .prepare(
+            `UPDATE colonies
+                SET init_state = 'failed', init_error = ?, updated_at = ?
+              WHERE id = ? AND init_state != 'ready'
+                AND EXISTS (
+                  SELECT 1 FROM members
+                  WHERE id = ? AND colony_id = colonies.id AND role = 'coordinator'
+                )`,
+          )
+          .run(error ?? null, Date.now(), colonyId, coordinatorMemberId)
+      : this.db
+          .prepare(
+            `UPDATE colonies
+                SET init_state = 'failed', init_error = ?, updated_at = ?
+              WHERE id = ? AND init_state != 'ready'`,
+          )
+          .run(error ?? null, Date.now(), colonyId);
+    return info.changes > 0;
   }
 
   getColony(colonyId: string): ColonyRow | undefined {
@@ -516,6 +964,578 @@ export class ColonyBoardDB {
          ORDER BY m.rowid DESC LIMIT 1`,
       )
       .get(sessionId) as MemberRow | undefined;
+  }
+
+  private normalizeDurableInitState(raw: unknown): ColonyInitState {
+    // Explicit whitelist: only durable 'ready' authorizes. Unknown/missing
+    // values fail closed as 'failed' (and are never treated as ready).
+    if (raw === "ready") return "ready";
+    if (raw === "pending") return "pending";
+    return "failed";
+  }
+
+  /**
+   * THE authoritative dispatch-readiness predicate for a colony. A colony may
+   * receive any prompt/nudge/dispatch only when ALL hold:
+   *   - it exists and its status is 'running';
+   *   - its durable init_state is exactly 'ready';
+   *   - a live (non-killed/stopped) coordinator membership exists;
+   *   - no live member session has unconfirmed host state (host_state_dirty).
+   * Every dispatch consumer (ensureCoordinator, tool gate, commands, monitor,
+   * wake, quota resume, spawn) routes through this one method. DB errors
+   * propagate so callers fail closed.
+   */
+  getColonyDispatchReadiness(colonyId: string): ColonyDispatchReadiness {
+    // Retry any pending dirty write before reading so the durable marker is
+    // persisted as soon as writes are possible; the pending registry keeps
+    // this read fail-closed even if the retry still fails.
+    this.flushPendingSessionLifecycleDirtyMarks();
+    const colony = this.getColony(colonyId);
+    if (!colony) {
+      return {
+        ready: false,
+        colonyId,
+        initState: "failed",
+        rawInitState: "failed",
+        hostStateDirty: false,
+        reason: "missing",
+      };
+    }
+    const rawInitState = this.normalizeDurableInitState(colony.init_state);
+    const members = this.listMembers(colonyId, true);
+    const liveCoordinator = members.find(
+      (m) => m.role === "coordinator" && m.state !== "killed" && m.state !== "stopped",
+    );
+    let hostStateDirty = false;
+    for (const member of members) {
+      if (member.state === "killed" || member.state === "stopped") continue;
+      if (!member.session_id) continue;
+      if (this.pendingSessionLifecycleDirty.has(member.session_id)) {
+        hostStateDirty = true;
+        break;
+      }
+      const lifecycle = this.getSessionLifecycleState(member.session_id);
+      if (lifecycle?.host_state_dirty) {
+        hostStateDirty = true;
+        break;
+      }
+    }
+    let reason: ColonyDispatchReadinessReason = "ok";
+    let initState: ColonyInitState = rawInitState;
+    if (colony.status !== "running") {
+      reason = "not_running";
+    } else if (rawInitState !== "ready") {
+      reason = rawInitState === "pending" ? "init_pending" : "init_failed";
+      initState = rawInitState === "pending" ? "pending" : "failed";
+    } else if (!liveCoordinator) {
+      reason = "no_live_coordinator";
+    } else if (hostStateDirty) {
+      // While a stale cross-process mutation/reconcile is unconfirmed, the
+      // live host permissions/model are not verified; fail closed as pending.
+      reason = "host_dirty";
+      initState = "pending";
+    }
+    return {
+      ready: reason === "ok",
+      colonyId,
+      colony,
+      initState,
+      rawInitState,
+      hostStateDirty,
+      reason,
+    };
+  }
+
+  isColonyDispatchReady(colonyId: string): boolean {
+    return this.getColonyDispatchReadiness(colonyId).ready;
+  }
+
+  /**
+   * Single authoritative authorization/readiness resolution for a session:
+   * active membership plus the colony dispatch-readiness predicate. Any DB
+   * error from either read propagates (fail closed) — callers cannot catch it
+   * and fall through to a second independent lookup that might succeed.
+   */
+  getActiveMemberReadinessBySession(sessionId: string): ActiveMemberReadinessRow | undefined {
+    const member = this.getActiveMemberBySession(sessionId);
+    if (!member) return undefined;
+    const colony = this.getColony(member.colony_id);
+    if (!colony) {
+      throw new Error(
+        `[COLONY] Active colony '${member.colony_id}' could not be loaded for readiness check.`,
+      );
+    }
+    const readiness = this.getColonyDispatchReadiness(member.colony_id);
+    return {
+      member,
+      colonyId: member.colony_id,
+      colonyStatus: colony.status,
+      initState: readiness.initState,
+      rawInitState: readiness.rawInitState,
+      hostStateDirty: readiness.hostStateDirty,
+      ownerPid: colony.owner_pid ?? null,
+      ownerInstance: (colony as ColonyRow & { owner_instance?: string | null }).owner_instance ?? null,
+    };
+  }
+
+  getSessionLifecycleState(sessionId: string): SessionLifecycleStateRow | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM session_lifecycle WHERE session_id = ?`)
+      .get(sessionId) as SessionLifecycleStateRow | undefined;
+    if (row && this.pendingSessionLifecycleDirty.has(sessionId) && !row.host_state_dirty) {
+      return { ...row, host_state_dirty: 1 };
+    }
+    return row;
+  }
+
+  private ensureSessionLifecycleRow(sessionId: string): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO session_lifecycle
+           (session_id, epoch, lease_expires_at, desired_version, host_state_dirty, updated_at)
+         VALUES (?, 0, 0, 0, 0, ?)`,
+      )
+      .run(sessionId, Date.now());
+  }
+
+  /**
+   * Cross-process per-session lifecycle lease. A live holder keeps exclusive
+   * ownership until it releases or its lease expires; takeover increments the
+   * monotonic fencing epoch, invalidating the previous holder's late writes.
+   */
+  tryAcquireSessionLifecycleLease(args: {
+    sessionId: string;
+    token: string;
+    operation: string;
+    colonyId?: string | null;
+    pid: number;
+    instanceId: string;
+    ttlMs: number;
+    now?: number;
+    /**
+     * Explicit lifecycle operations (a new /colony or exit cleanup) may take
+     * over a still-live lease after their bounded grace wait so a wedged
+     * holder cannot block user intent forever. Reconciliation must never set
+     * this: it always waits for a live heartbeat-renewed holder.
+     */
+    allowLiveTakeover?: boolean;
+  }): SessionLifecycleLease | null {
+    return this.withImmediateTransaction(() => {
+      const now = args.now ?? Date.now();
+      this.ensureSessionLifecycleRow(args.sessionId);
+      const row = this.getSessionLifecycleState(args.sessionId);
+      if (!row) return null;
+      // A live lease (kept fresh by its holder's heartbeat while awaiting
+      // host calls) is NEVER stolen, even by explicit lifecycle operations:
+      // callers wait for the holder to release/expire (bounded, retryable) so
+      // healthy slow operations cannot be superseded mid-flight. `allowLiveTakeover`
+      // is retained for API compatibility only; only an expired lease can be
+      // taken over (incrementing the monotonic fencing epoch).
+      if (row.lease_token && row.lease_token !== args.token && Number(row.lease_expires_at) > now) {
+        return null;
+      }
+      const restore: SessionLifecycleLeaseRestore | undefined =
+        row.lease_token && row.lease_token !== args.token
+          ? {
+              epoch: Number(row.epoch),
+              lease_token: row.lease_token,
+              lease_pid: row.lease_pid,
+              lease_instance: row.lease_instance,
+              lease_operation: row.lease_operation,
+              lease_colony_id: row.lease_colony_id,
+            }
+          : undefined;
+      // Allocate strictly above the persistent high-water mark. The high-water
+      // counter never decreases across speculative hand-backs or restarts, so
+      // an epoch can never be reissued after a takeover.
+      const highWater = Math.max(Number(row.epoch), Number(row.next_epoch ?? 0));
+      const epoch = highWater + 1;
+      const info = this.db
+        .prepare(
+          `UPDATE session_lifecycle
+              SET epoch = ?, next_epoch = ?, lease_token = ?, lease_pid = ?, lease_instance = ?,
+                  lease_operation = ?, lease_colony_id = ?, lease_expires_at = ?, updated_at = ?
+            WHERE session_id = ?`,
+        )
+        .run(
+          epoch,
+          epoch,
+          args.token,
+          args.pid,
+          args.instanceId,
+          args.operation,
+          args.colonyId ?? null,
+          now + Math.max(1, args.ttlMs),
+          now,
+          args.sessionId,
+        );
+      if (info.changes === 0) return null;
+      return { sessionId: args.sessionId, token: args.token, epoch, restore };
+    });
+  }
+
+  refreshSessionLifecycleLease(sessionId: string, token: string, epoch: number, ttlMs: number): boolean {
+    const now = Date.now();
+    const info = this.db
+      .prepare(
+        `UPDATE session_lifecycle SET lease_expires_at = ?, updated_at = ?
+          WHERE session_id = ? AND lease_token = ? AND epoch >= ?`,
+      )
+      .run(now + Math.max(1, ttlMs), now, sessionId, token, epoch);
+    return info.changes > 0;
+  }
+
+  releaseSessionLifecycleLease(
+    sessionId: string,
+    token: string,
+    opts?: { epoch?: number; restore?: SessionLifecycleLeaseRestore; ttlMs?: number },
+  ): boolean {
+    if (opts?.restore && opts.epoch !== undefined) {
+      return this.withImmediateTransaction(() => {
+        const now = Date.now();
+        const row = this.getSessionLifecycleState(sessionId);
+        if (!row || row.lease_token !== token || Number(row.epoch) !== opts.epoch) return false;
+        const restore = opts.restore!;
+        // The high-water epoch is NEVER lowered: a speculative hand-back writes
+        // the previous holder's token back at the CURRENT high-water epoch so
+        // the next takeover allocates strictly above every epoch ever issued.
+        // The restored holder learns the current epoch through its next lease
+        // read/renew (epoch-qualified checks accept the restored token and the
+        // coordinator syncs its in-memory epoch).
+        const highWater = Math.max(Number(row.epoch), Number(row.next_epoch ?? 0));
+        if (!isProcessAlive(restore.lease_pid)) {
+          // The previous holder is confirmed dead: never re-arm a fresh TTL for
+          // a dead owner. Leave the high-water epoch in place and clear the
+          // token so the next caller acquires cleanly.
+          const cleared = this.db
+            .prepare(
+              `UPDATE session_lifecycle
+                  SET epoch = ?, next_epoch = ?, lease_token = NULL, lease_pid = NULL,
+                      lease_instance = NULL, lease_operation = NULL, lease_colony_id = NULL,
+                      lease_expires_at = 0, updated_at = ?
+                WHERE session_id = ? AND lease_token = ? AND epoch = ?`,
+            )
+            .run(highWater, highWater, now, sessionId, token, opts.epoch);
+          return cleared.changes > 0;
+        }
+        const info = this.db
+          .prepare(
+            `UPDATE session_lifecycle
+                SET epoch = ?, next_epoch = ?, lease_token = ?, lease_pid = ?, lease_instance = ?,
+                    lease_operation = ?, lease_colony_id = ?, lease_expires_at = ?, updated_at = ?
+              WHERE session_id = ? AND lease_token = ? AND epoch = ?`,
+          )
+          .run(
+            highWater,
+            highWater,
+            restore.lease_token,
+            restore.lease_pid,
+            restore.lease_instance,
+            restore.lease_operation,
+            restore.lease_colony_id,
+            now + Math.max(1, opts.ttlMs ?? 1),
+            now,
+            sessionId,
+            token,
+            opts.epoch,
+          );
+        return info.changes > 0;
+      });
+    }
+    const info = this.db
+      .prepare(
+        `UPDATE session_lifecycle
+            SET lease_token = NULL, lease_pid = NULL, lease_instance = NULL,
+                lease_operation = NULL, lease_colony_id = NULL, lease_expires_at = 0, updated_at = ?
+          WHERE session_id = ? AND lease_token = ?`,
+      )
+      .run(Date.now(), sessionId, token);
+    return info.changes > 0;
+  }
+
+  /**
+   * Current high-water epoch held by `token`, or null when the token no longer
+   * owns the lease. Holders use this to learn an epoch advanced by a
+   * speculative hand-back (the row's high-water is never lowered).
+   */
+  getSessionLifecycleLeaseCurrentEpoch(sessionId: string, token: string): number | null {
+    const row = this.db
+      .prepare(`SELECT lease_token, epoch FROM session_lifecycle WHERE session_id = ?`)
+      .get(sessionId) as { lease_token: string | null; epoch: number } | undefined;
+    if (!row || row.lease_token !== token) return null;
+    return Number(row.epoch);
+  }
+
+  isSessionLifecycleLeaseCurrent(sessionId: string, token: string, epoch: number): boolean {
+    const row = this.db
+      .prepare(`SELECT lease_token, epoch FROM session_lifecycle WHERE session_id = ?`)
+      .get(sessionId) as { lease_token: string | null; epoch: number } | undefined;
+    // Token identity is the ownership fence; a restored holder may still carry
+    // the pre-restore epoch in memory and becomes current again (learning the
+    // higher high-water epoch on its next sync/read).
+    return !!row && row.lease_token === token && Number(row.epoch) >= epoch;
+  }
+
+  setSessionLifecycleDesired(sessionId: string, lease: SessionLifecycleLease, desired: SessionLifecycleDesired): boolean {
+    const now = Date.now();
+    const info = this.db
+      .prepare(
+        `UPDATE session_lifecycle
+            SET desired_colony_id = ?, desired_permissions_json = ?, desired_model_json = ?,
+                desired_version = desired_version + 1, updated_at = ?
+          WHERE session_id = ? AND lease_token = ? AND epoch >= ?`,
+      )
+      .run(
+        desired.colonyId ?? null,
+        desired.permissions === null ? null : JSON.stringify(desired.permissions),
+        desired.model === null ? null : JSON.stringify(desired.model),
+        now,
+        sessionId,
+        lease.token,
+        lease.epoch,
+      );
+    return info.changes > 0;
+  }
+
+  clearSessionLifecycleDesiredIfColony(
+    sessionId: string,
+    lease: SessionLifecycleLease,
+    colonyId: string,
+  ): boolean {
+    const info = this.db
+      .prepare(
+        `UPDATE session_lifecycle
+            SET desired_colony_id = NULL, desired_permissions_json = '[]', desired_model_json = NULL,
+                desired_version = desired_version + 1, updated_at = ?
+          WHERE session_id = ? AND lease_token = ? AND epoch >= ? AND desired_colony_id = ?`,
+      )
+      .run(Date.now(), sessionId, lease.token, lease.epoch, colonyId);
+    return info.changes > 0;
+  }
+
+  /**
+   * Expire a desired snapshot that points at an ineligible/failed colony while
+   * the caller holds the current fenced lease and expected desired_version.
+   * Reconcile then applies the exited target (permissions []).
+   */
+  expireSessionLifecycleDesiredIfColony(
+    sessionId: string,
+    lease: SessionLifecycleLease,
+    colonyId: string,
+    expectedVersion: number,
+  ): boolean {
+    const info = this.db
+      .prepare(
+        `UPDATE session_lifecycle
+            SET desired_colony_id = NULL, desired_permissions_json = '[]', desired_model_json = NULL,
+                desired_version = desired_version + 1, updated_at = ?
+          WHERE session_id = ? AND lease_token = ? AND epoch >= ?
+            AND desired_colony_id = ? AND desired_version = ?`,
+      )
+      .run(Date.now(), sessionId, lease.token, lease.epoch, colonyId, expectedVersion);
+    return info.changes > 0;
+  }
+
+  /**
+   * Atomically persist a live member model change together with the session's
+   * durable desired host state under the same fenced lease, so a later
+   * reconciliation can never revert a legitimate model change to an older
+   * snapshot and a crash cannot leave member row and desired state divergent.
+   */
+  applyMemberModelWithDesired(
+    sessionId: string,
+    lease: SessionLifecycleLease,
+    desired: SessionLifecycleDesired,
+    memberId: string,
+    model: ModelSelection,
+  ): { applied: boolean; reason?: "missing_member" | "lease_lost" } {
+    const now = Date.now();
+    const ROLLBACK_MISSING_MEMBER = Symbol("applyMemberModelWithDesired.missingMember");
+    let reason: "missing_member" | "lease_lost" = "lease_lost";
+    let colonyId: string | null = null;
+    let changed: boolean;
+    try {
+      changed = this.withImmediateTransaction(() => {
+        // The existence read and both writes share the same IMMEDIATE
+        // transaction. A member deleted concurrently by another connection
+        // before BEGIN can therefore never leave the desired snapshot advanced
+        // while the member row update silently affects zero rows.
+        const member = this.getMemberById(memberId);
+        if (!member) {
+          reason = "missing_member";
+          return false;
+        }
+        const info = this.db
+          .prepare(
+            `UPDATE session_lifecycle
+                SET desired_colony_id = ?, desired_permissions_json = ?, desired_model_json = ?,
+                    desired_version = desired_version + 1, updated_at = ?
+              WHERE session_id = ? AND lease_token = ? AND epoch >= ?`,
+          )
+          .run(
+            desired.colonyId ?? null,
+            desired.permissions === null ? null : JSON.stringify(desired.permissions),
+            desired.model === null ? null : JSON.stringify(desired.model),
+            now,
+            sessionId,
+            lease.token,
+            lease.epoch,
+          );
+        if (info.changes === 0) {
+          reason = "lease_lost";
+          return false;
+        }
+        const memberUpdate = this.db
+          .prepare(
+            `UPDATE members
+             SET model_provider = ?, model_id = ?, model_variant = ?, paused_quota = 0, last_error = NULL, last_active_at = ?
+             WHERE id = ?`,
+          )
+          .run(model.providerID, model.id, model.variant ?? null, now, memberId);
+        if (memberUpdate.changes === 0) {
+          // Member vanished between the in-transaction read and UPDATE: roll
+          // the desired update back so the write is all-or-nothing.
+          reason = "missing_member";
+          throw ROLLBACK_MISSING_MEMBER;
+        }
+        colonyId = member.colony_id;
+        return true;
+      });
+    } catch (err) {
+      if (err === ROLLBACK_MISSING_MEMBER) return { applied: false, reason: "missing_member" };
+      throw err;
+    }
+    if (changed) {
+      this.syncMembersJson(colonyId!);
+      return { applied: true };
+    }
+    return { applied: false, reason };
+  }
+
+  listSessionLifecycleDirtySessions(): string[] {
+    // Startup/lazy recovery entry point: retry pending writes first so a
+    // marker delayed by transient SQLITE_BUSY becomes durable before listing.
+    this.flushPendingSessionLifecycleDirtyMarks();
+    const persisted = (
+      this.db
+        .prepare(`SELECT session_id FROM session_lifecycle WHERE host_state_dirty = 1 ORDER BY updated_at ASC`)
+        .all() as Array<{ session_id: string }>
+    ).map((r) => r.session_id);
+    const merged = new Set<string>(persisted);
+    for (const pending of this.pendingSessionLifecycleDirty) merged.add(pending);
+    return Array.from(merged);
+  }
+
+  markSessionLifecycleDirty(sessionId: string): void {
+    this.withImmediateTransaction(() => {
+      this.ensureSessionLifecycleRow(sessionId);
+      this.db
+        .prepare(
+          `UPDATE session_lifecycle
+              SET host_state_dirty = 1, dirty_version = dirty_version + 1, updated_at = ?
+            WHERE session_id = ?`,
+        )
+        .run(Date.now(), sessionId);
+    });
+  }
+
+  /**
+   * Durable dirty marker that never loses the fail-closed signal: if the DB
+   * write fails, the session stays marked dirty in-process (readiness and
+   * startup/lazy recovery consult the pending registry) and retries continue
+   * with bounded-rate exponential backoff for as long as the obligation is
+   * outstanding (readiness/startup reads also retry immediately). A fresh
+   * dirty obligation for the same session resets backoff and attempts the
+   * durable write immediately again.
+   */
+  markSessionLifecycleDirtyOrRetry(sessionId: string): boolean {
+    const alreadyPending = this.pendingSessionLifecycleDirty.has(sessionId);
+    const generation = this.getSessionLifecycleDirtyPendingGeneration(sessionId) + 1;
+    this.pendingSessionLifecycleDirtyGenerations.set(sessionId, generation);
+    this.pendingSessionLifecycleDirty.add(sessionId);
+    // New obligation: reset attempts/backoff and cancel a pending delayed retry
+    // so this mark is attempted immediately.
+    this.pendingSessionLifecycleDirtyAttempts.delete(sessionId);
+    const existingTimer = this.pendingSessionLifecycleDirtyRetries.get(sessionId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      this.pendingSessionLifecycleDirtyRetries.delete(sessionId);
+    }
+    try {
+      this.markSessionLifecycleDirty(sessionId);
+      this.clearPendingSessionLifecycleDirty(sessionId, generation);
+      return true;
+    } catch (err) {
+      if (!alreadyPending) {
+        console.warn("[opencode-colony] Failed to persist dirty host-state marker; retaining fail-closed recovery trigger:", err);
+      }
+      this.schedulePendingDirtyMarkRetry(sessionId);
+      return false;
+    }
+  }
+
+  private schedulePendingDirtyMarkRetry(sessionId: string): void {
+    if (this.pendingSessionLifecycleDirtyRetries.has(sessionId)) return;
+    const attempts = (this.pendingSessionLifecycleDirtyAttempts.get(sessionId) ?? 0) + 1;
+    this.pendingSessionLifecycleDirtyAttempts.set(sessionId, attempts);
+    // Exponential backoff capped at MAX; never abandon while pending.
+    const exponent = Math.min(attempts - 1, 10);
+    const delayMs = Math.min(PENDING_DIRTY_MARK_RETRY_BASE_MS * 2 ** exponent, PENDING_DIRTY_MARK_RETRY_MAX_MS);
+    const timer = setTimeout(() => {
+      this.pendingSessionLifecycleDirtyRetries.delete(sessionId);
+      if (!this.pendingSessionLifecycleDirty.has(sessionId)) {
+        this.pendingSessionLifecycleDirtyAttempts.delete(sessionId);
+        return;
+      }
+      const generation = this.getSessionLifecycleDirtyPendingGeneration(sessionId);
+      try {
+        this.markSessionLifecycleDirty(sessionId);
+        this.clearPendingSessionLifecycleDirty(sessionId, generation);
+      } catch {
+        this.schedulePendingDirtyMarkRetry(sessionId);
+      }
+    }, delayMs);
+    timer.unref?.();
+    this.pendingSessionLifecycleDirtyRetries.set(sessionId, timer);
+  }
+
+  /**
+   * Clear the in-process pending dirty obligation. When `expectedGeneration`
+   * is supplied the clear is generation-fenced: an obligation registered
+   * after that generation was captured is never wiped.
+   */
+  clearPendingSessionLifecycleDirty(sessionId: string, expectedGeneration?: number): boolean {
+    if (
+      expectedGeneration !== undefined &&
+      this.getSessionLifecycleDirtyPendingGeneration(sessionId) !== expectedGeneration
+    ) {
+      return false;
+    }
+    this.pendingSessionLifecycleDirty.delete(sessionId);
+    this.pendingSessionLifecycleDirtyAttempts.delete(sessionId);
+    const timer = this.pendingSessionLifecycleDirtyRetries.get(sessionId);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingSessionLifecycleDirtyRetries.delete(sessionId);
+    }
+    return true;
+  }
+
+  clearSessionLifecycleDirtyIfVersion(
+    sessionId: string,
+    desiredVersion: number,
+    token: string,
+    epoch: number,
+    expectedDirtyVersion: number,
+  ): boolean {
+    const info = this.db
+      .prepare(
+        `UPDATE session_lifecycle SET host_state_dirty = 0, updated_at = ?
+          WHERE session_id = ? AND desired_version = ? AND dirty_version = ?
+            AND lease_token = ? AND epoch >= ?`,
+      )
+      .run(Date.now(), sessionId, desiredVersion, expectedDirtyVersion, token, epoch);
+    return info.changes > 0;
   }
 
   getMemberForActiveColonyPolicy(sessionId: string): MemberRow | undefined {

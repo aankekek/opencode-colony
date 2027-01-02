@@ -1,4 +1,4 @@
-import type { ColonyBoardDB } from "../storage/db.js";
+import { isColonyDispatchReadyFor, type ColonyBoardDB } from "../storage/db.js";
 import type { BoardPostRow, MemberRow } from "../types.js";
 import { parseVerifierVerdict } from "../core/verdict.js";
 
@@ -236,6 +236,14 @@ export function startStallMonitor(
       const now = Date.now();
       const activeColonyIds = new Set<string>();
       for (const colony of db.getActiveColonies()) {
+        // Authoritative dispatch-readiness gate: pending/failed/fenced
+        // initialization, missing live coordinator, or unconfirmed host state
+        // (host_state_dirty) must never be nudged or trigger coordinator wakes.
+        if (!isColonyDispatchReadyFor(db, colony.id, colony)) {
+          lastCoverage.delete(colony.id);
+          pingedUnanswered.delete(colony.id);
+          continue;
+        }
         activeColonyIds.add(colony.id);
         if (colony.status !== "running") {
           lastCoverage.delete(colony.id);
@@ -356,6 +364,17 @@ export function startStallMonitor(
             nudgeMessage = buildVerificationIncompleteNudge(colony.id, verifier);
           } else {
             nudgeMessage = `@coordinator [stall] Colony '${colony.id}' is idle with all tracks done; call colony{action:"complete"} when ready.`;
+          }
+
+          // Final durable readiness check immediately before posting/waking:
+          // a colony that became pending/failed/fenced (possibly via another
+          // process) must never be nudged or dispatched to.
+          const freshColony =
+            typeof db.getColony === "function" ? db.getColony(colony.id) : colony;
+          if (!freshColony || !isColonyDispatchReadyFor(db, colony.id, freshColony)) {
+            lastCoverage.delete(colony.id);
+            pingedUnanswered.delete(colony.id);
+            continue;
           }
 
           const nextCount = latestSeq <= colony.last_monitor_nudge_seq ? colony.monitor_nudge_count + 1 : 1;
