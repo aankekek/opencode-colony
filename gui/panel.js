@@ -174,6 +174,10 @@ function registerColonyPanel(deps) {
   let panelContrib = null;
   /** @type {string | null} */
   let embedId = null;
+  /** @type {string | null} */
+  let loadedEmbedId = null;
+  let loadedBoardKey = "";
+  let loadedRetentionScopeKey = "";
   let creating = false;
   let createGen = 0;
   let lastNavUrl = "";
@@ -187,6 +191,30 @@ function registerColonyPanel(deps) {
   /** @type {ReturnType<typeof setTimeout> | null} */
   let coldStartTimer = null;
   let coldStartRetried = false;
+  let coldStartWaitStartedAt = 0;
+  let coldStartScopeKey = "";
+  let coldStartNavScopeKey = "";
+  // Loading evidence observed for a newly switched scope before its first
+  // panel navigation. The watchdog waits out the loading grace from this
+  // observation before issuing the deferred first navigation, so a host that
+  // is already loading the un-navigated board cannot be mistaken for an
+  // already-issued panel load or consume the single recovery attempt.
+  let coldStartLoadingBeforeNavAt = 0;
+  // Source of the current panel navigation ("refresh", "deferred-first", ...).
+  let coldStartNavSource = "";
+  // Deferred first navigation issued by the watchdog: it starts the load
+  // without consuming the single recovery attempt. Stale-ready hosts stay in
+  // this state until loading evidence arrives.
+  let coldStartAwaitingLoad = false;
+  let coldStartDeferredFirst = false;
+  let coldStartSawLoading = false;
+  // An intervening board switch happened; a ready document retained across it
+  // must be revalidated against live state before it can qualify again.
+  let coldStartSwitched = false;
+  // Manual Refresh requested a fresh load on its next navigation.
+  let refreshNavPending = false;
+  const COLD_START_WATCHDOG_MS = 1800;
+  const COLD_START_LOADING_GRACE_MS = 6000;
 
   function notifyPanelChanged() {
     changed.Fire();
@@ -202,46 +230,552 @@ function registerColonyPanel(deps) {
     }
   }
 
+  function resetColdStartCycleState() {
+    clearColdStartTimer();
+    coldStartRetried = false;
+    coldStartWaitStartedAt = 0;
+    coldStartNavScopeKey = "";
+    coldStartLoadingBeforeNavAt = 0;
+    coldStartAwaitingLoad = false;
+    coldStartDeferredFirst = false;
+    coldStartSawLoading = false;
+    coldStartNavSource = "";
+    // A pending manual Refresh belongs to the load cycle being discarded.
+    refreshNavPending = false;
+  }
+
+  function resetColdStartState() {
+    resetColdStartCycleState();
+    coldStartScopeKey = "";
+    coldStartSwitched = false;
+  }
+
+  /**
+   * Start a fresh cold-load cycle for the current scope. Resets the single
+   * recovery attempt and anchors the loading grace to this navigation.
+   *
+   * @param {string} scopeKey
+   * @param {string} source
+   * @param {{ anchor?: boolean, sawLoading?: boolean, awaitingLoad?: boolean, deferredFirst?: boolean }} [options]
+   */
+  function startColdStartLoad(scopeKey, source, options) {
+    const opts = options || {};
+    clearColdStartTimer();
+    coldStartRetried = false;
+    coldStartWaitStartedAt = opts.anchor === false ? 0 : Date.now();
+    coldStartNavScopeKey = scopeKey || "";
+    coldStartLoadingBeforeNavAt = 0;
+    coldStartAwaitingLoad = Boolean(opts.awaitingLoad);
+    coldStartDeferredFirst = Boolean(opts.deferredFirst);
+    coldStartSawLoading = Boolean(opts.sawLoading);
+    coldStartSwitched = false;
+    coldStartNavSource = source;
+    refreshNavPending = false;
+  }
+
+  /**
+   * Record a panel-issued navigation that continues the current load (for
+   * example a same-board token/URL refresh) without resetting its attempt.
+   *
+   * @param {string} source
+   */
+  function recordPanelNavigation(source) {
+    coldStartNavSource = source;
+  }
+
+  function clearLoadedEmbedState() {
+    loadedEmbedId = null;
+    loadedBoardKey = "";
+    loadedRetentionScopeKey = "";
+  }
+
+  /**
+   * Drop eligibility to keep an already-mounted embed shown across a reload.
+   * The last loaded board key is kept as conservative switch evidence for
+   * hosts that omit the colonyId from their reported URL.
+   */
+  function invalidateLoadedRetention() {
+    loadedRetentionScopeKey = "";
+  }
+
+  /**
+   * Identity of one watchdog scope: the active embed plus the selected
+   * colony/board (token and reload query params excluded).
+   *
+   * @param {string | null | undefined} id
+   * @param {string} boardKey
+   * @returns {string}
+   */
+  function coldStartScopeKeyFor(id, boardKey) {
+    return id && boardKey ? String(id) + "|" + String(boardKey) : "";
+  }
+
+  /**
+   * Scope the single-shot recovery attempt and loading-grace clock to the
+   * selected board identity. Switching colony/board resets both for the new
+   * board; renders or token refreshes for the same board leave them intact.
+   *
+   * @param {string | null | undefined} id
+   * @param {string} scopeBoardKey
+   * @returns {boolean} Whether the scope changed.
+   */
+  function syncColdStartScope(id, scopeBoardKey) {
+    const key = coldStartScopeKeyFor(id, scopeBoardKey);
+    if (key === coldStartScopeKey) return false;
+    resetColdStartCycleState();
+    coldStartScopeKey = key;
+    coldStartSwitched = true;
+    // An intervening board switch invalidates any retained mount eligibility,
+    // so returning to a previous board cannot reuse its old retained identity
+    // to skip live-state revalidation.
+    invalidateLoadedRetention();
+    return true;
+  }
+
   /**
    * @param {string | undefined | null} u
    * @returns {boolean}
    */
   function isLoopbackBoardUrl(u) {
-    return typeof u === "string" && /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(u);
+    return (
+      typeof u === "string" &&
+      /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:[\/?#]|$)/i.test(u)
+    );
+  }
+
+  /**
+   * Origin plus path of a board URL, with query and hash removed. An empty path
+   * is normalized to "/" so a host-normalized document URL compares equal to a
+   * slash-less configured board base URL.
+   *
+   * @param {string | undefined | null} u
+   * @returns {string}
+   */
+  function originPathOf(u) {
+    const raw = typeof u === "string" ? u : "";
+    const hashIdx = raw.indexOf("#");
+    const withoutHash = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+    const qIdx = withoutHash.indexOf("?");
+    const base = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+    const schemeIdx = base.indexOf("://");
+    if (schemeIdx >= 0 && base.indexOf("/", schemeIdx + 3) < 0) {
+      return base + "/";
+    }
+    return base;
+  }
+
+  /**
+   * Board identity used to decide whether a retained embed still belongs to
+   * the selected colony/board (token and reload query params excluded).
+   *
+   * @param {string} colonyId
+   * @param {string} baseUrl
+   * @returns {string}
+   */
+  function boardIdentityKey(colonyId, baseUrl) {
+    return String(colonyId || "") + "|" + originPathOf(baseUrl);
+  }
+
+  /**
+   * @param {string | undefined | null} url
+   * @returns {string | null}
+   */
+  function colonyIdFromUrl(url) {
+    if (typeof url !== "string" || !url) return null;
+    const hashIdx = url.indexOf("#");
+    const withoutHash = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+    const qIdx = withoutHash.indexOf("?");
+    if (qIdx < 0) return null;
+    const parts = withoutHash.slice(qIdx + 1).split("&");
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (!part) continue;
+      const eqIdx = part.indexOf("=");
+      const rawKey = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+      let key = rawKey;
+      try {
+        key = decodeURIComponent(rawKey.replace(/\+/g, " "));
+      } catch {
+        // Keep raw key if malformed percent encoding
+      }
+      if (key !== "colonyId") continue;
+      const rawVal = eqIdx >= 0 ? part.slice(eqIdx + 1) : "";
+      try {
+        return decodeURIComponent(rawVal.replace(/\+/g, " "));
+      } catch {
+        return rawVal;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * @param {{ loading?: boolean, status?: string, url?: string }} live
+   * @returns {boolean}
+   */
+  function isBoardTransitionEvidence(live) {
+    if (live.loading || live.status === "loading") return true;
+    return !isLoopbackBoardUrl(live.url);
+  }
+
+  /**
+   * Whether a live ready embed can be trusted as the document for the selected
+   * colony/board rather than a stale document from the previous colony.
+   *
+   * @param {{ loading?: boolean, status?: string, url?: string }} live
+   * @param {string} colonyId
+   * @param {string} boardKey
+   * @param {string} baseUrl
+   * @returns {boolean}
+   */
+  function liveReadyMatchesBoard(live, colonyId, boardKey, baseUrl) {
+    if (!isLoopbackBoardUrl(live.url)) return false;
+    if (originPathOf(live.url) !== originPathOf(baseUrl)) return false;
+    const liveColony = colonyIdFromUrl(live.url);
+    if (liveColony !== null) {
+      return liveColony === String(colonyId || "");
+    }
+    const switchingBoard = Boolean(loadedEmbedId && loadedBoardKey && loadedBoardKey !== boardKey);
+    return !switchingBoard;
+  }
+
+  /**
+   * Whether a live in-flight reload/navigation still belongs to the selected
+   * board: same loopback origin/path and matching colony when exposed. A
+   * loading/about:blank or foreign document is never valid retention evidence.
+   *
+   * @param {{ loading?: boolean, status?: string, url?: string }} live
+   * @param {string} colonyId
+   * @param {string} baseUrl
+   * @returns {boolean}
+   */
+  function liveInFlightMatchesBoard(live, colonyId, baseUrl) {
+    if (!(live.loading || live.status === "loading")) return false;
+    if (!isLoopbackBoardUrl(live.url)) return false;
+    if (originPathOf(live.url) !== originPathOf(baseUrl)) return false;
+    const liveColony = colonyIdFromUrl(live.url);
+    if (liveColony !== null) {
+      return liveColony === String(colonyId || "");
+    }
+    return true;
+  }
+
+  /**
+   * @param {{ loading?: boolean, status?: string, url?: string } | null | undefined} live
+   * @returns {boolean}
+   */
+  function isColdLoadingLive(live) {
+    return Boolean(live && (live.loading || live.status === "loading"));
+  }
+
+  /**
+   * Scope identity for the selected board. When there is no explicit colony
+   * selection the snapshot colony identity can flap absent<->present for the
+   * same board path, so the scope only tracks origin/path there.
+   *
+   * @param {{ selectedColonyId?: string | null } | null | undefined} st
+   * @param {string} baseUrl
+   * @returns {string}
+   */
+  function scopeIdentityFor(st, baseUrl) {
+    if (st && st.selectedColonyId != null) {
+      return boardIdentityKey(st.selectedColonyId, baseUrl);
+    }
+    return "path:" + originPathOf(baseUrl);
+  }
+
+  /**
+   * Selected board identity for the active colony at call time.
+   *
+   * @returns {{ colonyId: string, baseUrl: string, boardKey: string, scopeBoardKey: string }}
+   */
+  function currentSelectedBoard() {
+    const st = getState();
+    const snap = st.snapshot;
+    const colonyId = st.selectedColonyId != null ? st.selectedColonyId : snap ? snap.colonyId : "";
+    const baseUrl = (snap && snap.boardUrl) || st.boardUrl || "";
+    return {
+      colonyId,
+      baseUrl,
+      boardKey: boardIdentityKey(colonyId, baseUrl),
+      scopeBoardKey: scopeIdentityFor(st, baseUrl),
+    };
+  }
+
+  /**
+   * Embed URL for the currently selected board at call time. Used by the
+   * watchdog so recovery never navigates to a cached previous-colony URL.
+   *
+   * @returns {string}
+   */
+  function currentEmbedUrl() {
+    const st = getState();
+    const snap = st.snapshot;
+    const colonyId = st.selectedColonyId != null ? st.selectedColonyId : snap ? snap.colonyId : "";
+    const baseUrl = (snap && snap.boardUrl) || st.boardUrl || "";
+    if (!baseUrl) return "";
+    return buildBoardUrl(baseUrl, colonyId, st.sessionId || "", reloadNonce, true);
   }
 
   /**
    * Single-shot cold-start watchdog to recover from an initial blank embed load.
    *
    * @param {string} id
+   * @param {number} [delayMs]
    */
-  function scheduleColdStartWatchdog(id) {
+  function scheduleColdStartWatchdog(id, delayMs) {
     clearColdStartTimer();
-    if (disposed || coldStartRetried) return;
+    if (disposed) return;
+    const selectedBoard = currentSelectedBoard();
+    syncColdStartScope(id, selectedBoard.scopeBoardKey);
+    if (coldStartRetried) return;
+    const scopeKey = coldStartScopeKeyFor(id, selectedBoard.scopeBoardKey);
+    const navIssuedForScope = Boolean(scopeKey && coldStartNavScopeKey === scopeKey);
+    if (navIssuedForScope && coldStartWaitStartedAt === 0) {
+      coldStartWaitStartedAt = Date.now();
+    }
+    const wait = typeof delayMs === "number" ? delayMs : COLD_START_WATCHDOG_MS;
     coldStartTimer = setTimeout(() => {
       coldStartTimer = null;
-      if (disposed || embedId !== id || preferNative || !Embeds) return;
+      if (disposed || embedId !== id || !Embeds) return;
       try {
+        const board = currentSelectedBoard();
+        const scopeChanged = syncColdStartScope(id, board.scopeBoardKey);
+        const scopeKey = coldStartScopeKeyFor(id, board.scopeBoardKey);
+        const navIssued = Boolean(
+          scopeKey && coldStartNavScopeKey === scopeKey && coldStartWaitStartedAt > 0,
+        );
         const est = Embeds.State(id);
         if (!est || est.status === "error" || est.status === "unavailable" || est.status === "closed") {
           return;
         }
-        if (est.status === "ready" && !est.loading && isLoopbackBoardUrl(est.url)) {
+        if (scopeChanged) {
+          // The selected board changed while this attempt was pending,
+          // possibly before a render could refresh lastNavUrl. The old
+          // board's attempt and grace clock were reset above; start the new
+          // board's grace window instead of spending recovery on the old one.
+          if (
+            !(
+              est.status === "ready" &&
+              !est.loading &&
+              liveReadyMatchesBoard(est, board.colonyId, board.boardKey, board.baseUrl)
+            )
+          ) {
+            scheduleColdStartWatchdog(id);
+          }
           return;
         }
-        coldStartRetried = true;
-        if (lastNavUrl) {
-          try {
-            Embeds.Navigate(id, lastNavUrl);
-          } catch {
-            // Ignore navigation error during watchdog retry
+        if (est.status === "ready" && !est.loading) {
+          if (liveReadyMatchesBoard(est, board.colonyId, board.boardKey, board.baseUrl)) {
+            coldStartAwaitingLoad = false;
+            coldStartLoadingBeforeNavAt = 0;
+            return;
           }
+        }
+        const liveLoading = isColdLoadingLive(est);
+        if (!navIssued) {
+          // The selected board's first navigation was deferred (for example
+          // while the panel was in Native mode or before a render refreshed
+          // lastNavUrl). That navigation starts the load: it is the first
+          // navigation, not the single recovery attempt, so it must not
+          // consume coldStartRetried even when the host still reports a stale
+          // ready document. Its grace anchors at this navigation.
+          if (preferNative) {
+            scheduleColdStartWatchdog(id);
+            return;
+          }
+          if (
+            liveLoading &&
+            coldStartSwitched &&
+            !coldStartRetried &&
+            coldStartLoadingBeforeNavAt > 0
+          ) {
+            // The new scope was already loading before any panel navigation.
+            // Wait out the loading grace from the first loading observation so
+            // the delayed render (or this deadline) issues the single first
+            // navigation instead of navigating and restarting mid-load.
+            const pendingElapsed = Date.now() - coldStartLoadingBeforeNavAt;
+            const pendingRemaining = COLD_START_LOADING_GRACE_MS - pendingElapsed;
+            if (pendingRemaining > 0) {
+              scheduleColdStartWatchdog(
+                id,
+                Math.min(COLD_START_WATCHDOG_MS, pendingRemaining),
+              );
+              return;
+            }
+          }
+          const targetUrl = currentEmbedUrl();
+          if (!targetUrl) return;
+          startColdStartLoad(scopeKey, "deferred-first", {
+            anchor: true,
+            sawLoading: liveLoading,
+            deferredFirst: true,
+            awaitingLoad: !liveLoading,
+          });
+          lastNavUrl = targetUrl;
+          try {
+            Embeds.Navigate(id, targetUrl);
+          } catch {
+            // Ignore navigation error during deferred initial navigation
+          }
+          notifyPanelChanged();
+          if (liveLoading) {
+            // Loading host: keep the watchdog pending, aligned to the grace
+            // deadline anchored at this first navigation.
+            scheduleColdStartWatchdog(id);
+          }
+          // Stale-ready host: the grace stays anchored above and the cycle
+          // waits for loading evidence (render/Changed) to arm the
+          // deadline-aligned watchdog, so stale-ready events cannot consume
+          // the recovery attempt or storm.
+          return;
+        }
+        if (liveLoading) {
+          coldStartSawLoading = true;
+          coldStartAwaitingLoad = false;
+        }
+        const elapsed = Date.now() - coldStartWaitStartedAt;
+        const graceRemaining = COLD_START_LOADING_GRACE_MS - elapsed;
+        if (preferNative) {
+          // The Web embed is hidden behind the Native view. Keep recovery
+          // pending instead of dropping it, without navigating an unseen embed
+          // or restarting the original loading-grace clock. Align the next tick
+          // to the grace deadline so returning to Web at any time recovers at
+          // grace expiry rather than one full watchdog tick late.
+          scheduleColdStartWatchdog(
+            id,
+            graceRemaining > 0
+              ? Math.min(COLD_START_WATCHDOG_MS, graceRemaining)
+              : COLD_START_WATCHDOG_MS,
+          );
+          return;
+        }
+        // A cold web engine can legitimately still be loading past the first
+        // tick. Re-navigating now would restart the load and keep the surface
+        // blank, so wait out the loading grace window before retrying, keeping
+        // the final tick aligned to the grace deadline.
+        if (liveLoading) {
+          if (graceRemaining > 0) {
+            scheduleColdStartWatchdog(id, Math.min(COLD_START_WATCHDOG_MS, graceRemaining));
+            return;
+          }
+        } else if (coldStartAwaitingLoad) {
+          // Deferred first navigation waiting for loading evidence: a stale
+          // ready document must not consume the attempt.
+          return;
+        } else if (coldStartDeferredFirst) {
+          // Watchdog-issued first navigation: stale-ready ticks wait out the
+          // grace and only recover when loading evidence was observed for
+          // this load. A host that never reports loading gets its first
+          // navigation without a second one.
+          if (!coldStartSawLoading) return;
+          if (graceRemaining > 0) {
+            scheduleColdStartWatchdog(id, Math.min(COLD_START_WATCHDOG_MS, graceRemaining));
+            return;
+          }
+        } else if (coldStartNavSource === "refresh" && graceRemaining > 0) {
+          // A manual Refresh load anchors its grace at the refresh
+          // navigation; keep the deadline aligned instead of consuming early
+          // on stale ready documents.
+          scheduleColdStartWatchdog(id, Math.min(COLD_START_WATCHDOG_MS, graceRemaining));
+          return;
+        }
+        // Recompute the navigation target from the current selection at
+        // navigate time; a selection change since scheduling must not navigate
+        // the embed to the previous colony.
+        const targetUrl = currentEmbedUrl();
+        if (!targetUrl) return;
+        coldStartRetried = true;
+        coldStartAwaitingLoad = false;
+        coldStartNavScopeKey = scopeKey;
+        coldStartNavSource = "recovery";
+        lastNavUrl = targetUrl;
+        try {
+          Embeds.Navigate(id, targetUrl);
+        } catch {
+          // Ignore navigation error during watchdog retry
         }
         notifyPanelChanged();
       } catch {
         // Ignore state check errors
       }
-    }, 1800);
+    }, wait);
+  }
+
+  /**
+   * Attribute a live loading/about:blank transition for the current scope.
+   * Loading for an already-anchored panel navigation only arms/keeps the
+   * deadline-aligned watchdog (no grace reset, no double navigation). A
+   * loading transition not issued by the panel on a retained document after
+   * an intervening switch starts a fresh recovery cycle. While hidden behind
+   * Native the navigation stays deferred until Web navigation is issued.
+   *
+   * @param {string} id
+   * @param {{ colonyId: string, baseUrl: string, boardKey: string, scopeBoardKey: string }} board
+   */
+  function noteColdStartLoading(id, board) {
+    if (disposed || !id) return;
+    const scopeKey = coldStartScopeKeyFor(id, board.scopeBoardKey);
+    if (!scopeKey || scopeKey !== coldStartScopeKey) return;
+    const navIssued = Boolean(
+      coldStartNavScopeKey === scopeKey && coldStartWaitStartedAt > 0,
+    );
+    if (preferNative) {
+      if (navIssued && !coldStartRetried) {
+        coldStartSawLoading = true;
+        coldStartAwaitingLoad = false;
+        const elapsed = Date.now() - coldStartWaitStartedAt;
+        const remaining = COLD_START_LOADING_GRACE_MS - elapsed;
+        // Keep the single pending timer aligned to the loading-grace deadline
+        // instead of one flat watchdog tick past it.
+        scheduleColdStartWatchdog(
+          id,
+          remaining > 0 ? Math.min(COLD_START_WATCHDOG_MS, remaining) : COLD_START_WATCHDOG_MS,
+        );
+      }
+      return;
+    }
+    if (!navIssued) {
+      if (coldStartSwitched && !coldStartRetried) {
+        const targetUrl = currentEmbedUrl();
+        const navigatedForBoard = Boolean(
+          lastNavUrl && targetUrl && lastNavUrl === targetUrl,
+        );
+        if (navigatedForBoard) {
+          // Ready->loading/about:blank on a document this board already
+          // navigated: this is a new external cold load, so reset attempt+grace
+          // and watch it.
+          startColdStartLoad(scopeKey, "external-loading", {
+            anchor: true,
+            sawLoading: true,
+          });
+          scheduleColdStartWatchdog(id);
+        } else {
+          // Loading after an intervening switch but before this board was ever
+          // navigated: do not credit the scope with an issued navigation or a
+          // fresh external-loading cycle. Remember when loading began so the
+          // deferred first navigation waits out the grace deadline.
+          if (coldStartLoadingBeforeNavAt === 0) {
+            coldStartLoadingBeforeNavAt = Date.now();
+          }
+          if (!coldStartTimer) {
+            const elapsed = Date.now() - coldStartLoadingBeforeNavAt;
+            const remaining = COLD_START_LOADING_GRACE_MS - elapsed;
+            const delay = remaining > 0 ? Math.min(COLD_START_WATCHDOG_MS, remaining) : 0;
+            scheduleColdStartWatchdog(id, delay);
+          }
+        }
+      }
+      return;
+    }
+    coldStartSawLoading = true;
+    if (coldStartRetried) return;
+    coldStartAwaitingLoad = false;
+    if (coldStartTimer) return;
+    const elapsed = Date.now() - coldStartWaitStartedAt;
+    const remaining = COLD_START_LOADING_GRACE_MS - elapsed;
+    const delay = remaining > 0 ? Math.min(COLD_START_WATCHDOG_MS, remaining) : 0;
+    scheduleColdStartWatchdog(id, delay);
   }
 
   /**
@@ -293,8 +827,7 @@ function registerColonyPanel(deps) {
    */
   function resetEmbed() {
     createGen += 1;
-    clearColdStartTimer();
-    coldStartRetried = false;
+    resetColdStartState();
     if (embedId && Embeds) {
       try {
         Embeds.Close(embedId);
@@ -303,6 +836,7 @@ function registerColonyPanel(deps) {
       }
     }
     embedId = null;
+    clearLoadedEmbedState();
     creating = false;
     lastNavUrl = "";
     embedError = null;
@@ -314,19 +848,20 @@ function registerColonyPanel(deps) {
    * Ensure an embed exists and is navigated to `targetUrl`.
    *
    * @param {string} targetUrl
+   * @returns {boolean} Whether an existing embed was navigated now.
    */
   function ensureEmbed(targetUrl) {
-    if (!targetUrl || disposed) return;
+    if (!targetUrl || disposed) return false;
     if (!Embeds || typeof Embeds.Available !== "function" || !Embeds.Available()) {
       embedError = "Embedded web view is unavailable in this build.";
-      return;
+      return false;
     }
     if (Browser && typeof Browser.Engine === "function") {
       try {
         const engine = Browser.Engine();
         if (engine && (engine.state === "missing" || engine.state === "unsupported")) {
           embedError = engine.message || "Embedded web engine is " + engine.state + ".";
-          return;
+          return false;
         }
       } catch {
         // Proceed if engine status check is unavailable
@@ -345,6 +880,12 @@ function registerColonyPanel(deps) {
       creating = true;
       embedError = null;
       lastNavUrl = targetUrl;
+      // The CreateAsync URL already carries the current reload nonce; no later
+      // navigation should inherit a stale manual-Refresh request.
+      refreshNavPending = false;
+      // Navigation credit belongs to the board scope captured at the
+      // CreateAsync call, not to whatever is selected when creation resolves.
+      const createScopeBoardKey = currentSelectedBoard().scopeBoardKey;
       const gen = ++createGen;
       Embeds.CreateAsync({
         url: targetUrl,
@@ -376,18 +917,41 @@ function registerColonyPanel(deps) {
             return;
           }
           embedId = resolvedId;
+          clearLoadedEmbedState();
           lastNavUrl = targetUrl;
           embedError = null;
-          coldStartRetried = false;
           try {
+            const board = currentSelectedBoard();
+            const currentScopeKey = coldStartScopeKeyFor(resolvedId, board.scopeBoardKey);
+            const creationScopeKey = coldStartScopeKeyFor(resolvedId, createScopeBoardKey);
+            const creationBoardChanged =
+              !creationScopeKey || creationScopeKey !== currentScopeKey;
+            if (creationBoardChanged) {
+              // The embed was created for another board's URL (the selection
+              // changed while creation was pending). Do not credit the current
+              // board with that navigation or start its grace clock; its own
+              // first navigation anchors grace when actually issued.
+              resetColdStartCycleState();
+              coldStartScopeKey = currentScopeKey;
+              coldStartSwitched = true;
+            } else {
+              coldStartScopeKey = currentScopeKey;
+              startColdStartLoad(currentScopeKey, "create", { anchor: true });
+            }
             const st = Embeds.State(resolvedId);
-            if (st && st.status === "ready" && !st.loading && isLoopbackBoardUrl(st.url)) {
+            if (
+              st &&
+              st.status === "ready" &&
+              !st.loading &&
+              liveReadyMatchesBoard(st, board.colonyId, board.boardKey, board.baseUrl)
+            ) {
               syncThemeToEmbed();
             } else if (st && (st.status === "error" || st.status === "unavailable")) {
               embedError = st.error || "Embedded web engine is unavailable";
             } else if (st && st.status === "closed") {
-              clearColdStartTimer();
+              resetColdStartState();
               embedId = null;
+              clearLoadedEmbedState();
               lastNavUrl = "";
               embedError = st.error || "Embedded web view closed.";
             } else {
@@ -405,16 +969,43 @@ function registerColonyPanel(deps) {
           notifyPanelChanged();
         },
       );
-      return;
+      return false;
     }
     if (embedId && targetUrl !== lastNavUrl) {
+      const previousUrl = lastNavUrl;
       lastNavUrl = targetUrl;
       try {
         Embeds.Navigate(embedId, targetUrl);
+        const scopeKey = coldStartScopeKeyFor(embedId, currentSelectedBoard().scopeBoardKey);
+        const colonyIdentityUnchanged =
+          colonyIdFromUrl(previousUrl) === colonyIdFromUrl(targetUrl);
+        const continuingScope = Boolean(
+          scopeKey && coldStartScopeKey === scopeKey && coldStartNavScopeKey === scopeKey,
+        );
+        if (scopeKey) {
+          coldStartNavScopeKey = scopeKey;
+        }
+        recordPanelNavigation("url-change");
+        if (continuingScope && colonyIdentityUnchanged && !coldStartRetried) {
+          // A panel-issued reload/URL change on the same board (token
+          // rotation or manual Refresh rendered below): anchor the loading
+          // grace at this navigation so its loading transition cannot be
+          // mistaken for an overdue external load or double-navigate, while
+          // never reviving a consumed recovery attempt. A colonyId
+          // absent<->present URL flap is not a reload and must not re-anchor.
+          coldStartWaitStartedAt = Date.now();
+          coldStartAwaitingLoad = false;
+          coldStartDeferredFirst = false;
+          coldStartSawLoading = false;
+          coldStartSwitched = false;
+        }
+        return true;
       } catch (err) {
+        refreshNavPending = false;
         embedError = err instanceof Error ? err.message : String(err || "Navigation failed");
       }
     }
+    return false;
   }
 
   if (Theme && Theme.Changed) {
@@ -427,20 +1018,82 @@ function registerColonyPanel(deps) {
     Embeds.Changed.Connect((id) => {
       if (id !== embedId) return;
       const st = Embeds.State(id);
+      const board = currentSelectedBoard();
+      const scopeChanged = syncColdStartScope(id, board.scopeBoardKey);
       if (st && st.status === "ready" && !st.loading) {
-        if (isLoopbackBoardUrl(st.url)) {
+        if (liveReadyMatchesBoard(st, board.colonyId, board.boardKey, board.baseUrl)) {
           clearColdStartTimer();
+          coldStartAwaitingLoad = false;
+          coldStartLoadingBeforeNavAt = 0;
           embedError = null;
           syncThemeToEmbed();
+        } else if (
+          !coldStartTimer &&
+          !coldStartRetried &&
+          !coldStartAwaitingLoad &&
+          !coldStartDeferredFirst &&
+          !disposed
+        ) {
+          const readyScopeKey = coldStartScopeKeyFor(id, board.scopeBoardKey);
+          let delay;
+          if (
+            readyScopeKey &&
+            coldStartNavScopeKey === readyScopeKey &&
+            coldStartWaitStartedAt > 0
+          ) {
+            const elapsed = Date.now() - coldStartWaitStartedAt;
+            const graceRemaining = COLD_START_LOADING_GRACE_MS - elapsed;
+            delay =
+              graceRemaining > 0
+                ? Math.min(COLD_START_WATCHDOG_MS, graceRemaining)
+                : preferNative
+                  ? COLD_START_WATCHDOG_MS
+                  : 0;
+          }
+          scheduleColdStartWatchdog(id, delay);
+        }
+      } else if (
+        st &&
+        st.status !== "error" &&
+        st.status !== "unavailable" &&
+        st.status !== "closed"
+      ) {
+        if (scopeChanged) {
+          if (!coldStartTimer && !coldStartRetried && !disposed) {
+            // Selection moved to another board while a previous attempt was
+            // pending: syncColdStartScope already reset the old attempt and
+            // grace clock; the new board's navigation anchors grace when it
+            // is actually issued.
+            scheduleColdStartWatchdog(id);
+          }
+        } else if (isColdLoadingLive(st)) {
+          const scopeKey = coldStartScopeKeyFor(id, board.scopeBoardKey);
+          const retainedMount = Boolean(
+            loadedEmbedId === id &&
+              loadedBoardKey === board.boardKey &&
+              loadedRetentionScopeKey &&
+              loadedRetentionScopeKey === scopeKey &&
+              liveInFlightMatchesBoard(st, board.colonyId, board.baseUrl),
+          );
+          // A panel-issued same-board reload that keeps the retained embed
+          // mounted must not arm a second cold-start navigation. Other
+          // loading transitions (including a late loading event after a
+          // returning render accepted a pre-loading ready document) arm the
+          // deadline-aligned watchdog or start a fresh cycle.
+          if (!retainedMount) {
+            noteColdStartLoading(id, board);
+          }
         }
       }
       if (st && (st.status === "error" || st.status === "unavailable")) {
         clearColdStartTimer();
+        clearLoadedEmbedState();
         embedError = st.error || "Embedded web engine is unavailable";
       }
       if (st && st.status === "closed") {
-        clearColdStartTimer();
+        resetColdStartState();
         embedId = null;
+        clearLoadedEmbedState();
         lastNavUrl = "";
         embedError = st.error || "Embedded web view closed.";
       }
@@ -470,8 +1123,7 @@ function registerColonyPanel(deps) {
   ctx.Disposing.Connect(() => {
     disposed = true;
     createGen += 1;
-    clearColdStartTimer();
-    coldStartRetried = false;
+    resetColdStartState();
     if (embedId && Embeds) {
       try {
         Embeds.Close(embedId);
@@ -480,6 +1132,7 @@ function registerColonyPanel(deps) {
       }
       embedId = null;
     }
+    clearLoadedEmbedState();
   });
 
   /**
@@ -819,25 +1472,111 @@ function registerColonyPanel(deps) {
       const externalUrl = baseBoardUrl
         ? buildBoardUrl(baseBoardUrl, activeColonyId, st.sessionId || "", reloadNonce, false)
         : "";
+      const boardKey = boardIdentityKey(activeColonyId, baseBoardUrl);
+      const scopeBoardKey = scopeIdentityFor(st, baseBoardUrl);
+      const scopeChanged = syncColdStartScope(embedId, scopeBoardKey);
+      const renderScopeKey = coldStartScopeKeyFor(embedId, scopeBoardKey);
+      const hadNavForScope = Boolean(
+        renderScopeKey && coldStartNavScopeKey === renderScopeKey,
+      );
 
+      let embedNavigatedNow = false;
       if (embedUrl && !preferNative) {
-        ensureEmbed(embedUrl);
+        embedNavigatedNow = ensureEmbed(embedUrl);
+      }
+      const refreshNavNow = Boolean(embedNavigatedNow && refreshNavPending);
+      if (refreshNavNow) {
+        refreshNavPending = false;
+      }
+      const firstBoardNavNow = Boolean(
+        embedNavigatedNow && embedId && renderScopeKey && (!hadNavForScope || refreshNavNow),
+      );
+      if (firstBoardNavNow) {
+        // First navigation for a newly selected board (or a manual Refresh
+        // reload): anchor the loading grace to this navigation and discard any
+        // overdue tick from the deferred period.
+        startColdStartLoad(renderScopeKey, refreshNavNow ? "refresh" : "switch", {
+          anchor: true,
+        });
       }
 
       let embedReady = false;
+      let embedLoading = false;
+      let embedLoadingEvidence = false;
       /** @type {string | null} */
       let fallbackReason = embedError;
       if (embedUrl && !preferNative && embedId && Embeds) {
         try {
           const est = Embeds.State(embedId);
-          if (est && est.status !== "error" && est.status !== "unavailable" && est.status !== "closed") {
+          const live =
+            est && est.status !== "error" && est.status !== "unavailable" && est.status !== "closed"
+              ? est
+              : null;
+          if (live && isColdLoadingLive(live)) {
+            embedLoadingEvidence = true;
+          }
+          const liveScopeKey = coldStartScopeKeyFor(embedId, scopeBoardKey);
+          const retained = Boolean(
+            live &&
+              loadedEmbedId === embedId &&
+              loadedBoardKey === boardKey &&
+              loadedRetentionScopeKey &&
+              loadedRetentionScopeKey === liveScopeKey,
+          );
+          const liveReadyDoc = Boolean(live && live.status === "ready" && !live.loading);
+          const liveMatchesSelectedBoard = Boolean(
+            live &&
+              live.status === "ready" &&
+              !live.loading &&
+              liveReadyMatchesBoard(live, activeColonyId, boardKey, baseBoardUrl),
+          );
+          const liveInFlightForBoard = Boolean(
+            retained && live && liveInFlightMatchesBoard(live, activeColonyId, baseBoardUrl),
+          );
+          if (retained && (liveMatchesSelectedBoard || liveInFlightForBoard)) {
+            // Already mounted once for this board within the same board scope:
+            // keep the same embed showing while a same-board reload is in
+            // flight instead of flickering back to the placeholder. Retained
+            // identity is only eligible when the live state revalidates for the
+            // selected board (ready match, or an in-flight reload still on the
+            // board's loopback path); loading/about:blank never is.
             embedReady = true;
             fallbackReason = null;
+            if (liveMatchesSelectedBoard) {
+              loadedEmbedId = embedId;
+              loadedBoardKey = boardKey;
+              loadedRetentionScopeKey = liveScopeKey;
+            }
+          } else if (live && liveMatchesSelectedBoard) {
+            loadedEmbedId = embedId;
+            loadedBoardKey = boardKey;
+            loadedRetentionScopeKey = liveScopeKey;
+            embedReady = true;
+            fallbackReason = null;
+          } else if (live) {
+            // Cold embed has not painted the board yet (loading, reloading,
+            // switching colonies, or still on about:blank); hold the loading
+            // placeholder instead of mounting a bare embed surface or the
+            // previous colony's document.
+            if (retained && liveReadyDoc && !liveMatchesSelectedBoard) {
+              // The live ready document no longer belongs to the selected
+              // board; drop retention so it cannot remount during a later load.
+              clearLoadedEmbedState();
+            }
+            embedLoading = true;
+            fallbackReason = null;
+            if (loadedBoardKey !== boardKey && isBoardTransitionEvidence(live)) {
+              // The embed left the previous document; drop stale retention so
+              // the new board can bind once ready.
+              clearLoadedEmbedState();
+            }
           } else if (est && (est.status === "error" || est.status === "unavailable")) {
+            clearLoadedEmbedState();
             fallbackReason = est.error || "Embedded web engine is unavailable";
           } else if (est && est.status === "closed") {
-            clearColdStartTimer();
+            resetColdStartState();
             embedId = null;
+            clearLoadedEmbedState();
             lastNavUrl = "";
             embedError = est.error || "Embedded web view closed.";
             fallbackReason = embedError;
@@ -847,6 +1586,36 @@ function registerColonyPanel(deps) {
         }
       } else if (embedUrl && !preferNative && creating && !fallbackReason) {
         fallbackReason = "Starting embedded Colony Board view...";
+      }
+
+      if (embedId && embedUrl && !preferNative && !disposed && !embedError && embedLoadingEvidence) {
+        if (!scopeChanged && !firstBoardNavNow && !embedReady) {
+          // Loading/about:blank evidence for the current scope with no tick
+          // pending: arm the deadline-aligned watchdog from the anchored
+          // navigation (for example a returning render accepted a ready
+          // document captured before the host started loading), or start a
+          // fresh cycle for an external loading transition on a retained
+          // document after an intervening switch.
+          noteColdStartLoading(embedId, currentSelectedBoard());
+        } else if (renderScopeKey && coldStartNavScopeKey === renderScopeKey) {
+          coldStartSawLoading = true;
+          coldStartAwaitingLoad = false;
+        }
+      }
+
+      if (
+        (scopeChanged || firstBoardNavNow) &&
+        embedId &&
+        embedUrl &&
+        !embedReady &&
+        !embedError &&
+        (embedLoading || preferNative) &&
+        !disposed
+      ) {
+        // The selected board changed on the same embed surface and no verified
+        // document for it is live yet: start the new board's grace window so a
+        // stuck switch recovers on the new board's own deadline.
+        scheduleColdStartWatchdog(embedId);
       }
 
       const singleTitle =
@@ -893,8 +1662,12 @@ function registerColonyPanel(deps) {
           onPress: () => {
             onRefresh();
             reloadNonce += 1;
-            clearColdStartTimer();
-            coldStartRetried = false;
+            // Manual Refresh starts a fresh load: clear the old cycle and let
+            // the upcoming refresh navigation anchor a new grace clock and
+            // re-arm the watchdog if the embed is still cold.
+            resetColdStartCycleState();
+            coldStartSwitched = false;
+            refreshNavPending = true;
             notifyPanelChanged();
           },
         }),
@@ -911,7 +1684,31 @@ function registerColonyPanel(deps) {
             size: "small",
             variant: "ghost",
             onPress: () => {
+              const wasNative = preferNative;
               preferNative = !preferNative;
+              if (wasNative && !preferNative && embedId && coldStartTimer && !coldStartRetried) {
+                const scopeKey = coldStartScopeKeyFor(
+                  embedId,
+                  currentSelectedBoard().scopeBoardKey,
+                );
+                const navIssuedForScope = Boolean(
+                  scopeKey &&
+                    coldStartNavScopeKey === scopeKey &&
+                    coldStartWaitStartedAt > 0 &&
+                    lastNavUrl === currentEmbedUrl(),
+                );
+                if (navIssuedForScope && coldStartWaitStartedAt > 0) {
+                  const elapsed = Date.now() - coldStartWaitStartedAt;
+                  if (elapsed >= COLD_START_LOADING_GRACE_MS) {
+                    // Grace elapsed while hidden behind Native for a board
+                    // whose navigation already started; retry promptly instead
+                    // of waiting for the next deferred watchdog tick. A board
+                    // whose first navigation is still deferred anchors its
+                    // grace when the Web render navigates it.
+                    scheduleColdStartWatchdog(embedId, 0);
+                  }
+                }
+              }
               notifyPanelChanged();
             },
           }),
@@ -1021,7 +1818,7 @@ function registerColonyPanel(deps) {
           w: "full",
           grow: 1,
         });
-      } else if (embedUrl && !preferNative && creating && !embedError) {
+      } else if (embedUrl && !preferNative && (creating || embedLoading) && !embedError) {
         body = ui.col(
           {
             key: "colony-embed-loading",

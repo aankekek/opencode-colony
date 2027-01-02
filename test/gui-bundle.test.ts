@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -350,7 +350,7 @@ function createMockWindowContext(options: {
       Message: createSignal<[unknown]>(),
     },
     Browser: {
-      Engine: () => "webview",
+      Engine: () => ({ state: "ready", downloads: false, policy: false }),
       Prepare: async () => {
         browserPrepareCalls.push(Date.now());
         return true;
@@ -519,6 +519,98 @@ function flushMicrotasks(ticks = 20) {
   })();
 }
 
+
+function embedReady(url: string) {
+  return {
+    status: "ready",
+    url,
+    title: "Colony Board",
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+  };
+}
+
+function embedLoading(url = "about:blank") {
+  return {
+    status: "loading",
+    url,
+    title: "Colony Board",
+    loading: true,
+    canGoBack: false,
+    canGoForward: false,
+  };
+}
+
+function createColonyPanelRig(options: {
+  sessionId: string;
+  boardUrl: string;
+  colonyId: string;
+  title?: string;
+  colonies?: Array<{ id: string; title: string; status: string }>;
+  selectedColonyId?: string | null;
+  embedCreateAsync?: (opts: unknown) => Promise<string>;
+  embedAvailable?: () => boolean;
+  onRefresh?: () => void;
+}) {
+  const uiMock = createUiMock();
+  const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+    "@opencode/ui": uiMock,
+  }) as {
+    registerColonyPanel: (deps: Record<string, unknown>) => {
+      panelContrib: ReturnType<typeof createMockContribution>;
+      resetEmbed: () => void;
+    };
+  };
+  const harness = createMockWindowContext({
+    session: { id: options.sessionId, directory: "/tmp/test-repo" },
+    rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+    embedCreateAsync: options.embedCreateAsync,
+    embedAvailable: options.embedAvailable,
+  });
+  const title = options.title ?? "Colony";
+  const colonies = options.colonies ?? [{ id: options.colonyId, title, status: "running" }];
+  const state: Record<string, any> = {
+    activeForThisSession: true,
+    sidebarShow: true,
+    snapshot: {
+      colonyId: options.colonyId,
+      title,
+      status: "running",
+      boardUrl: options.boardUrl,
+      members: [],
+      posts: [],
+      locks: [],
+    },
+    colonies,
+    selectedColonyId:
+      options.selectedColonyId === undefined ? options.colonyId : options.selectedColonyId,
+    boardUrl: options.boardUrl,
+    sessionId: options.sessionId,
+    serverId: "local",
+  };
+  registerColonyPanel({
+    ctx: harness.ctx,
+    Embeds: harness.ctx.GetService("Embeds"),
+    Browser: harness.ctx.GetService("Browser"),
+    Theme: harness.ctx.GetService("Theme"),
+    Tabs: harness.ctx.GetService("Tabs"),
+    Layout: harness.ctx.GetService("Layout"),
+    System: harness.ctx.GetService("System"),
+    Dialog: harness.ctx.GetService("Dialog"),
+    Toast: harness.ctx.GetService("Toast"),
+    changed: createSignal(),
+    getState: () => state,
+    onSelectColony: () => {},
+    onRefresh: options.onRefresh ?? (() => {}),
+    onCompleteColony: async () => {},
+    onExitColonyMode: async () => {},
+    onOpenSettings: () => {},
+  });
+  const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+  return { harness, state, view, panel: harness.panels[0]! };
+}
+
 describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
   test("panel ignores stale embed creation success and rejection after reset", async () => {
     const uiMock = createUiMock();
@@ -627,6 +719,14 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
     });
     const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
     try {
+      harness.setEmbedState("embed_1", {
+        status: "ready",
+        url: "http://127.0.0.1:43123/a",
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
       const panel = harness.panels[0]!;
 
       // Initially the embed becomes ready and renders the embedded board.
@@ -669,6 +769,14 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       expect(harness.embedCreateCalls).toHaveLength(1);
 
       // Clicking Retry Web View cleanly creates a fresh embed.
+      harness.setEmbedState("embed_2", {
+        status: "ready",
+        url: "http://127.0.0.1:43123/a",
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
       (getNodeProps(retryBtn!).onPress as () => void)();
       panel.render(view);
       expect(harness.embedCreateCalls).toHaveLength(2);
@@ -683,6 +791,5297 @@ describe("OpenCode v2 GUI experimental plugin (Psychoscript)", () => {
       expect(harness.embedCreateCalls).toHaveLength(2);
     } finally {
       harness.disposing.Fire();
+    }
+  });
+
+  test("panel first open keeps the loading placeholder while a cold embed loads and mounts the embed when ready without reopen", async () => {
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_cold_open", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_cold",
+    });
+    const boardUrl = "http://127.0.0.1:43123/?token=cold";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_cold",
+        title: "Cold First Open",
+        status: "completed",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [{ id: "sw_cold", title: "Cold First Open", status: "completed" }],
+      selectedColonyId: "sw_cold",
+      boardUrl,
+      sessionId: "ses_cold_open",
+      serverId: "local",
+    };
+    // Right after CreateAsync resolves the surface exists but the cold web
+    // engine has not painted the board yet.
+    harness.setEmbedState("embed_cold", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+
+      // While the embed is loading the panel must keep the in-panel loading
+      // placeholder instead of mounting a bare embed surface (blank white).
+      const loadingTree = panel.render(view);
+      expect(
+        findUiNode(loadingTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          loadingTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+
+      // The 1800ms cold-start watchdog must wait out the loading grace window
+      // instead of re-navigating a cold engine mid-load.
+      await new Promise((resolve) => setTimeout(resolve, 1900));
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      const stillLoadingTree = panel.render(view);
+      expect(
+        findUiNode(stillLoadingTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          stillLoadingTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+
+      // Once the board document is actually ready, the same embed mounts
+      // without the user closing/reopening the panel.
+      harness.setEmbedState("embed_cold", {
+        status: "ready",
+        url: boardUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_cold");
+      const readyTree = panel.render(view);
+      expect(
+        findUiNode(readyTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+      expect(
+        findUiNode(
+          readyTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("panel first open before the snapshot arrives shows the placeholder once the embed starts and mounts it when ready without reopen", async () => {
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_presnap", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_presnap",
+    });
+    const boardUrl = "http://127.0.0.1:43124/?token=presnap";
+    const state: Record<string, any> = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: null,
+      colonies: [],
+      selectedColonyId: null,
+      boardUrl: "",
+      sessionId: "ses_presnap",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_presnap", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      // First open while the initial snapshot poll is still in flight.
+      const emptyTree = panel.render(view);
+      expect(findUiNode(emptyTree, (_node, props) => props.key === "colony-empty")).toBeDefined();
+      expect(harness.embedCreateCalls).toHaveLength(0);
+
+      // The snapshot arrives; the panel starts the embed and keeps the loading
+      // placeholder while it cold-loads, without needing a reopen.
+      state.snapshot = {
+        colonyId: "sw_presnap",
+        title: "Pre-Snapshot Colony",
+        status: "completed",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      };
+      state.colonies = [{ id: "sw_presnap", title: "Pre-Snapshot Colony", status: "completed" }];
+      state.selectedColonyId = "sw_presnap";
+      state.boardUrl = boardUrl;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      const loadingTree = panel.render(view);
+      expect(
+        findUiNode(loadingTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          loadingTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+
+      harness.setEmbedState("embed_presnap", {
+        status: "ready",
+        url: boardUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_presnap");
+      const readyTree = panel.render(view);
+      expect(
+        findUiNode(readyTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+      expect(
+        findUiNode(
+          readyTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("panel keeps an already-shown embed mounted while reloading instead of flickering back to the placeholder", async () => {
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_reload", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_reload",
+    });
+    const boardUrl = "http://127.0.0.1:43125/?token=reload";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_reload",
+        title: "Reload Colony",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [{ id: "sw_reload", title: "Reload Colony", status: "running" }],
+      selectedColonyId: "sw_reload",
+      boardUrl,
+      sessionId: "ses_reload",
+      serverId: "local",
+    };
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      harness.setEmbedState("embed_reload", {
+        status: "ready",
+        url: boardUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+
+      const initialTree = panel.render(view);
+      expect(
+        findUiNode(
+          initialTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+
+      // Clicking Refresh navigates the embed and the host reports loading.
+      const refreshBtn = findUiNode(
+        initialTree,
+        (node, props) => node.type === "button" && props.key === "colony-refresh",
+      );
+      expect(refreshBtn).toBeDefined();
+      harness.setEmbedState("embed_reload", {
+        status: "loading",
+        url: boardUrl,
+        title: "Colony Board",
+        loading: true,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      (getNodeProps(refreshBtn!).onPress as () => void)();
+      const reloadingTree = panel.render(view);
+      expect(harness.embedNavigateCalls.at(-1)?.[0]).toBe("embed_reload");
+      expect(
+        findUiNode(
+          reloadingTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(
+        findUiNode(reloadingTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+
+      // A host state change while reloading still keeps the shown embed mounted.
+      harness.fireEmbedsChanged("embed_reload");
+      const changedTree = panel.render(view);
+      expect(
+        findUiNode(
+          changedTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(
+        findUiNode(changedTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+
+      // Once the reload completes the embed remains mounted and no new embed is created.
+      harness.setEmbedState("embed_reload", {
+        status: "ready",
+        url: boardUrl + "&_r=1",
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_reload");
+      const reloadedTree = panel.render(view);
+      expect(
+        findUiNode(
+          reloadedTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("cold-start watchdog survives a Native mode switch and recovers a stuck cold embed after returning to Web", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_native_watchdog", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_native_watchdog",
+    });
+    const boardUrl = "http://127.0.0.1:43126/?token=native";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_native",
+        title: "Native Switch",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [{ id: "sw_native", title: "Native Switch", status: "running" }],
+      selectedColonyId: "sw_native",
+      boardUrl,
+      sessionId: "ses_native_watchdog",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_native_watchdog", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+
+      // Switch to Native before the first 1800ms watchdog tick.
+      let tree = panel.render(view);
+      const toNative = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toNative).toBeDefined();
+      (getNodeProps(toNative!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(findUiNode(tree, (_node, props) => props.key === "colony-native-board")).toBeDefined();
+
+      // Watchdog ticks fire while Native: defer without navigating the unseen embed.
+      jest.advanceTimersByTime(1800);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      jest.advanceTimersByTime(1800);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+
+      // Back to Web while the cold embed is still loading.
+      const toWeb = findUiNode(
+        panel.render(view),
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toWeb).toBeDefined();
+      (getNodeProps(toWeb!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+
+      // The loading grace still holds until 6s from first cold start, then retries once.
+      jest.advanceTimersByTime(2399);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]?.[0]).toBe("embed_native_watchdog");
+
+      // No navigation storm later.
+      jest.advanceTimersByTime(12000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+
+      // Once ready, the recovered embed mounts.
+      harness.setEmbedState("embed_native_watchdog", {
+        status: "ready",
+        url: boardUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_native_watchdog");
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("cold-start watchdog defers a ready about:blank embed while Native, retries once after returning to Web, and is cleared on dispose", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_native_blank", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_native_blank",
+    });
+    const boardUrl = "http://127.0.0.1:43127/?token=blank";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_blank",
+        title: "Blank Native Switch",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [{ id: "sw_blank", title: "Blank Native Switch", status: "running" }],
+      selectedColonyId: "sw_blank",
+      boardUrl,
+      sessionId: "ses_native_blank",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_native_blank", {
+      status: "ready",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+
+      const toNative = findUiNode(
+        panel.render(view),
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toNative).toBeDefined();
+      (getNodeProps(toNative!).onPress as () => void)();
+
+      jest.advanceTimersByTime(1800);
+      jest.advanceTimersByTime(1800);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+
+      const toWeb = findUiNode(
+        panel.render(view),
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      (getNodeProps(toWeb!).onPress as () => void)();
+      const webTree = panel.render(view);
+      expect(
+        findUiNode(webTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+
+      jest.advanceTimersByTime(1799);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]?.[0]).toBe("embed_native_blank");
+
+      jest.advanceTimersByTime(12000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+
+      // Dispose clears any watchdog that could still be pending.
+      const disposeHarness = createMockWindowContext({
+        session: { id: "ses_native_dispose", directory: "/tmp/test-repo" },
+        rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+        embedCreateAsync: async () => "embed_native_dispose",
+      });
+      const disposeState = {
+        ...state,
+        sessionId: "ses_native_dispose",
+      };
+      disposeHarness.setEmbedState("embed_native_dispose", {
+        status: "loading",
+        url: "about:blank",
+        title: "Colony Board",
+        loading: true,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      registerColonyPanel({
+        ctx: disposeHarness.ctx,
+        Embeds: disposeHarness.ctx.GetService("Embeds"),
+        Browser: disposeHarness.ctx.GetService("Browser"),
+        Theme: disposeHarness.ctx.GetService("Theme"),
+        Tabs: disposeHarness.ctx.GetService("Tabs"),
+        Layout: disposeHarness.ctx.GetService("Layout"),
+        System: disposeHarness.ctx.GetService("System"),
+        Dialog: disposeHarness.ctx.GetService("Dialog"),
+        Toast: disposeHarness.ctx.GetService("Toast"),
+        changed: createSignal(),
+        getState: () => disposeState,
+        onSelectColony: () => {},
+        onRefresh: () => {},
+        onCompleteColony: async () => {},
+        onExitColonyMode: async () => {},
+        onOpenSettings: () => {},
+      });
+      const disposePanel = disposeHarness.panels[0]!;
+      disposePanel.render(view);
+      await flushMicrotasks();
+      const disposeNative = findUiNode(
+        disposePanel.render(view),
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      (getNodeProps(disposeNative!).onPress as () => void)();
+      jest.advanceTimersByTime(1800);
+      disposeHarness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(disposeHarness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("cold-start watchdog recovers exactly at the loading grace deadline after a late Native-to-Web switch", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_grace_deadline", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_grace_deadline",
+    });
+    const boardUrl = "http://127.0.0.1:43130/?token=grace";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_grace",
+        title: "Grace Deadline",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [{ id: "sw_grace", title: "Grace Deadline", status: "running" }],
+      selectedColonyId: "sw_grace",
+      boardUrl,
+      sessionId: "ses_grace_deadline",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_grace_deadline", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+
+      // Switch to Native before the first watchdog tick and stay there until 5500ms.
+      const toNative = findUiNode(
+        panel.render(view),
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toNative).toBeDefined();
+      (getNodeProps(toNative!).onPress as () => void)();
+      jest.advanceTimersByTime(5500);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+
+      // Return to Web at 5500ms: recovery must fire at the 6000ms grace deadline,
+      // not one extra 1800ms watchdog tick later at 7200ms.
+      const toWeb = findUiNode(
+        panel.render(view),
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toWeb).toBeDefined();
+      (getNodeProps(toWeb!).onPress as () => void)();
+      const webTree = panel.render(view);
+      expect(
+        findUiNode(webTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+
+      jest.advanceTimersByTime(499);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]?.[0]).toBe("embed_grace_deadline");
+
+      // No navigation storm later, and dispose leaves no timers or navigations behind.
+      jest.advanceTimersByTime(12000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(12000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("cold-start watchdog holds the 6000ms loading grace on continuous Web loads and clears a pending deadline immediately on dispose", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_grace_web", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_grace_web",
+    });
+    const boardUrl = "http://127.0.0.1:43131/?token=graceweb";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_grace_web",
+        title: "Grace Web",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [{ id: "sw_grace_web", title: "Grace Web", status: "running" }],
+      selectedColonyId: "sw_grace_web",
+      boardUrl,
+      sessionId: "ses_grace_web",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_grace_web", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+
+      jest.advanceTimersByTime(1800);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      jest.advanceTimersByTime(4199);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]?.[0]).toBe("embed_grace_web");
+      jest.advanceTimersByTime(12000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+
+      // A pending grace deadline is cleared immediately on dispose, before advancing timers.
+      const disposeHarness = createMockWindowContext({
+        session: { id: "ses_grace_dispose", directory: "/tmp/test-repo" },
+        rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+        embedCreateAsync: async () => "embed_grace_dispose",
+      });
+      const disposeState = {
+        ...state,
+        selectedColonyId: "sw_grace_web",
+        sessionId: "ses_grace_dispose",
+      };
+      disposeHarness.setEmbedState("embed_grace_dispose", {
+        status: "loading",
+        url: "about:blank",
+        title: "Colony Board",
+        loading: true,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      registerColonyPanel({
+        ctx: disposeHarness.ctx,
+        Embeds: disposeHarness.ctx.GetService("Embeds"),
+        Browser: disposeHarness.ctx.GetService("Browser"),
+        Theme: disposeHarness.ctx.GetService("Theme"),
+        Tabs: disposeHarness.ctx.GetService("Tabs"),
+        Layout: disposeHarness.ctx.GetService("Layout"),
+        System: disposeHarness.ctx.GetService("System"),
+        Dialog: disposeHarness.ctx.GetService("Dialog"),
+        Toast: disposeHarness.ctx.GetService("Toast"),
+        changed: createSignal(),
+        getState: () => disposeState,
+        onSelectColony: () => {},
+        onRefresh: () => {},
+        onCompleteColony: async () => {},
+        onExitColonyMode: async () => {},
+        onOpenSettings: () => {},
+      });
+      const disposePanel = disposeHarness.panels[0]!;
+      disposePanel.render(view);
+      await flushMicrotasks();
+      jest.advanceTimersByTime(5400);
+      expect(disposeHarness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(1);
+      disposeHarness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(disposeHarness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("cold-start watchdog recovers a stale ready wrong-colony document with one bounded navigation and mounts once the correct board is ready", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_stale_ready", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_stale_ready",
+    });
+    const boardUrl = "http://127.0.0.1:43135/?token=stale";
+    const selectedReadyUrl =
+      "http://127.0.0.1:43135/?token=stale&colonyId=sw_stale_a&conversationId=ses_stale_ready&embedded=1";
+    const staleReadyUrl =
+      "http://127.0.0.1:43135/?token=stale&colonyId=sw_stale_b&conversationId=ses_stale_ready&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_stale_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_stale_a", title: "Colony A", status: "running" },
+        { id: "sw_stale_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_stale_a",
+      boardUrl,
+      sessionId: "ses_stale_ready",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_stale_ready", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+
+      // The final host event reports a ready document on the correct origin/path
+      // but for a different colony. It must not cancel recovery.
+      harness.setEmbedState("embed_stale_ready", {
+        status: "ready",
+        url: staleReadyUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_stale_ready");
+      const staleTree = panel.render(view);
+      expect(
+        findUiNode(staleTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          staleTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(1799);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]?.[0]).toBe("embed_stale_ready");
+      expect(harness.embedNavigateCalls[0]?.[1]).toBe(selectedReadyUrl);
+
+      // Bounded: no navigation storm and no timers left behind.
+      jest.advanceTimersByTime(12000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(0);
+      const recoveredTree = panel.render(view);
+      expect(
+        findUiNode(recoveredTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+
+      // A correct ready document for the selected board mounts the same embed.
+      harness.setEmbedState("embed_stale_ready", {
+        status: "ready",
+        url: selectedReadyUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_stale_ready");
+      const mountedTree = panel.render(view);
+      expect(
+        findUiNode(
+          mountedTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+
+      // Dispose leaves no pending timers and no further navigation.
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("cold-start watchdog recovers a ready cold embed reporting the wrong port with one bounded navigation", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_wrong_port_recovery", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_wrong_port_ready",
+    });
+    const boardUrl = "http://127.0.0.1:43136/?token=wrongport";
+    const selectedReadyUrl =
+      "http://127.0.0.1:43136/?token=wrongport&colonyId=sw_wrong_port&conversationId=ses_wrong_port_recovery&embedded=1";
+    const wrongPortUrl =
+      "http://127.0.0.1:43137/?token=wrongport&colonyId=sw_wrong_port&conversationId=ses_wrong_port_recovery&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_wrong_port",
+        title: "Wrong Port Colony",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [{ id: "sw_wrong_port", title: "Wrong Port Colony", status: "running" }],
+      selectedColonyId: "sw_wrong_port",
+      boardUrl,
+      sessionId: "ses_wrong_port_recovery",
+      serverId: "local",
+    };
+    // The embed is already ready on a different board port when CreateAsync resolves.
+    harness.setEmbedState("embed_wrong_port_ready", {
+      status: "ready",
+      url: wrongPortUrl,
+      title: "Colony Board",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      const initialTree = panel.render(view);
+      expect(
+        findUiNode(initialTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          initialTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(1799);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]?.[0]).toBe("embed_wrong_port_ready");
+      expect(harness.embedNavigateCalls[0]?.[1]).toBe(selectedReadyUrl);
+
+      jest.advanceTimersByTime(12000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(0);
+
+      harness.setEmbedState("embed_wrong_port_ready", {
+        status: "ready",
+        url: selectedReadyUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_wrong_port_ready");
+      const mountedTree = panel.render(view);
+      expect(
+        findUiNode(
+          mountedTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("panel shows the loading placeholder instead of the previous colony document while switching colonies in the same session", async () => {
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_colony_switch", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_colony_switch",
+    });
+    const boardUrl = "http://127.0.0.1:43128/?token=shared";
+    const colonyAUrl =
+      "http://127.0.0.1:43128/?token=shared&colonyId=sw_a&conversationId=ses_colony_switch&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43128/?token=shared&colonyId=sw_b&conversationId=ses_colony_switch&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_a", title: "Colony A", status: "running" },
+        { id: "sw_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_a",
+      boardUrl,
+      sessionId: "ses_colony_switch",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_colony_switch", {
+      status: "ready",
+      url: colonyAUrl,
+      title: "Colony Board",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: (id: string) => {
+        state.selectedColonyId = id;
+      },
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+
+      const initialTree = panel.render(view);
+      expect(
+        findUiNode(
+          initialTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+
+      // Switch to colony B through the panel's colony selector. Init updates
+      // selectedColonyId and triggers a panel render while the embed still
+      // reports colony A's ready document.
+      const select = findUiNode(
+        initialTree,
+        (node, props) => node.type === "select" && props.key === "colony-select",
+      );
+      expect(select).toBeDefined();
+      (getNodeProps(select!).onChange as (ev: { value: string }) => void)({ value: "sw_b" });
+      const switchedTree = panel.render(view);
+      expect(harness.embedNavigateCalls.at(-1)?.[0]).toBe("embed_colony_switch");
+      expect(String(harness.embedNavigateCalls.at(-1)?.[1])).toContain("colonyId=sw_b");
+      expect(
+        findUiNode(switchedTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          switchedTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+
+      // The embed reports navigating/about:blank for B: keep the placeholder.
+      harness.setEmbedState("embed_colony_switch", {
+        status: "loading",
+        url: "about:blank",
+        title: "Colony Board",
+        loading: true,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_colony_switch");
+      const loadingTree = panel.render(view);
+      expect(
+        findUiNode(loadingTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          loadingTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+
+      // Colony B becomes ready and snapshots refresh; B mounts on the same embed.
+      state.snapshot = {
+        colonyId: "sw_b",
+        title: "Colony B",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      };
+      harness.setEmbedState("embed_colony_switch", {
+        status: "ready",
+        url: colonyBUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_colony_switch");
+      const readyTree = panel.render(view);
+      expect(
+        findUiNode(readyTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+      expect(
+        findUiNode(
+          readyTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("panel rejects a ready board document on the wrong port after transition evidence", async () => {
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_wrong_port", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_wrong_port",
+    });
+    const boardUrl = "http://127.0.0.1:43132/?token=shared";
+    const colonyAUrl =
+      "http://127.0.0.1:43132/?token=shared&colonyId=sw_a&conversationId=ses_wrong_port&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43132/?token=shared&colonyId=sw_b&conversationId=ses_wrong_port&embedded=1";
+    const colonyBWrongPortUrl =
+      "http://127.0.0.1:43199/?token=shared&colonyId=sw_b&conversationId=ses_wrong_port&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_a", title: "Colony A", status: "running" },
+        { id: "sw_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_a",
+      boardUrl,
+      sessionId: "ses_wrong_port",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_wrong_port", {
+      status: "ready",
+      url: colonyAUrl,
+      title: "Colony Board",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: (id: string) => {
+        state.selectedColonyId = id;
+      },
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      // Production buildBoardUrl embeds the selected colony and session on the initial URL.
+      const createdUrl = (harness.embedCreateCalls[0] as { url: string }).url;
+      expect(createdUrl).toContain("colonyId=sw_a");
+      expect(createdUrl).toContain("conversationId=ses_wrong_port");
+      expect(createdUrl).toContain("embedded=1");
+
+      const initialTree = panel.render(view);
+      expect(
+        findUiNode(
+          initialTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+
+      // Select colony B, then report loading/about:blank transition evidence.
+      const select = findUiNode(
+        initialTree,
+        (node, props) => node.type === "select" && props.key === "colony-select",
+      );
+      expect(select).toBeDefined();
+      (getNodeProps(select!).onChange as (ev: { value: string }) => void)({ value: "sw_b" });
+      panel.render(view);
+      harness.setEmbedState("embed_wrong_port", {
+        status: "loading",
+        url: "about:blank",
+        title: "Colony Board",
+        loading: true,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_wrong_port");
+      const loadingTree = panel.render(view);
+      expect(
+        findUiNode(loadingTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          loadingTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+
+      // Ready B document on the WRONG PORT must not mount even after transition evidence.
+      harness.setEmbedState("embed_wrong_port", {
+        status: "ready",
+        url: colonyBWrongPortUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_wrong_port");
+      const wrongPortTree = panel.render(view);
+      expect(
+        findUiNode(wrongPortTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          wrongPortTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+
+      // Correct-port B ready document still mounts on the same embed.
+      state.snapshot = {
+        colonyId: "sw_b",
+        title: "Colony B",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      };
+      harness.setEmbedState("embed_wrong_port", {
+        status: "ready",
+        url: colonyBUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_wrong_port");
+      const readyTree = panel.render(view);
+      expect(
+        findUiNode(readyTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+      expect(
+        findUiNode(
+          readyTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("panel rejects a late ready previous-colony document after the selected colony has mounted", async () => {
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_late_ready", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_late_ready",
+    });
+    const boardUrl = "http://127.0.0.1:43133/?token=shared";
+    const colonyAUrl =
+      "http://127.0.0.1:43133/?token=shared&colonyId=sw_late_a&conversationId=ses_late_ready&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43133/?token=shared&colonyId=sw_late_b&conversationId=ses_late_ready&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_late_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_late_a", title: "Colony A", status: "running" },
+        { id: "sw_late_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_late_a",
+      boardUrl,
+      sessionId: "ses_late_ready",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_late_ready", {
+      status: "ready",
+      url: colonyAUrl,
+      title: "Colony Board",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: (id: string) => {
+        state.selectedColonyId = id;
+      },
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      const initialTree = panel.render(view);
+      const select = findUiNode(
+        initialTree,
+        (node, props) => node.type === "select" && props.key === "colony-select",
+      );
+      expect(select).toBeDefined();
+      (getNodeProps(select!).onChange as (ev: { value: string }) => void)({ value: "sw_late_b" });
+      panel.render(view);
+
+      // Transition evidence, then colony B becomes ready and mounts.
+      harness.setEmbedState("embed_late_ready", {
+        status: "loading",
+        url: "about:blank",
+        title: "Colony Board",
+        loading: true,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_late_ready");
+      expect(
+        findUiNode(
+          panel.render(view),
+          (_node, props) => props.key === "colony-embed-loading",
+        ),
+      ).toBeDefined();
+
+      state.snapshot = {
+        colonyId: "sw_late_b",
+        title: "Colony B",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      };
+      harness.setEmbedState("embed_late_ready", {
+        status: "ready",
+        url: colonyBUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_late_ready");
+      const mountedTree = panel.render(view);
+      expect(
+        findUiNode(
+          mountedTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+
+      // A late ready document for colony A must be rejected as stale while B stays selected.
+      harness.setEmbedState("embed_late_ready", {
+        status: "ready",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_late_ready");
+      const staleTree = panel.render(view);
+      expect(
+        findUiNode(staleTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          staleTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+
+      // B ready again restores the mount on the same embed.
+      harness.setEmbedState("embed_late_ready", {
+        status: "ready",
+        url: colonyBUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_late_ready");
+      const restoredTree = panel.render(view);
+      expect(
+        findUiNode(
+          restoredTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("panel keeps missing-colonyId ready documents in the placeholder during an un-evidenced colony switch", async () => {
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_missing_id", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_missing_id",
+    });
+    const boardUrl = "http://127.0.0.1:43134/?token=shared";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_missing_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_missing_a", title: "Colony A", status: "running" },
+        { id: "sw_missing_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_missing_a",
+      boardUrl,
+      sessionId: "ses_missing_id",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_missing_id", {
+      status: "ready",
+      url: boardUrl,
+      title: "Colony Board",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: (id: string) => {
+        state.selectedColonyId = id;
+      },
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      const initialTree = panel.render(view);
+      expect(
+        findUiNode(
+          initialTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+
+      // The host omits both colonyId and transition evidence: an old ready
+      // document must stay in the placeholder while the selection switches.
+      const select = findUiNode(
+        initialTree,
+        (node, props) => node.type === "select" && props.key === "colony-select",
+      );
+      expect(select).toBeDefined();
+      (getNodeProps(select!).onChange as (ev: { value: string }) => void)({
+        value: "sw_missing_b",
+      });
+      const switchedTree = panel.render(view);
+      expect(
+        findUiNode(switchedTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          switchedTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+      const repeatedTree = panel.render(view);
+      expect(
+        findUiNode(repeatedTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          repeatedTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("panel mounts a ready cold embed through its Embeds.Changed subscription without a manual render", async () => {
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_subscription", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_subscription",
+    });
+    const boardUrl = "http://127.0.0.1:43129/?token=subscription";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_sub",
+        title: "Subscription Colony",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [{ id: "sw_sub", title: "Subscription Colony", status: "running" }],
+      selectedColonyId: "sw_sub",
+      boardUrl,
+      sessionId: "ses_subscription",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_subscription", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    const changed = createSignal();
+    let changedFires = 0;
+    changed.Connect(() => {
+      changedFires += 1;
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed,
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      const contrib = harness.panelContribs[0]!;
+      let lastTree: MockUiNode | undefined;
+      // Simulate the host: Contribution.Refresh triggers the panel render.
+      const hostRefresh = contrib.Refresh.bind(contrib);
+      contrib.Refresh = () => {
+        hostRefresh();
+        lastTree = panel.render(view);
+      };
+
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(
+        findUiNode(
+          lastTree,
+          (_node, props) => props.key === "colony-embed-loading",
+        ),
+      ).toBeDefined();
+
+      const refreshesBeforeReady = contrib._refreshes();
+      const firesBeforeReady = changedFires;
+      lastTree = undefined;
+      harness.setEmbedState("embed_subscription", {
+        status: "ready",
+        url: boardUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      // Fire the signal handler the panel subscribed to; no manual render.
+      harness.fireEmbedsChanged("embed_subscription");
+
+      expect(changedFires).toBeGreaterThan(firesBeforeReady);
+      expect(contrib._refreshes()).toBeGreaterThan(refreshesBeforeReady);
+      expect(lastTree).toBeDefined();
+      expect(
+        findUiNode(
+          lastTree,
+          (_node, props) => props.key === "colony-embed-loading",
+        ),
+      ).toBeUndefined();
+      expect(
+        findUiNode(
+          lastTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+    } finally {
+      harness.disposing.Fire();
+    }
+  });
+
+  test("R1: cold-start recovery resets across same-embed colony switches and recovers the new board", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_r1", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_r1",
+    });
+    const boardUrl = "http://127.0.0.1:43140/?token=r1";
+    const colonyAUrl =
+      "http://127.0.0.1:43140/?token=r1&colonyId=sw_r1_a&conversationId=ses_r1&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43140/?token=r1&colonyId=sw_r1_b&conversationId=ses_r1&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r1_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_r1_a", title: "Colony A", status: "running" },
+        { id: "sw_r1_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_r1_a",
+      boardUrl,
+      sessionId: "ses_r1",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r1", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+
+      // Colony A cold-start consumes its single recovery attempt at the grace deadline.
+      jest.advanceTimersByTime(1800);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      jest.advanceTimersByTime(4200);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r1", colonyAUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // A becomes ready and mounts on the same embed.
+      harness.setEmbedState("embed_r1", {
+        status: "ready",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r1");
+      const mountedA = panel.render(view);
+      expect(
+        findUiNode(
+          mountedA,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+
+      // Switch the same embed surface to colony B and render while the host
+      // still reports A's ready document; B must show the placeholder, not A.
+      state.selectedColonyId = "sw_r1_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r1_b", title: "Colony B" };
+      const switchedTree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r1", colonyBUrl]);
+      expect(
+        findUiNode(switchedTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          switchedTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+
+      // Final stale-ready A event arrives while B is selected.
+      harness.setEmbedState("embed_r1", {
+        status: "ready",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r1");
+      const staleTree = panel.render(view);
+      expect(
+        findUiNode(staleTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          staleTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Recovery navigates to B automatically, without a refresh or supplied B event.
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+      expect(harness.embedNavigateCalls[2]).toEqual(["embed_r1", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // Repeated stale-ready events for the same board cannot rearm a storm.
+      harness.fireEmbedsChanged("embed_r1");
+      const repeatedTree = panel.render(view);
+      expect(
+        findUiNode(repeatedTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          repeatedTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+
+      // B ready mounts on the same embed and leaves no timers behind.
+      harness.setEmbedState("embed_r1", {
+        status: "ready",
+        url: colonyBUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r1");
+      const mountedB = panel.render(view);
+      expect(
+        findUiNode(mountedB, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+      expect(
+        findUiNode(
+          mountedB,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R2: selection change before render never navigates the watchdog to the previous colony and recovers the selected board once", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_r2", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_r2",
+    });
+    const boardUrl = "http://127.0.0.1:43141/?token=r2";
+    const colonyAUrl =
+      "http://127.0.0.1:43141/?token=r2&colonyId=sw_r2_a&conversationId=ses_r2&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43141/?token=r2&colonyId=sw_r2_b&conversationId=ses_r2&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r2_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_r2_a", title: "Colony A", status: "running" },
+        { id: "sw_r2_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_r2_a",
+      boardUrl,
+      sessionId: "ses_r2",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r2", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Selection changes A -> B before any render updates lastNavUrl, then a
+      // stale-ready A event arrives before the pending watchdog fires.
+      state.selectedColonyId = "sw_r2_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r2_b", title: "Colony B" };
+      harness.setEmbedState("embed_r2", {
+        status: "ready",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r2");
+      expect(jest.getTimerCount()).toBe(1);
+
+      // The watchdog must reconcile its target with the current selection: it
+      // recovers B once and never navigates to A.
+      jest.advanceTimersByTime(1800);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r2", colonyBUrl]);
+      expect(harness.embedNavigateCalls.some((call) => call[1] === colonyAUrl)).toBe(false);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // The delayed render does not duplicate the recovery navigation.
+      const renderTree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r2", colonyBUrl]);
+      expect(
+        findUiNode(renderTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          renderTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+
+      // The final stale-ready A event neither navigates nor rearms a storm.
+      harness.setEmbedState("embed_r2", {
+        status: "ready",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r2");
+      const staleTree = panel.render(view);
+      expect(
+        findUiNode(staleTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          staleTree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // B ready mounts on the same embed.
+      harness.setEmbedState("embed_r2", {
+        status: "ready",
+        url: colonyBUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r2");
+      const mountedB = panel.render(view);
+      expect(
+        findUiNode(mountedB, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+      expect(
+        findUiNode(
+          mountedB,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+
+      // A stale-ready A document after B mounted is not mounted, does not
+      // navigate to A or rearm, and B remounts once its ready document returns.
+      harness.setEmbedState("embed_r2", {
+        status: "ready",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r2");
+      const staleAfterMount = panel.render(view);
+      expect(
+        findUiNode(staleAfterMount, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          staleAfterMount,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(0);
+
+      harness.setEmbedState("embed_r2", {
+        status: "ready",
+        url: colonyBUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r2");
+      const remountedB = panel.render(view);
+      expect(
+        findUiNode(
+          remountedB,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R2b: render-first colony switch recovers the new board at its own 6000ms grace deadline with no previous-colony navigation", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_r2b", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_r2b",
+    });
+    const boardUrl = "http://127.0.0.1:43142/?token=r2b";
+    const colonyAUrl =
+      "http://127.0.0.1:43142/?token=r2b&colonyId=sw_r2b_a&conversationId=ses_r2b&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43142/?token=r2b&colonyId=sw_r2b_b&conversationId=ses_r2b&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r2b_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_r2b_a", title: "Colony A", status: "running" },
+        { id: "sw_r2b_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_r2b_a",
+      boardUrl,
+      sessionId: "ses_r2b",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r2b", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+
+      // Selection changes to B and render happens before the pending A watchdog
+      // fires: render navigates to B once and starts B's grace clock.
+      state.selectedColonyId = "sw_r2b_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r2b_b", title: "Colony B" };
+      const switchedTree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r2b", colonyBUrl]);
+      expect(
+        findUiNode(switchedTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(1);
+
+      // No recovery at 5999ms, exactly one at the new board's 6000ms boundary.
+      jest.advanceTimersByTime(5999);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(1);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r2b", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // Single shot: no further navigation storm, no A navigation ever.
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls.some((call) => call[1] === colonyAUrl)).toBe(false);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // B ready mounts; dispose leaves zero timers.
+      harness.setEmbedState("embed_r2b", {
+        status: "ready",
+        url: colonyBUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r2b");
+      const mountedB = panel.render(view);
+      expect(
+        findUiNode(
+          mountedB,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R3: token refresh on the same colony does not reset the consumed recovery attempt", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_r3", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_r3",
+    });
+    const boardUrl = "http://127.0.0.1:43143/?token=old";
+    const rotatedBoardUrl = "http://127.0.0.1:43143/?token=rotated";
+    const colonyAUrl =
+      "http://127.0.0.1:43143/?token=old&colonyId=sw_r3_a&conversationId=ses_r3&embedded=1";
+    const rotatedAUrl =
+      "http://127.0.0.1:43143/?token=rotated&colonyId=sw_r3_a&conversationId=ses_r3&embedded=1";
+    const staleOtherColonyUrl =
+      "http://127.0.0.1:43143/?token=rotated&colonyId=sw_r3_other&conversationId=ses_r3&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r3_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [{ id: "sw_r3_a", title: "Colony A", status: "running" }],
+      selectedColonyId: "sw_r3_a",
+      boardUrl,
+      sessionId: "ses_r3",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r3", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+
+      // A consumes its recovery attempt, then mounts.
+      jest.advanceTimersByTime(6000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r3", colonyAUrl]);
+      harness.setEmbedState("embed_r3", {
+        status: "ready",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r3");
+      panel.render(view);
+
+      // Token rotation on the same colony/board path navigates the refreshed URL
+      // once, but must not reset the consumed recovery attempt for this board.
+      state.boardUrl = rotatedBoardUrl;
+      state.snapshot = { ...state.snapshot, boardUrl: rotatedBoardUrl };
+      panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r3", rotatedAUrl]);
+
+      // A stale ready document for another colony must not rearm recovery.
+      harness.setEmbedState("embed_r3", {
+        status: "ready",
+        url: staleOtherColonyUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r3");
+      const staleTree = panel.render(view);
+      expect(
+        findUiNode(staleTree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R4a: rapid A->B->A return with loading about:blank keeps the placeholder, anchors A grace, and recovers once", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_r4a", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_r4a",
+    });
+    const boardUrl = "http://127.0.0.1:43144/?token=r4a";
+    const colonyAUrl =
+      "http://127.0.0.1:43144/?token=r4a&colonyId=sw_r4a_a&conversationId=ses_r4a&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43144/?token=r4a&colonyId=sw_r4a_b&conversationId=ses_r4a&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r4a_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_r4a_a", title: "Colony A", status: "running" },
+        { id: "sw_r4a_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_r4a_a",
+      boardUrl,
+      sessionId: "ses_r4a",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r4a", {
+      status: "ready",
+      url: colonyAUrl,
+      title: "Colony Board",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      let tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+
+      // Select B and render while the host still reports A's ready document.
+      state.selectedColonyId = "sw_r4a_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r4a_b", title: "Colony B" };
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r4a", colonyBUrl]);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+
+      // Return to A while the host reports loading about:blank and render
+      // BEFORE the loading Embeds.Changed event arrives.
+      state.selectedColonyId = "sw_r4a_a";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r4a_a", title: "Colony A" };
+      harness.setEmbedState("embed_r4a", {
+        status: "loading",
+        url: "about:blank",
+        title: "Colony Board",
+        loading: true,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r4a", colonyAUrl]);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(1);
+
+      // The subsequent loading event sees the same scope and must keep the
+      // single A grace timer instead of dropping recovery.
+      harness.fireEmbedsChanged("embed_r4a");
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(1);
+
+      // A grace runs from the return navigation: no recovery before 6000ms.
+      jest.advanceTimersByTime(5999);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+      expect(harness.embedNavigateCalls[2]).toEqual(["embed_r4a", colonyAUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // Single shot: no later navigation storm.
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+
+      // A ready mounts on the same embed; timers stay zero.
+      harness.setEmbedState("embed_r4a", {
+        status: "ready",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r4a");
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R4b: Changed-first rapid A->B->A still keeps the placeholder and recovers A once", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_r4b", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_r4b",
+    });
+    const boardUrl = "http://127.0.0.1:43145/?token=r4b";
+    const colonyAUrl =
+      "http://127.0.0.1:43145/?token=r4b&colonyId=sw_r4b_a&conversationId=ses_r4b&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43145/?token=r4b&colonyId=sw_r4b_b&conversationId=ses_r4b&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r4b_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_r4b_a", title: "Colony A", status: "running" },
+        { id: "sw_r4b_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_r4b_a",
+      boardUrl,
+      sessionId: "ses_r4b",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r4b", {
+      status: "ready",
+      url: colonyAUrl,
+      title: "Colony Board",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      let tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+
+      // A -> B render while A's ready document is still reported.
+      state.selectedColonyId = "sw_r4b_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r4b_b", title: "Colony B" };
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r4b", colonyBUrl]);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+
+      // Return to A while loading about:blank, but the Changed event fires
+      // BEFORE the render.
+      state.selectedColonyId = "sw_r4b_a";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r4b_a", title: "Colony A" };
+      harness.setEmbedState("embed_r4b", {
+        status: "loading",
+        url: "about:blank",
+        title: "Colony Board",
+        loading: true,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r4b");
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r4b", colonyAUrl]);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(5999);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+      expect(harness.embedNavigateCalls[2]).toEqual(["embed_r4b", colonyAUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+
+      harness.setEmbedState("embed_r4b", {
+        status: "ready",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r4b");
+      tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R5: colony switch in Native defers B's first navigation to Web return and runs B grace from that navigation", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_r5", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_r5",
+    });
+    const boardUrl = "http://127.0.0.1:43146/?token=r5";
+    const colonyAUrl =
+      "http://127.0.0.1:43146/?token=r5&colonyId=sw_r5_a&conversationId=ses_r5&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43146/?token=r5&colonyId=sw_r5_b&conversationId=ses_r5&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r5_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_r5_a", title: "Colony A", status: "running" },
+        { id: "sw_r5_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_r5_a",
+      boardUrl,
+      sessionId: "ses_r5",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r5", {
+      status: "ready",
+      url: colonyAUrl,
+      title: "Colony Board",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      let tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+
+      // Switch to Native while A stays mounted.
+      const toNative = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toNative).toBeDefined();
+      (getNodeProps(toNative!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-native-board"),
+      ).toBeDefined();
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+
+      // Select B while Native: no navigation until Web returns.
+      state.selectedColonyId = "sw_r5_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r5_b", title: "Colony B" };
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-native-board"),
+      ).toBeDefined();
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(7000);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Return to Web at 7000ms: exactly ONE navigation total, to B, and B's
+      // loading grace anchors to this navigation.
+      const toWeb = findUiNode(
+        panel.render(view),
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toWeb).toBeDefined();
+      (getNodeProps(toWeb!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r5", colonyBUrl]);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeUndefined();
+
+      // The host reports loading between the navigation calls.
+      harness.setEmbedState("embed_r5", {
+        status: "loading",
+        url: "about:blank",
+        title: "Colony Board",
+        loading: true,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r5");
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // No second navigation at +0ms or +1800ms while B is loading.
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(1800);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Recovery fires at B's grace deadline: 6000ms after the return navigation.
+      jest.advanceTimersByTime(4198);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r5", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // Single shot: no navigation storm after the grace recovery.
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // B ready mounts on the same embed; timers zero.
+      harness.setEmbedState("embed_r5", {
+        status: "ready",
+        url: colonyBUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r5");
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R5 guard: a board already loading before Native recovers once at its original grace deadline after Web return", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_r5_guard", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_r5_guard",
+    });
+    const boardUrl = "http://127.0.0.1:43147/?token=r5guard";
+    const colonyAUrl =
+      "http://127.0.0.1:43147/?token=r5guard&colonyId=sw_r5_guard&conversationId=ses_r5_guard&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r5_guard",
+        title: "Pre-Native Loading",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [{ id: "sw_r5_guard", title: "Pre-Native Loading", status: "running" }],
+      selectedColonyId: "sw_r5_guard",
+      boardUrl,
+      sessionId: "ses_r5_guard",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r5_guard", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      let tree = panel.render(view);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+
+      const toNative = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toNative).toBeDefined();
+      (getNodeProps(toNative!).onPress as () => void)();
+      jest.advanceTimersByTime(5500);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+
+      const toWeb = findUiNode(
+        panel.render(view),
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toWeb).toBeDefined();
+      (getNodeProps(toWeb!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+
+      jest.advanceTimersByTime(499);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r5_guard", colonyAUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      jest.advanceTimersByTime(12000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R6 (LOW re-verify): missing-colonyId live URL flapping keeps B scope stable without a storm", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_r6", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_r6",
+    });
+    const boardUrl = "http://127.0.0.1:43148/?token=r6";
+    const colonyAUrl =
+      "http://127.0.0.1:43148/?token=r6&colonyId=sw_r6_a&conversationId=ses_r6&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43148/?token=r6&colonyId=sw_r6_b&conversationId=ses_r6&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r6_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_r6_a", title: "Colony A", status: "running" },
+        { id: "sw_r6_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_r6_a",
+      boardUrl,
+      sessionId: "ses_r6",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r6", {
+      status: "ready",
+      url: boardUrl,
+      title: "Colony Board",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      let tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+
+      // Select B while A's ready document omits colonyId.
+      state.selectedColonyId = "sw_r6_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r6_b", title: "Colony B" };
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Flap the reported URL identity absent -> present -> absent while B is
+      // selected; scope/timer must stay anchored to the selected board.
+      jest.advanceTimersByTime(500);
+      harness.setEmbedState("embed_r6", {
+        status: "ready",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r6");
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(500);
+      harness.setEmbedState("embed_r6", {
+        status: "ready",
+        url: boardUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r6");
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(500);
+      harness.setEmbedState("embed_r6", {
+        status: "ready",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r6");
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // The original 1800ms tick still fires (not reset by the flapping) and
+      // recovers B once.
+      jest.advanceTimersByTime(300);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r6", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // Further identity flapping cannot rearm a storm; B still stays in the
+      // placeholder until its matching document arrives.
+      harness.setEmbedState("embed_r6", {
+        status: "ready",
+        url: boardUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r6");
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(jest.getTimerCount()).toBe(0);
+
+      harness.setEmbedState("embed_r6", {
+        status: "ready",
+        url: colonyBUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r6");
+      tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R7 (MEDIUM 1): late loading event after A->B->A returning render still recovers A once at the grace boundary", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_r7", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_r7",
+    });
+    const boardUrl = "http://127.0.0.1:43155/?token=r7";
+    const colonyAUrl =
+      "http://127.0.0.1:43155/?token=r7&colonyId=sw_r7_a&conversationId=ses_r7&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43155/?token=r7&colonyId=sw_r7_b&conversationId=ses_r7&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r7_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_r7_a", title: "Colony A", status: "running" },
+        { id: "sw_r7_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_r7_a",
+      boardUrl,
+      sessionId: "ses_r7",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r7", {
+      status: "ready",
+      url: colonyAUrl,
+      title: "Colony Board",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      let tree = panel.render(view);
+      const embedNode = () =>
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        );
+      expect(embedNode()).toBeDefined();
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // A ready -> render B while the host still reports A's ready document.
+      state.selectedColonyId = "sw_r7_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r7_b", title: "Colony B" };
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r7", colonyBUrl]);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(embedNode()).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Return to A while the host still reports the pre-loading ready A doc.
+      state.selectedColonyId = "sw_r7_a";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r7_a", title: "Colony A" };
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r7", colonyAUrl]);
+      expect(embedNode()).toBeDefined();
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+
+      // Host starts loading/about:blank after that returning render; the
+      // loading event (and render) must arm A's fresh recovery window.
+      harness.setEmbedState("embed_r7", {
+        status: "loading",
+        url: "about:blank",
+        title: "Colony Board",
+        loading: true,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r7");
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(embedNode()).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(5999);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+      expect(harness.embedNavigateCalls[2]).toEqual(["embed_r7", colonyAUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+
+      harness.setEmbedState("embed_r7", {
+        status: "ready",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r7");
+      tree = panel.render(view);
+      expect(embedNode()).toBeDefined();
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R7 guard: same-board Refresh reload keeps the retained embed mounted without a watchdog storm", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_r7_guard", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_r7_guard",
+    });
+    const boardUrl = "http://127.0.0.1:43156/?token=r7guard";
+    const colonyAUrl =
+      "http://127.0.0.1:43156/?token=r7guard&colonyId=sw_r7_guard&conversationId=ses_r7_guard&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r7_guard",
+        title: "Reload Guard",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [{ id: "sw_r7_guard", title: "Reload Guard", status: "running" }],
+      selectedColonyId: "sw_r7_guard",
+      boardUrl,
+      sessionId: "ses_r7_guard",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r7_guard", {
+      status: "ready",
+      url: colonyAUrl,
+      title: "Colony Board",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      let tree = panel.render(view);
+      const refreshBtn = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-refresh",
+      );
+      expect(refreshBtn).toBeDefined();
+
+      // A same-board reload is in flight on the loopback board URL.
+      harness.setEmbedState("embed_r7_guard", {
+        status: "loading",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: true,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      (getNodeProps(refreshBtn!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(0);
+
+      harness.fireEmbedsChanged("embed_r7_guard");
+      tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(10000);
+      harness.fireEmbedsChanged("embed_r7_guard");
+      tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+
+      harness.setEmbedState("embed_r7_guard", {
+        status: "ready",
+        url: colonyAUrl + "&_r=1",
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r7_guard");
+      tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R8 (MEDIUM 2): pending A creation resolved after selecting B never credits or double-navigates B", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    let resolveCreate: ((id: string) => void) | null = null;
+    const harness = createMockWindowContext({
+      session: { id: "ses_r8", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: () =>
+        new Promise<string>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    });
+    const boardUrl = "http://127.0.0.1:43157/?token=r8";
+    const colonyAUrl =
+      "http://127.0.0.1:43157/?token=r8&colonyId=sw_r8_a&conversationId=ses_r8&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43157/?token=r8&colonyId=sw_r8_b&conversationId=ses_r8&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r8_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_r8_a", title: "Colony A", status: "running" },
+        { id: "sw_r8_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_r8_a",
+      boardUrl,
+      sessionId: "ses_r8",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r8", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect((harness.embedCreateCalls[0] as { url: string }).url).toBe(colonyAUrl);
+
+      // Switch to Native while A's creation is still pending.
+      let tree = panel.render(view);
+      const toNative = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toNative).toBeDefined();
+      (getNodeProps(toNative!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(findUiNode(tree, (_node, props) => props.key === "colony-native-board")).toBeDefined();
+
+      // Select B before A's creation resolves.
+      state.selectedColonyId = "sw_r8_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r8_b", title: "Colony B" };
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+
+      // A's creation resolves while B is selected and the host is loading.
+      expect(resolveCreate).not.toBeNull();
+      resolveCreate!("embed_r8");
+      await flushMicrotasks();
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Native ticks continue deferring without navigating.
+      jest.advanceTimersByTime(7799);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Return to Web at 7799ms: the render issues B's first navigation and
+      // anchors B's grace clock there. The old deferred tick must not fire a
+      // second navigation at 7800ms.
+      tree = panel.render(view);
+      const toWeb = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toWeb).toBeDefined();
+      (getNodeProps(toWeb!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r8", colonyBUrl]);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      harness.fireEmbedsChanged("embed_r8");
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Recovery fires at B's navigation + 6000ms, not one tick later.
+      jest.advanceTimersByTime(5998);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r8", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls.some((call) => call[1] === colonyAUrl)).toBe(false);
+      expect(jest.getTimerCount()).toBe(0);
+
+      harness.setEmbedState("embed_r8", {
+        status: "ready",
+        url: colonyBUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r8");
+      tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R9 (MEDIUM 3): watchdog-first deferred navigation starts B's load and recovery still fires once at grace expiry", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_r9", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_r9",
+    });
+    const boardUrl = "http://127.0.0.1:43158/?token=r9";
+    const colonyAUrl =
+      "http://127.0.0.1:43158/?token=r9&colonyId=sw_r9_a&conversationId=ses_r9&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43158/?token=r9&colonyId=sw_r9_b&conversationId=ses_r9&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r9_a",
+        title: "Colony A",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [
+        { id: "sw_r9_a", title: "Colony A", status: "running" },
+        { id: "sw_r9_b", title: "Colony B", status: "running" },
+      ],
+      selectedColonyId: "sw_r9_a",
+      boardUrl,
+      sessionId: "ses_r9",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r9", {
+      status: "ready",
+      url: colonyAUrl,
+      title: "Colony Board",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      let tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+
+      // Mount A -> Native -> select B.
+      const toNative = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toNative).toBeDefined();
+      (getNodeProps(toNative!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(findUiNode(tree, (_node, props) => props.key === "colony-native-board")).toBeDefined();
+
+      state.selectedColonyId = "sw_r9_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r9_b", title: "Colony B" };
+      tree = panel.render(view);
+      expect(findUiNode(tree, (_node, props) => props.key === "colony-native-board")).toBeDefined();
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(7199);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Return to Web at 7199ms, but delay the render until after the pending
+      // 7200ms tick fires while the host still reports A's stale ready doc.
+      tree = panel.render(view);
+      const toWeb = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toWeb).toBeDefined();
+      (getNodeProps(toWeb!).onPress as () => void)();
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r9", colonyBUrl]);
+      expect(jest.getTimerCount()).toBeLessThanOrEqual(1);
+
+      // Repeated stale-ready events after the tick navigation do not storm.
+      for (let i = 0; i < 2; i++) {
+        harness.fireEmbedsChanged("embed_r9");
+        tree = panel.render(view);
+        expect(
+          findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+        ).toBeDefined();
+        expect(harness.embedNavigateCalls).toHaveLength(1);
+      }
+
+      // Loading/about:blank arrives; recovery fires once at tick + 6000ms.
+      harness.setEmbedState("embed_r9", {
+        status: "loading",
+        url: "about:blank",
+        title: "Colony Board",
+        loading: true,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r9");
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(5999);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r9", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // Stale-ready events after recovery do not rearm or storm.
+      harness.setEmbedState("embed_r9", {
+        status: "ready",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r9");
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(jest.getTimerCount()).toBe(0);
+
+      harness.setEmbedState("embed_r9", {
+        status: "ready",
+        url: colonyBUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r9");
+      tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R10 (LOW 1): snapshot colonyId flapping with null selection keeps one scope and recovers at the original deadline", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_r10", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_r10",
+    });
+    const boardUrl = "http://127.0.0.1:43159/?token=r10";
+    const colonyFlapUrl =
+      "http://127.0.0.1:43159/?token=r10&colonyId=sw_r10&conversationId=ses_r10&embedded=1";
+    const state: Record<string, any> = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r10",
+        title: "Flap Colony",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [{ id: "sw_r10", title: "Flap Colony", status: "running" }],
+      selectedColonyId: null,
+      boardUrl,
+      sessionId: "ses_r10",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r10", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {},
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      let tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Alternate absent/present snapshot colony identity every 1s x5 while
+      // the embed is still loading. None of these flips may reset the scope.
+      for (let i = 1; i <= 5; i++) {
+        jest.advanceTimersByTime(1000);
+        if (i % 2 === 1) {
+          state.snapshot = { ...state.snapshot, colonyId: undefined };
+        } else {
+          state.snapshot = { ...state.snapshot, colonyId: "sw_r10" };
+        }
+        tree = panel.render(view);
+        expect(
+          findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+        ).toBeDefined();
+        expect(jest.getTimerCount()).toBe(1);
+      }
+      expect(harness.embedNavigateCalls).toHaveLength(5);
+      const absentUrl = harness.embedNavigateCalls[4]![1];
+      expect(String(absentUrl)).not.toContain("colonyId=");
+
+      // Recovery still fires at 6000ms from the original scope observation
+      // (t=0), not 6000ms after the latest flapping transition.
+      jest.advanceTimersByTime(1000);
+      expect(harness.embedNavigateCalls).toHaveLength(6);
+      expect(harness.embedNavigateCalls[5]).toEqual(["embed_r10", absentUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // Sixth flip after recovery: one URL-change navigation at most, and no
+      // rearmed grace watchdog.
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r10" };
+      tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(harness.embedNavigateCalls).toHaveLength(7);
+      expect(String(harness.embedNavigateCalls[6]![1])).toContain("colonyId=sw_r10");
+      expect(jest.getTimerCount()).toBe(0);
+
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(7);
+      expect(jest.getTimerCount()).toBe(0);
+
+      harness.setEmbedState("embed_r10", {
+        status: "ready",
+        url: colonyFlapUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r10");
+      tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R11 (LOW 2): manual Refresh during a stuck cold load re-arms the watchdog anchored at the refresh navigation", async () => {
+    jest.useFakeTimers();
+    const uiMock = createUiMock();
+    const { registerColonyPanel } = loadGuiCommonJs(join(GUI_DIR, "panel.js"), {
+      "@opencode/ui": uiMock,
+    }) as {
+      registerColonyPanel: (deps: Record<string, unknown>) => { panelContrib: ReturnType<typeof createMockContribution>; resetEmbed: () => void };
+    };
+    const harness = createMockWindowContext({
+      session: { id: "ses_r11", directory: "/tmp/test-repo" },
+      rpcHandler: async () => ({ ok: true, json: { output: {} } }),
+      embedCreateAsync: async () => "embed_r11",
+    });
+    const boardUrl = "http://127.0.0.1:43160/?token=r11";
+    const colonyAUrl =
+      "http://127.0.0.1:43160/?token=r11&colonyId=sw_r11&conversationId=ses_r11&embedded=1";
+    const state = {
+      activeForThisSession: true,
+      sidebarShow: true,
+      snapshot: {
+        colonyId: "sw_r11",
+        title: "Refresh Cold",
+        status: "running",
+        boardUrl,
+        members: [],
+        posts: [],
+        locks: [],
+      },
+      colonies: [{ id: "sw_r11", title: "Refresh Cold", status: "running" }],
+      selectedColonyId: "sw_r11",
+      boardUrl,
+      sessionId: "ses_r11",
+      serverId: "local",
+    };
+    harness.setEmbedState("embed_r11", {
+      status: "loading",
+      url: "about:blank",
+      title: "Colony Board",
+      loading: true,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    let refreshCalls = 0;
+    registerColonyPanel({
+      ctx: harness.ctx,
+      Embeds: harness.ctx.GetService("Embeds"),
+      Browser: harness.ctx.GetService("Browser"),
+      Theme: harness.ctx.GetService("Theme"),
+      Tabs: harness.ctx.GetService("Tabs"),
+      Layout: harness.ctx.GetService("Layout"),
+      System: harness.ctx.GetService("System"),
+      Dialog: harness.ctx.GetService("Dialog"),
+      Toast: harness.ctx.GetService("Toast"),
+      changed: createSignal(),
+      getState: () => state,
+      onSelectColony: () => {},
+      onRefresh: () => {
+        refreshCalls += 1;
+      },
+      onCompleteColony: async () => {},
+      onExitColonyMode: async () => {},
+      onOpenSettings: () => {},
+    });
+    const view = { Handler: (fn: (...args: unknown[]) => unknown) => fn };
+    try {
+      const panel = harness.panels[0]!;
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+
+      // Stuck cold load with a pending watchdog tick.
+      jest.advanceTimersByTime(5000);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(1);
+      let tree = panel.render(view);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      const refreshBtn = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-refresh",
+      );
+      expect(refreshBtn).toBeDefined();
+      (getNodeProps(refreshBtn!).onPress as () => void)();
+      expect(refreshCalls).toBe(1);
+      expect(jest.getTimerCount()).toBe(0);
+
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      const refreshUrl = harness.embedNavigateCalls[0]![1];
+      expect(String(refreshUrl)).not.toBe(colonyAUrl);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Exactly one recovery navigation at refresh navigation + 6000ms.
+      jest.advanceTimersByTime(5999);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r11", refreshUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(jest.getTimerCount()).toBe(0);
+
+      harness.setEmbedState("embed_r11", {
+        status: "ready",
+        url: colonyAUrl,
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_r11");
+      tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(harness.embedCloseCalls).toHaveLength(0);
+
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R12a (MEDIUM): Path 1A watchdog-first after CreateAsync(A) resolves with B selected defers B's first nav and recovers once at B-nav+6000", async () => {
+    jest.useFakeTimers();
+    let resolveCreate: ((id: string) => void) | null = null;
+    const rig = createColonyPanelRig({
+      sessionId: "ses_r12a",
+      boardUrl: "http://127.0.0.1:43171/?token=r12a",
+      colonyId: "sw_r12a_a",
+      title: "Colony A",
+      colonies: [
+        { id: "sw_r12a_a", title: "Colony A", status: "running" },
+        { id: "sw_r12a_b", title: "Colony B", status: "running" },
+      ],
+      embedCreateAsync: () =>
+        new Promise<string>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    });
+    const { harness, state, view, panel } = rig;
+    const colonyBUrl =
+      "http://127.0.0.1:43171/?token=r12a&colonyId=sw_r12a_b&conversationId=ses_r12a&embedded=1";
+    try {
+      harness.setEmbedState("embed_r12a", embedLoading());
+      panel.render(view);
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      state.selectedColonyId = "sw_r12a_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r12a_b", title: "Colony B" };
+      resolveCreate!("embed_r12a");
+      await flushMicrotasks();
+      jest.advanceTimersByTime(50);
+      harness.fireEmbedsChanged("embed_r12a");
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+
+      // Loading before B was ever navigated must not credit B as navigated or
+      // consume its recovery: wait out grace, then issue deferred first nav.
+      jest.advanceTimersByTime(5949);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(1);
+      jest.advanceTimersByTime(51);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r12a", colonyBUrl]);
+
+      jest.advanceTimersByTime(5999);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r12a", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R12b (MEDIUM): Path 1A render at 5999 issues one B nav and recovers at 5999+6000 with no 6050 double", async () => {
+    jest.useFakeTimers();
+    let resolveCreate: ((id: string) => void) | null = null;
+    const rig = createColonyPanelRig({
+      sessionId: "ses_r12b",
+      boardUrl: "http://127.0.0.1:43172/?token=r12b",
+      colonyId: "sw_r12b_a",
+      title: "Colony A",
+      colonies: [
+        { id: "sw_r12b_a", title: "Colony A", status: "running" },
+        { id: "sw_r12b_b", title: "Colony B", status: "running" },
+      ],
+      embedCreateAsync: () =>
+        new Promise<string>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    });
+    const { harness, state, view, panel } = rig;
+    const colonyBUrl =
+      "http://127.0.0.1:43172/?token=r12b&colonyId=sw_r12b_b&conversationId=ses_r12b&embedded=1";
+    try {
+      harness.setEmbedState("embed_r12b", embedLoading());
+      panel.render(view);
+      state.selectedColonyId = "sw_r12b_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r12b_b", title: "Colony B" };
+      resolveCreate!("embed_r12b");
+      await flushMicrotasks();
+      jest.advanceTimersByTime(50);
+      harness.fireEmbedsChanged("embed_r12b");
+
+      jest.advanceTimersByTime(5949);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r12b", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // The old 6050ms tick must be discarded by the render navigation.
+      jest.advanceTimersByTime(51);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(5948);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r12b", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R12c (MEDIUM): Path 1B mounted A to B with two loading Changed before render preserves B's watchdog recovery", async () => {
+    jest.useFakeTimers();
+    const rig = createColonyPanelRig({
+      sessionId: "ses_r12c",
+      boardUrl: "http://127.0.0.1:43173/?token=r12c",
+      colonyId: "sw_r12c_a",
+      title: "Colony A",
+      colonies: [
+        { id: "sw_r12c_a", title: "Colony A", status: "running" },
+        { id: "sw_r12c_b", title: "Colony B", status: "running" },
+      ],
+      embedCreateAsync: async () => "embed_r12c",
+    });
+    const { harness, state, view, panel } = rig;
+    const colonyAUrl =
+      "http://127.0.0.1:43173/?token=r12c&colonyId=sw_r12c_a&conversationId=ses_r12c&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43173/?token=r12c&colonyId=sw_r12c_b&conversationId=ses_r12c&embedded=1";
+    try {
+      harness.setEmbedState("embed_r12c", embedReady(colonyAUrl));
+      panel.render(view);
+      await flushMicrotasks();
+      panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+
+      state.selectedColonyId = "sw_r12c_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r12c_b", title: "Colony B" };
+      harness.setEmbedState("embed_r12c", embedLoading());
+      harness.fireEmbedsChanged("embed_r12c");
+      jest.advanceTimersByTime(20);
+      harness.fireEmbedsChanged("embed_r12c");
+
+      jest.advanceTimersByTime(5980);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(1);
+      jest.advanceTimersByTime(20);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r12c", colonyBUrl]);
+
+      jest.advanceTimersByTime(5999);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r12c", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls.some((call) => call[1] === colonyAUrl)).toBe(false);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R12d (MEDIUM): Path 1B render at 5000 does not re-navigate at 6020 and recovers at 5000+6000", async () => {
+    jest.useFakeTimers();
+    const rig = createColonyPanelRig({
+      sessionId: "ses_r12d",
+      boardUrl: "http://127.0.0.1:43174/?token=r12d",
+      colonyId: "sw_r12d_a",
+      title: "Colony A",
+      colonies: [
+        { id: "sw_r12d_a", title: "Colony A", status: "running" },
+        { id: "sw_r12d_b", title: "Colony B", status: "running" },
+      ],
+      embedCreateAsync: async () => "embed_r12d",
+    });
+    const { harness, state, view, panel } = rig;
+    const colonyAUrl =
+      "http://127.0.0.1:43174/?token=r12d&colonyId=sw_r12d_a&conversationId=ses_r12d&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43174/?token=r12d&colonyId=sw_r12d_b&conversationId=ses_r12d&embedded=1";
+    try {
+      harness.setEmbedState("embed_r12d", embedReady(colonyAUrl));
+      panel.render(view);
+      await flushMicrotasks();
+      panel.render(view);
+
+      state.selectedColonyId = "sw_r12d_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r12d_b", title: "Colony B" };
+      harness.setEmbedState("embed_r12d", embedLoading());
+      harness.fireEmbedsChanged("embed_r12d");
+      jest.advanceTimersByTime(20);
+      harness.fireEmbedsChanged("embed_r12d");
+      jest.advanceTimersByTime(4980);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+
+      panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r12d", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // 1020ms into B's load the old 6020ms tick must not fire.
+      jest.advanceTimersByTime(1020);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(4979);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r12d", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R13a (LOW 2): Refresh before boardUrl does not leak pending into a later token rotation", async () => {
+    jest.useFakeTimers();
+    const rig = createColonyPanelRig({
+      sessionId: "ses_r13a",
+      boardUrl: "",
+      colonyId: "sw_r13a",
+      embedCreateAsync: async () => "embed_r13a",
+    });
+    const { harness, state, view, panel } = rig;
+    const boardUrl = "http://127.0.0.1:43175/?token=r13a";
+    const rotatedBoardUrl = "http://127.0.0.1:43175/?token=r13a_rotated";
+    try {
+      let tree = panel.render(view);
+      const refreshBtn = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-refresh",
+      );
+      expect(refreshBtn).toBeDefined();
+      harness.setEmbedState("embed_r13a", embedLoading());
+      (getNodeProps(refreshBtn!).onPress as () => void)();
+
+      state.boardUrl = boardUrl;
+      state.snapshot = { ...state.snapshot, boardUrl };
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      const createUrl = (harness.embedCreateCalls[0] as { url: string }).url;
+      expect(createUrl).toContain("_r=1");
+
+      jest.advanceTimersByTime(6000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r13a", createUrl]);
+      harness.setEmbedState("embed_r13a", embedReady(createUrl));
+      harness.fireEmbedsChanged("embed_r13a");
+      tree = panel.render(view);
+      expect(
+        findUiNode(
+          tree,
+          (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+        ),
+      ).toBeDefined();
+
+      // Later token rotation navigates once but must not revive the consumed recovery.
+      state.boardUrl = rotatedBoardUrl;
+      state.snapshot = { ...state.snapshot, boardUrl: rotatedBoardUrl };
+      harness.setEmbedState("embed_r13a", embedLoading());
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(String(harness.embedNavigateCalls[1]![1])).toContain("token=r13a_rotated");
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R13b (LOW 2): Refresh in Native then switch B clears pending before deferred-first navigation", async () => {
+    jest.useFakeTimers();
+    let refreshCalls = 0;
+    const rig = createColonyPanelRig({
+      sessionId: "ses_r13b",
+      boardUrl: "http://127.0.0.1:43176/?token=r13b",
+      colonyId: "sw_r13b_a",
+      title: "Colony A",
+      colonies: [
+        { id: "sw_r13b_a", title: "Colony A", status: "running" },
+        { id: "sw_r13b_b", title: "Colony B", status: "running" },
+      ],
+      embedCreateAsync: async () => "embed_r13b",
+      onRefresh: () => {
+        refreshCalls += 1;
+      },
+    });
+    const { harness, state, view, panel } = rig;
+    const colonyAUrl =
+      "http://127.0.0.1:43176/?token=r13b&colonyId=sw_r13b_a&conversationId=ses_r13b&embedded=1";
+    const deferredBUrl =
+      "http://127.0.0.1:43176/?token=r13b&colonyId=sw_r13b_b&conversationId=ses_r13b&_r=1&embedded=1";
+    try {
+      harness.setEmbedState("embed_r13b", embedReady(colonyAUrl));
+      panel.render(view);
+      await flushMicrotasks();
+      let tree = panel.render(view);
+
+      let toggle = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toggle).toBeDefined();
+      (getNodeProps(toggle!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(findUiNode(tree, (_node, props) => props.key === "colony-native-board")).toBeDefined();
+
+      const refreshBtn = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-refresh",
+      );
+      expect(refreshBtn).toBeDefined();
+      (getNodeProps(refreshBtn!).onPress as () => void)();
+      expect(refreshCalls).toBe(1);
+      panel.render(view);
+
+      state.selectedColonyId = "sw_r13b_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r13b_b", title: "Colony B" };
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(1);
+
+      toggle = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toggle).toBeDefined();
+      (getNodeProps(toggle!).onPress as () => void)();
+      // Watchdog-first deferred navigation to B carries the current URL once.
+      jest.advanceTimersByTime(1800);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r13b", deferredBUrl]);
+
+      // Consume B's recovery at deferred nav + 6000.
+      harness.setEmbedState("embed_r13b", embedLoading());
+      harness.fireEmbedsChanged("embed_r13b");
+      jest.advanceTimersByTime(6000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r13b", deferredBUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      harness.setEmbedState("embed_r13b", embedReady(deferredBUrl));
+      harness.fireEmbedsChanged("embed_r13b");
+      panel.render(view);
+
+      // Later token rotation on B must not revive the consumed recovery.
+      state.boardUrl = "http://127.0.0.1:43176/?token=r13b_rotated";
+      state.snapshot = { ...state.snapshot, boardUrl: state.boardUrl };
+      harness.setEmbedState("embed_r13b", embedLoading());
+      panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+      expect(String(harness.embedNavigateCalls[2]![1])).toContain("token=r13b_rotated");
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R13c (LOW 2): Render-first B after Refresh in Native uses switch source and recovers stale-ready at 1800", async () => {
+    jest.useFakeTimers();
+    const rig = createColonyPanelRig({
+      sessionId: "ses_r13c",
+      boardUrl: "http://127.0.0.1:43177/?token=r13c",
+      colonyId: "sw_r13c_a",
+      title: "Colony A",
+      colonies: [
+        { id: "sw_r13c_a", title: "Colony A", status: "running" },
+        { id: "sw_r13c_b", title: "Colony B", status: "running" },
+      ],
+      embedCreateAsync: async () => "embed_r13c",
+    });
+    const { harness, state, view, panel } = rig;
+    const colonyAUrl =
+      "http://127.0.0.1:43177/?token=r13c&colonyId=sw_r13c_a&conversationId=ses_r13c&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43177/?token=r13c&colonyId=sw_r13c_b&conversationId=ses_r13c&_r=1&embedded=1";
+    try {
+      harness.setEmbedState("embed_r13c", embedReady(colonyAUrl));
+      panel.render(view);
+      await flushMicrotasks();
+      let tree = panel.render(view);
+
+      let toggle = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toggle).toBeDefined();
+      (getNodeProps(toggle!).onPress as () => void)();
+      tree = panel.render(view);
+      const refreshBtn = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-refresh",
+      );
+      expect(refreshBtn).toBeDefined();
+      (getNodeProps(refreshBtn!).onPress as () => void)();
+      panel.render(view);
+
+      state.selectedColonyId = "sw_r13c_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r13c_b", title: "Colony B" };
+      tree = panel.render(view);
+      toggle = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toggle).toBeDefined();
+      (getNodeProps(toggle!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r13c", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(1799);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r13c", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R14a (LOW 3): deferred-first stale-ready then Native loading at elapsed 5500 recovers exactly at 6000", async () => {
+    jest.useFakeTimers();
+    const rig = createColonyPanelRig({
+      sessionId: "ses_r14a",
+      boardUrl: "http://127.0.0.1:43178/?token=r14a",
+      colonyId: "sw_r14a_a",
+      title: "Colony A",
+      colonies: [
+        { id: "sw_r14a_a", title: "Colony A", status: "running" },
+        { id: "sw_r14a_b", title: "Colony B", status: "running" },
+      ],
+      embedCreateAsync: async () => "embed_r14a",
+    });
+    const { harness, state, view, panel } = rig;
+    const colonyAUrl =
+      "http://127.0.0.1:43178/?token=r14a&colonyId=sw_r14a_a&conversationId=ses_r14a&embedded=1";
+    const colonyBUrl =
+      "http://127.0.0.1:43178/?token=r14a&colonyId=sw_r14a_b&conversationId=ses_r14a&embedded=1";
+    try {
+      harness.setEmbedState("embed_r14a", embedReady(colonyAUrl));
+      panel.render(view);
+      await flushMicrotasks();
+      let tree = panel.render(view);
+
+      // Select B while the host still reports A's stale ready document; the
+      // watchdog issues B's deferred first navigation at 1800ms.
+      state.selectedColonyId = "sw_r14a_b";
+      state.snapshot = { ...state.snapshot, colonyId: "sw_r14a_b", title: "Colony B" };
+      harness.fireEmbedsChanged("embed_r14a");
+      jest.advanceTimersByTime(1800);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r14a", colonyBUrl]);
+
+      tree = panel.render(view);
+      let toggle = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toggle).toBeDefined();
+      (getNodeProps(toggle!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // Loading arrives while Native at elapsed 5500: timer must align to 6000.
+      jest.advanceTimersByTime(5500);
+      harness.setEmbedState("embed_r14a", embedLoading());
+      harness.fireEmbedsChanged("embed_r14a");
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(100);
+      toggle = findUiNode(
+        panel.render(view),
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toggle).toBeDefined();
+      (getNodeProps(toggle!).onPress as () => void)();
+      panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(399);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r14a", colonyBUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R14b (LOW 3): mounted Refresh ready/about:blank at T_refresh+5500 recovers exactly at 6000", async () => {
+    jest.useFakeTimers();
+    const rig = createColonyPanelRig({
+      sessionId: "ses_r14b",
+      boardUrl: "http://127.0.0.1:43179/?token=r14b",
+      colonyId: "sw_r14b",
+      embedCreateAsync: async () => "embed_r14b",
+    });
+    const { harness, state, view, panel } = rig;
+    const colonyAUrl =
+      "http://127.0.0.1:43179/?token=r14b&colonyId=sw_r14b&conversationId=ses_r14b&embedded=1";
+    try {
+      harness.setEmbedState("embed_r14b", embedReady(colonyAUrl));
+      panel.render(view);
+      await flushMicrotasks();
+      let tree = panel.render(view);
+      const refreshBtn = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-refresh",
+      );
+      expect(refreshBtn).toBeDefined();
+      (getNodeProps(refreshBtn!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      const refreshUrl = harness.embedNavigateCalls[0]![1] as string;
+      expect(jest.getTimerCount()).toBe(0);
+
+      jest.advanceTimersByTime(5500);
+      harness.setEmbedState("embed_r14b", embedReady("about:blank"));
+      harness.fireEmbedsChanged("embed_r14b");
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(499);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r14b", refreshUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R15 (LOW 4): slash-less baseUrl matches host-normalized slashed ready document while port/path mismatches still reject", async () => {
+    jest.useFakeTimers();
+    try {
+      const slashless = "http://127.0.0.1:43180?token=slash";
+      const readySlash = "http://127.0.0.1:43180/?token=slash&colonyId=sw_slash&conversationId=ses_slash&embedded=1";
+      const rig = createColonyPanelRig({
+        sessionId: "ses_slash",
+        boardUrl: slashless,
+        colonyId: "sw_slash",
+        embedCreateAsync: async () => "embed_slash",
+      });
+      try {
+        rig.harness.setEmbedState("embed_slash", embedReady(readySlash));
+        rig.panel.render(rig.view);
+        await flushMicrotasks();
+        const tree = rig.panel.render(rig.view);
+        expect(
+          findUiNode(
+            tree,
+            (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+          ),
+        ).toBeDefined();
+        expect(
+          findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+        ).toBeUndefined();
+        expect(jest.getTimerCount()).toBe(0);
+        jest.advanceTimersByTime(20000);
+        expect(rig.harness.embedNavigateCalls).toHaveLength(0);
+      } finally {
+        rig.harness.disposing.Fire();
+        jest.clearAllTimers();
+      }
+
+      const mismatchPort = createColonyPanelRig({
+        sessionId: "ses_slash_port",
+        boardUrl: slashless,
+        colonyId: "sw_slash_port",
+        embedCreateAsync: async () => "embed_slash_port",
+      });
+      try {
+        mismatchPort.harness.setEmbedState(
+          "embed_slash_port",
+          embedReady(
+            "http://127.0.0.1:43181/?token=slash&colonyId=sw_slash_port&conversationId=ses_slash_port&embedded=1",
+          ),
+        );
+        mismatchPort.panel.render(mismatchPort.view);
+        await flushMicrotasks();
+        const tree = mismatchPort.panel.render(mismatchPort.view);
+        expect(
+          findUiNode(
+            tree,
+            (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+          ),
+        ).toBeUndefined();
+        expect(
+          findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+        ).toBeDefined();
+      } finally {
+        mismatchPort.harness.disposing.Fire();
+        jest.clearAllTimers();
+      }
+
+      const mismatchPath = createColonyPanelRig({
+        sessionId: "ses_slash_path",
+        boardUrl: slashless,
+        colonyId: "sw_slash_path",
+        embedCreateAsync: async () => "embed_slash_path",
+      });
+      try {
+        mismatchPath.harness.setEmbedState(
+          "embed_slash_path",
+          embedReady(
+            "http://127.0.0.1:43180/other?token=slash&colonyId=sw_slash_path&conversationId=ses_slash_path&embedded=1",
+          ),
+        );
+        mismatchPath.panel.render(mismatchPath.view);
+        await flushMicrotasks();
+        const tree = mismatchPath.panel.render(mismatchPath.view);
+        expect(
+          findUiNode(
+            tree,
+            (node, props) => node.type === "embed" && props.key === "colony-board-embed",
+          ),
+        ).toBeUndefined();
+        expect(
+          findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+        ).toBeDefined();
+      } finally {
+        mismatchPath.harness.disposing.Fire();
+        jest.clearAllTimers();
+      }
+    } finally {
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R16a (LOW 5): Refresh after the recovery attempt was consumed on a loading cold embed re-arms recovery", async () => {
+    jest.useFakeTimers();
+    const rig = createColonyPanelRig({
+      sessionId: "ses_r16a",
+      boardUrl: "http://127.0.0.1:43182/?token=r16a",
+      colonyId: "sw_r16a",
+      embedCreateAsync: async () => "embed_r16a",
+    });
+    const { harness, view, panel } = rig;
+    const colonyUrl =
+      "http://127.0.0.1:43182/?token=r16a&colonyId=sw_r16a&conversationId=ses_r16a&embedded=1";
+    try {
+      harness.setEmbedState("embed_r16a", embedLoading());
+      panel.render(view);
+      await flushMicrotasks();
+      jest.advanceTimersByTime(6000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_r16a", colonyUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      let tree = panel.render(view);
+      const refreshBtn = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-refresh",
+      );
+      expect(refreshBtn).toBeDefined();
+      (getNodeProps(refreshBtn!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      const refreshUrl = harness.embedNavigateCalls[1]![1] as string;
+      expect(refreshUrl).not.toBe(colonyUrl);
+      expect(
+        findUiNode(tree, (_node, props) => props.key === "colony-embed-loading"),
+      ).toBeDefined();
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(5999);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+      expect(harness.embedNavigateCalls[2]).toEqual(["embed_r16a", refreshUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(3);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("R16b (LOW 5): Refresh on a cold ready about:blank embed re-arms the grace deadline instead of recovering at 1800", async () => {
+    jest.useFakeTimers();
+    const rig = createColonyPanelRig({
+      sessionId: "ses_r16b",
+      boardUrl: "http://127.0.0.1:43183/?token=r16b",
+      colonyId: "sw_r16b",
+      embedCreateAsync: async () => "embed_r16b",
+    });
+    const { harness, view, panel } = rig;
+    try {
+      harness.setEmbedState("embed_r16b", embedReady("about:blank"));
+      panel.render(view);
+      await flushMicrotasks();
+      jest.advanceTimersByTime(500);
+      let tree = panel.render(view);
+      const refreshBtn = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-refresh",
+      );
+      expect(refreshBtn).toBeDefined();
+      (getNodeProps(refreshBtn!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      const refreshUrl = harness.embedNavigateCalls[0]![1] as string;
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(1799);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(4199);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+      expect(harness.embedNavigateCalls[1]).toEqual(["embed_r16b", refreshUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(2);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("NIT 2: stale-ready Changed while Native at elapsed>=6000 schedules the 1800ms Native cadence directly without a 0ms hop", async () => {
+    jest.useFakeTimers();
+    const rig = createColonyPanelRig({
+      sessionId: "ses_nit2_native",
+      boardUrl: "http://127.0.0.1:43184/?token=nit2n",
+      colonyId: "sw_nit2_native",
+      embedCreateAsync: async () => "embed_nit2_native",
+    });
+    const { harness, view, panel } = rig;
+    const colonyUrl =
+      "http://127.0.0.1:43184/?token=nit2n&colonyId=sw_nit2_native&conversationId=ses_nit2_native&embedded=1";
+    try {
+      harness.setEmbedState("embed_nit2_native", embedLoading());
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Switch to Native before the first watchdog tick and let the grace
+      // window elapse.
+      let tree = panel.render(view);
+      const toNative = findUiNode(
+        tree,
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toNative).toBeDefined();
+      (getNodeProps(toNative!).onPress as () => void)();
+      tree = panel.render(view);
+      expect(findUiNode(tree, (_node, props) => props.key === "colony-native-board")).toBeDefined();
+
+      jest.advanceTimersByTime(100);
+      // An error transition clears the pending watchdog without consuming the
+      // recovery attempt or resetting the grace anchor.
+      harness.setEmbedState("embed_nit2_native", {
+        status: "error",
+        error: "transient host error",
+        url: "about:blank",
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_nit2_native");
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(5900);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+
+      // Stale-ready Changed arrives while Native with elapsed>=6000 and no
+      // pending timer. It must arm the normal 1800ms Native cadence directly.
+      harness.setEmbedState("embed_nit2_native", embedReady("about:blank"));
+      const scheduledDelays: number[] = [];
+      let zeroDelayCallbacks = 0;
+      const originalSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+        const ms = typeof delay === "number" ? delay : 0;
+        scheduledDelays.push(ms);
+        return originalSetTimeout(
+          () => {
+            if (ms === 0) zeroDelayCallbacks += 1;
+            fn(...args);
+          },
+          ms,
+        );
+      }) as unknown as typeof globalThis.setTimeout;
+      try {
+        harness.fireEmbedsChanged("embed_nit2_native");
+      } finally {
+        globalThis.setTimeout = originalSetTimeout;
+      }
+      expect(scheduledDelays).toEqual([1800]);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // No tick-observable effect at 0ms: no timer callback and no navigation.
+      jest.advanceTimersByTime(0);
+      expect(zeroDelayCallbacks).toBe(0);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Exactly the normal 1800ms Native cadence: ticks keep rescheduling
+      // while Native without navigating the hidden embed.
+      jest.advanceTimersByTime(1799);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      jest.advanceTimersByTime(1);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(1);
+      jest.advanceTimersByTime(1800);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Returning to Web with the grace already elapsed recovers promptly
+      // through the designed Web-return semantics.
+      const toWeb = findUiNode(
+        panel.render(view),
+        (node, props) => node.type === "button" && props.key === "colony-view-toggle",
+      );
+      expect(toWeb).toBeDefined();
+      (getNodeProps(toWeb!).onPress as () => void)();
+      panel.render(view);
+      jest.advanceTimersByTime(0);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_nit2_native", colonyUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      // Single-shot: no later navigation, and dispose leaves zero timers.
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("NIT 2 guard: stale-ready Changed while Web at elapsed>=6000 still rearms recovery immediately", async () => {
+    jest.useFakeTimers();
+    const rig = createColonyPanelRig({
+      sessionId: "ses_nit2_web",
+      boardUrl: "http://127.0.0.1:43185/?token=nit2w",
+      colonyId: "sw_nit2_web",
+      embedCreateAsync: async () => "embed_nit2_web",
+    });
+    const { harness, view, panel } = rig;
+    const colonyUrl =
+      "http://127.0.0.1:43185/?token=nit2w&colonyId=sw_nit2_web&conversationId=ses_nit2_web&embedded=1";
+    try {
+      harness.setEmbedState("embed_nit2_web", embedLoading());
+      panel.render(view);
+      await flushMicrotasks();
+      expect(harness.embedCreateCalls).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Clear the pending watchdog via an error transition, then let the grace
+      // window elapse with Web still active and no pending timer.
+      jest.advanceTimersByTime(100);
+      harness.setEmbedState("embed_nit2_web", {
+        status: "error",
+        error: "transient host error",
+        url: "about:blank",
+        title: "Colony Board",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+      harness.fireEmbedsChanged("embed_nit2_web");
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(5900);
+      expect(harness.embedNavigateCalls).toHaveLength(0);
+
+      // Stale-ready Changed at elapsed>=6000 in Web must stay immediate (0ms).
+      harness.setEmbedState("embed_nit2_web", embedReady("about:blank"));
+      const scheduledDelays: number[] = [];
+      let zeroDelayCallbacks = 0;
+      const originalSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+        const ms = typeof delay === "number" ? delay : 0;
+        scheduledDelays.push(ms);
+        return originalSetTimeout(
+          () => {
+            if (ms === 0) zeroDelayCallbacks += 1;
+            fn(...args);
+          },
+          ms,
+        );
+      }) as unknown as typeof globalThis.setTimeout;
+      try {
+        harness.fireEmbedsChanged("embed_nit2_web");
+      } finally {
+        globalThis.setTimeout = originalSetTimeout;
+      }
+      expect(scheduledDelays).toEqual([0]);
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(0);
+      expect(zeroDelayCallbacks).toBe(1);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+      expect(harness.embedNavigateCalls[0]).toEqual(["embed_nit2_web", colonyUrl]);
+      expect(jest.getTimerCount()).toBe(0);
+
+      harness.disposing.Fire();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.advanceTimersByTime(20000);
+      expect(harness.embedNavigateCalls).toHaveLength(1);
+    } finally {
+      harness.disposing.Fire();
+      jest.clearAllTimers();
+      jest.useRealTimers();
     }
   });
 
